@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "cookie của nó không còn hợp lệ. Hãy đăng nhập lại.",
   "Roblox wants a human check. Sign in to it again.": "Roblox muốn xác minh bạn là người. Hãy đăng nhập lại.",
   "its sign-in hasn't been checked yet. Check it first.": "đăng nhập của nó chưa được kiểm tra. Hãy kiểm tra trước.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox muốn xác minh bạn là người với {name}. Hãy đăng nhập lại bằng Thêm tài khoản > Đăng nhập bằng Roblox.",
   "The vault locked. Unlock it.": "Kho đã khóa. Hãy mở khóa.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "Client của {name} đã đăng nhập bằng tài khoản khác. Hãy đóng client đó và bật Cài đặt > Bảo vệ đăng nhập của từng client.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox muốn xác minh bạn là người với {name}. Hãy hoàn tất trong client đó hoặc đóng nó.",
   "{why}, then launch the accounts that were cancelled.": "{why}, rồi khởi chạy các tài khoản đã bị hủy.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Chưa cài Roblox. Hãy cài từ roblox.com rồi thử lại. (Không dùng được bản Microsoft Store: hãy cài bản từ roblox.com.)",
   "Roblox's folder is unknown.": "Không rõ thư mục của Roblox.",
@@ -420,5 +418,8 @@
   "Remote device watching": "Thiết bị từ xa đang xem",
   "Stop remote watching": "Dừng xem từ xa",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Phiên bản RoALT này quá cũ để dùng Remote. Hãy cập nhật RoALT để dùng lại Remote.",
-  "Remote is paused. Resume it before pairing a device.": "Remote đang tạm dừng. Hãy tiếp tục trước khi ghép đôi thiết bị."
+  "Remote is paused. Resume it before pairing a device.": "Remote đang tạm dừng. Hãy tiếp tục trước khi ghép đôi thiết bị.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox muốn xác minh bạn là người ở nhiều tài khoản liên tiếp. Hãy đợi vài phút.",
+  "Links must start with https:// and have no spaces.": "Liên kết phải bắt đầu bằng https:// và không có khoảng trắng.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Có vẻ VPN đang bật, và Roblox từ chối địa chỉ VPN thường xuyên hơn. Hãy thử không dùng VPN, hoặc loại Roblox và RoALT khỏi VPN (split tunneling)."
 }

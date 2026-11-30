@@ -59,6 +59,8 @@ import type { RobloxClient } from "./bindings/RobloxClient";
 import type { RobloxLauncher } from "./bindings/RobloxLauncher";
 import type { ServerOrder } from "./bindings/ServerOrder";
 import type { ServerPage } from "./bindings/ServerPage";
+import type { MonitorInfo } from "./bindings/MonitorInfo";
+import type { RpcPreview } from "./bindings/RpcPreview";
 import type { Settings } from "./bindings/Settings";
 import type { SettingsPatch } from "./bindings/SettingsPatch";
 import type { PlaytimeDay } from "./bindings/PlaytimeDay";
@@ -81,7 +83,7 @@ export type {
   Favourite, FavouriteInput, JoinCandidate, LaunchInfo, LaunchTarget, ParsedInput, UserRef,
   BandwidthStatus, ClientMetrics, Crash, DiscordStatus, Instance, MultiInstanceStatus, BulkProgress, BulkRequest, ServerOrder, ServerPage, GameInfo, PrivateServerPage, DataDir, LogsCleaned, Notice, RobloxClient, RobloxLauncher,
   AccountPatch, AccountSummary, AppUpdate, ConflictPolicy, ErrorPayload, Group, GroupInput,
-  ImportReport, InstallProgress, Settings, SettingsPatch, VaultMode, VaultStatus,
+  ImportReport, InstallProgress, MonitorInfo, RpcPreview, Settings, SettingsPatch, VaultMode, VaultStatus,
   RemoteDevice, RemotePairPending, RemotePairSession, RemoteRole, RemoteSettings, RemoteState, RemoteStatus,
 };
 export type { AccountStatus } from "./bindings/AccountStatus";
@@ -261,12 +263,16 @@ export const api = {
   instancesShowAll: (what: Exclude<WindowShow, "focus">) => invoke<void>("instances_show_all", { what }),
   /** Makes the client's window 320×240 (or puts it back); resolves to the client area it got, [w, h]. */
   instanceMicro: (id: string, on: boolean, size?: [number, number]) => invoke<[number, number]>("instance_micro", { id, on, size }),
-  /** Lays every running client that isn't hidden or minimized out in a grid on RoALT's monitor; how many it laid out. */
+  /** Lays every running client that isn't hidden or minimized out in a grid on the layout's monitor; how many it laid out. */
   instancesTile: (micro: boolean) => invoke<number>("instances_tile", { micro }),
-  /** Draws the window layout's spots for launching these accounts (in order) over RoALT's monitor for a few seconds. */
+  /** Draws the window layout's spots for launching these accounts (in order) over the layout's monitor for a few seconds. */
   layoutPreview: (accountIds: number[], running: string) => invoke<void>("layout_preview", { accountIds, running }),
   /** Takes the layout preview off the screen before its time. */
   layoutPreviewStop: () => invoke<void>("layout_preview_stop"),
+  /** The monitors the window layout can use (Settings.layoutMonitor), in Windows' order. */
+  monitors: () => invoke<MonitorInfo[]>("monitors"),
+  /** What Discord shows on the profile now, for the saved settings and running clients. */
+  rpcPreview: () => invoke<RpcPreview>("rpc_preview"),
   /** CPU, memory and IO of each running client (sampled at most every 2 s). */
   instancesMetrics:() => invoke<ClientMetrics[]>("instances_metrics"),
   /** How busy the whole PC is (sampled at most every 2 s); null if Windows doesn't say. */

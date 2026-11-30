@@ -75,6 +75,10 @@ pub struct Tracker {
     slots: Mutex<Vec<i64>>,
     /// A running batch's accounts: their slots are kept while they start (`reserve_slots`).
     slots_pending: Mutex<Vec<i64>>,
+    /// `Settings::keep_spots`: a slot stays its account's for good, so nothing frees or trims it.
+    keep_spots: AtomicBool,
+    /// The slots last written to the database (`persist`), while `keep_spots` is on.
+    spots_saved: Mutex<Vec<i64>>,
     /// How many slots the Fit grid was last laid out for; 0 after anything else placed windows.
     fit_n: AtomicUsize,
     /// Bumped by each re-layout (and Tile): an older one still placing stops (the newer has every window).
@@ -87,7 +91,7 @@ pub struct Tracker {
 /// One window for the layout: (instance id, pid, window rect, client size the tiny sweep keeps).
 type Place = (String, u32, super::window::Rect, Option<(u32, u32)>);
 
-/// The window-layout placements, on RoALT's monitor: for `arrived` (instance id, pid, account; its
+/// The window-layout placements, on the layout's monitor (`layout_area`): for `arrived` (instance id, pid, account; its
 /// slot reserved now if need be) first, then, when the Fit grid's size changed, every other client
 /// already placed and not minimized. With the re-layout generation they belong to.
 /// The frame size to lay windows out with (Roblox windows share a style): measured on the first of
@@ -102,6 +106,18 @@ pub fn frame_size(pids: impl IntoIterator<Item = u32>) -> (i32, i32) {
     *last.get_or_insert_with(super::window::default_frame)
 }
 
+/// The work area (taskbar left free) the window layout uses, as (x, y, w, h): the monitor picked
+/// in Settings (`layout_monitor`, its device name), else the one RoALT's window is on.
+pub fn layout_area(app: &AppHandle, monitor: &str) -> Option<super::window::Rect> {
+    let picked = (!monitor.is_empty())
+        .then(|| app.available_monitors().ok())
+        .flatten()
+        .and_then(|list| list.into_iter().find(|m| m.name().is_some_and(|n| n == monitor)));
+    let m = picked.or_else(|| app.get_webview_window("main")?.current_monitor().ok().flatten())?;
+    let a = m.work_area();
+    Some((a.position.x, a.position.y, a.size.width as i32, a.size.height as i32))
+}
+
 fn plan_layout(app: &AppHandle, s: &crate::App, v: &crate::model::Settings, arrived: Option<(&str, u32, i64)>) -> (Vec<Place>, usize) {
     let layout = v.window_layout;
     // Anything else placed windows since: the next Fit arrival lays the whole grid out again.
@@ -109,10 +125,7 @@ fn plan_layout(app: &AppHandle, s: &crate::App, v: &crate::model::Settings, arri
         s.tracker.fit_n.store(0, Ordering::Relaxed);
     }
     let round = s.tracker.layout_gen.load(Ordering::Relaxed);
-    let Some(area) = (layout != WindowLayout::Off)
-        .then(|| app.get_webview_window("main").and_then(|w| w.hwnd().ok()).and_then(super::window::work_area))
-        .flatten()
-    else {
+    let Some(area) = (layout != WindowLayout::Off).then(|| layout_area(app, &v.layout_monitor)).flatten() else {
         return (Vec::new(), round);
     };
     // Minimized ones stay so (the user may have minimized it as it came up): placing would bring them
@@ -434,6 +447,8 @@ impl Tracker {
             persisted: Mutex::new(Vec::new()),
             slots: Mutex::new(Vec::new()),
             slots_pending: Mutex::new(Vec::new()),
+            keep_spots: AtomicBool::new(false),
+            spots_saved: Mutex::new(Vec::new()),
             fit_n: AtomicUsize::new(0),
             layout_gen: AtomicUsize::new(0),
             client_checks: Mutex::new(Vec::new()),
@@ -511,6 +526,7 @@ impl Tracker {
     /// far their logs were read changed, only if `due` (re-reading a few lines after a restart
     /// gives the same facts).
     pub fn persist(&self, db: &crate::storage::Db, due: bool) {
+        self.persist_spots(db);
         let now = self.saved();
         let mut last = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
         let moved = now.len() != last.len() || now.iter().zip(last.iter()).any(|(a, b)| a.inst != b.inst);
@@ -530,6 +546,23 @@ impl Tracker {
         match db.save_tracked(&rows) {
             Ok(()) => *last = now,
             Err(e) => log::warn!("could not save the tracked clients: {e}"),
+        }
+    }
+
+    /// Writes the layout slots to the database when they changed, while `keep_spots` is on.
+    fn persist_spots(&self, db: &crate::storage::Db) {
+        if !self.keep_spots.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = self.slots().clone();
+        let mut last = self.spots_saved.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == now {
+            return;
+        }
+        let json = serde_json::to_string(&now).unwrap_or_default();
+        match db.set_setting_value(SPOTS_KEY, Some(&json)) {
+            Ok(()) => *last = now,
+            Err(e) => log::warn!("could not save the layout spots: {e}"),
         }
     }
 
@@ -777,7 +810,8 @@ impl Tracker {
             p.clone()
         };
         let live = self.slot_holders(pending);
-        reserve(&mut self.slots(), accounts, &|a| live.contains(&a));
+        let keep = self.keep_spots.load(Ordering::Relaxed);
+        reserve(&mut self.slots(), accounts, &|a| keep || live.contains(&a));
     }
 
     /// Accounts whose slot stays theirs: running ones, ones with a rejoin or restart on its way
@@ -797,8 +831,9 @@ impl Tracker {
     /// them, and which accounts have a client (not a running batch's still to start): for the layout preview.
     pub fn preview_slots(&self, accounts: &[i64]) -> (Vec<i64>, Vec<i64>) {
         let live = self.slot_holders(self.pending_slots());
+        let keep = self.keep_spots.load(Ordering::Relaxed);
         let mut slots = self.slots().clone();
-        reserve(&mut slots, accounts, &|a| live.contains(&a));
+        reserve(&mut slots, accounts, &|a| keep || live.contains(&a));
         (slots, self.slot_holders(Vec::new()))
     }
 
@@ -814,10 +849,25 @@ impl Tracker {
     }
 
     /// The slots in this order from now on (the Dashboard's Tile laid them out so). `fit`: as the
-    /// Fit grid; else the next Fit arrival lays every window out again.
-    pub fn set_slots(&self, accounts: Vec<i64>, fit: bool) {
+    /// Fit grid; else the next Fit arrival lays every window out again. With `keep_spots`, the other
+    /// remembered accounts keep a slot, after these.
+    pub fn set_slots(&self, mut accounts: Vec<i64>, fit: bool) {
+        if self.keep_spots.load(Ordering::Relaxed) {
+            let rest: Vec<i64> = self.slots().iter().copied().filter(|a| !accounts.contains(a)).collect();
+            accounts.extend(rest);
+        }
         self.fit_n.store(if fit { accounts.len() } else { 0 }, Ordering::Relaxed);
         *self.slots() = accounts;
+    }
+
+    /// `Settings::keep_spots` turned on (`saved`: the spots kept from before, of accounts that still
+    /// exist) or off (the spots are forgotten: the next reserve frees those not running).
+    pub fn keep_spots(&self, on: bool, saved: Option<Vec<i64>>) {
+        self.keep_spots.store(on, Ordering::Relaxed);
+        *self.spots_saved.lock().unwrap_or_else(|e| e.into_inner()) = saved.clone().unwrap_or_default();
+        if let Some(saved) = saved {
+            reserve(&mut self.slots(), &saved, &|_| true);
+        }
     }
 
     /// `account`'s layout slot (reserved now if it has none) and how many slots there are.
@@ -1407,6 +1457,9 @@ impl Tracker {
                         }
                     }
                 }
+                if moved.iter().any(|t| t.after.state == InstanceState::Exited && t.before.state != InstanceState::Exited) {
+                    crate::commands::sweep_tray_copies(&app);
+                }
                 if !moved.is_empty() || throttle_moved {
                     crate::commands::instances_changed(&app);
                     crate::discord::transitions(&app, &moved);
@@ -1469,10 +1522,23 @@ impl Tracker {
     }
 }
 
+/// Where `Settings::keep_spots` keeps the layout slots (account ids by slot), beside the settings.
+pub const SPOTS_KEY: &str = "layout_spots";
+
+/// The layout slots kept in the database, without accounts removed since.
+pub fn saved_spots(db: &crate::storage::Db) -> Vec<i64> {
+    let spots: Vec<i64> = db.setting_value(SPOTS_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    let accounts = db.accounts().unwrap_or_default();
+    spots.into_iter().filter(|id| accounts.iter().any(|a| a.id == *id)).collect()
+}
+
 /// Follows the clients saved before RoALT closed again (`readopt`), as its own (not multi-
 /// instance survivors); the saved ones no longer running go from the database.
 fn restore(app: &AppHandle) {
     let s = app.state::<crate::App>();
+    if s.db.settings().is_ok_and(|v| v.keep_spots) {
+        s.tracker.keep_spots(true, Some(saved_spots(&s.db)));
+    }
     let saved: Vec<Saved> = match s.db.tracked() {
         Ok(rows) => rows
             .iter()
@@ -2004,6 +2070,20 @@ mod tests {
         assert_eq!(s, [5]);
         reserve(&mut s, &[], &none);
         assert!(s.is_empty(), "nothing running: no slots");
+    }
+
+    #[test]
+    fn kept_spots_stay_with_their_account() {
+        let t = Tracker::new();
+        t.keep_spots(true, Some(vec![5, 3, 9]));
+        t.reserve_slots(&[9, 7], false);
+        assert_eq!(*t.slots(), [5, 3, 9, 7], "nothing runs, yet every spot stays; a new account goes last");
+        assert_eq!(t.slot_of(3), (1, 4));
+        t.set_slots(vec![7, 5], true);
+        assert_eq!(*t.slots(), [7, 5, 3, 9], "Tile's order first, the remembered rest after");
+        t.keep_spots(false, None);
+        t.reserve_slots(&[], false);
+        assert!(t.slots().is_empty(), "forgotten once off");
     }
     const CHALLENGED: &str = "Roblox wants a human check";
     const UNEXPECTED: &str = "Closed unexpectedly";

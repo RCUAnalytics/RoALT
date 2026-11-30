@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "Cookie が無効になりました。再度サインインしてください。",
   "Roblox wants a human check. Sign in to it again.": "Roblox がロボット確認を求めています。再度サインインしてください。",
   "its sign-in hasn't been checked yet. Check it first.": "サインインがまだ確認されていません。先に確認してください。",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox が {name} のロボット確認を求めています。「アカウントを追加」>「Roblox でサインイン」で再度サインインしてください。",
   "The vault locked. Unlock it.": "保管庫がロックされました。ロックを解除してください。",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "{name} のクライアントが別のアカウントでサインインしました。そのクライアントを閉じて、設定 >「各クライアントのサインインを保護」をオンにしてください。",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox が {name} のロボット確認を求めています。そのクライアントで完了するか、閉じてください。",
   "{why}, then launch the accounts that were cancelled.": "{why}。その後、キャンセルされたアカウントを起動してください。",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox がインストールされていません。roblox.com からインストールして、もう一度試してください。(Microsoft Store 版は使えません。roblox.com のものをインストールしてください。)",
   "Roblox's folder is unknown.": "Roblox のフォルダーが不明です。",
@@ -420,5 +418,8 @@
   "Remote device watching": "リモートデバイスが視聴中",
   "Stop remote watching": "リモート視聴を停止",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "この RoALT のバージョンは Remote には古すぎます。Remote をまた使うには RoALT を更新してください。",
-  "Remote is paused. Resume it before pairing a device.": "Remote は一時停止中です。デバイスをペアリングする前に再開してください。"
+  "Remote is paused. Resume it before pairing a device.": "Remote は一時停止中です。デバイスをペアリングする前に再開してください。",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox が複数のアカウントで続けてロボット確認を求めています。数分待ってください。",
+  "Links must start with https:// and have no spaces.": "リンクは https:// で始まり、空白を含めないでください。",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "VPN がオンになっているようです。Roblox は VPN のアドレスを拒否しやすくなっています。VPN なしで試すか、Roblox と RoALT を VPN の対象から外してください (スプリットトンネリング)。"
 }

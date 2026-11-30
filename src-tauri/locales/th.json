@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "คุกกี้ใช้ไม่ได้แล้ว ลงชื่อเข้าใช้อีกครั้ง",
   "Roblox wants a human check. Sign in to it again.": "Roblox ต้องการตรวจสอบว่าเป็นมนุษย์ ลงชื่อเข้าใช้อีกครั้ง",
   "its sign-in hasn't been checked yet. Check it first.": "ยังไม่ได้ตรวจสอบการลงชื่อเข้าใช้ ตรวจสอบก่อน",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox ต้องการตรวจสอบว่าเป็นมนุษย์สำหรับ {name} ลงชื่อเข้าใช้อีกครั้งด้วย เพิ่มบัญชี > ลงชื่อเข้าใช้ด้วย Roblox",
   "The vault locked. Unlock it.": "ตู้นิรภัยล็อกแล้ว ปลดล็อกก่อน",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "ไคลเอนต์ของ {name} ลงชื่อเข้าใช้เป็นบัญชีอื่น ปิดไคลเอนต์นั้นแล้วเปิด การตั้งค่า > ปกป้องการลงชื่อเข้าใช้ของแต่ละไคลเอนต์",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox ต้องการตรวจสอบว่าเป็นมนุษย์สำหรับ {name} ทำให้เสร็จในไคลเอนต์นั้นหรือปิดไป",
   "{why}, then launch the accounts that were cancelled.": "{why} แล้วเปิดเล่นบัญชีที่ถูกยกเลิก",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "ยังไม่ได้ติดตั้ง Roblox ติดตั้งจาก roblox.com แล้วลองอีกครั้ง (ใช้เวอร์ชัน Microsoft Store ไม่ได้: ติดตั้งจาก roblox.com)",
   "Roblox's folder is unknown.": "ไม่ทราบโฟลเดอร์ของ Roblox",
@@ -420,5 +418,8 @@
   "Remote device watching": "อุปกรณ์ระยะไกลกำลังดู",
   "Stop remote watching": "หยุดการดูจากระยะไกล",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "RoALT เวอร์ชันนี้เก่าเกินไปสำหรับ Remote อัปเดต RoALT เพื่อใช้ Remote อีกครั้ง",
-  "Remote is paused. Resume it before pairing a device.": "Remote ถูกหยุดชั่วคราว โปรดเริ่มต่อก่อนจับคู่อุปกรณ์"
+  "Remote is paused. Resume it before pairing a device.": "Remote ถูกหยุดชั่วคราว โปรดเริ่มต่อก่อนจับคู่อุปกรณ์",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox ต้องการตรวจสอบว่าเป็นมนุษย์จากหลายบัญชีติดต่อกัน รอสักครู่หนึ่ง",
+  "Links must start with https:// and have no spaces.": "ลิงก์ต้องขึ้นต้นด้วย https:// และไม่มีช่องว่าง",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "ดูเหมือนว่า VPN เปิดอยู่ และ Roblox ปฏิเสธที่อยู่ VPN บ่อยกว่า ลองโดยไม่ใช้ VPN หรือยกเว้น Roblox และ RoALT ออกจาก VPN (split tunneling)"
 }

@@ -175,18 +175,16 @@ export function App() {
 
   if (qrHash || pairingMode || pcs.length === 0) {
     return (
-      <div className="min-h-screen bg-[#0b0d10]">
-        <PairView
-          qrHash={qrHash}
-          pairedPcs={pcs}
-          canCancel={pcs.length > 0 || !!qrHash}
-          onCancel={() => {
-            setQrHash(null);
-            setPairingMode(false);
-          }}
-          onPaired={handlePaired}
-        />
-      </div>
+      <PairView
+        qrHash={qrHash}
+        pairedPcs={pcs}
+        canCancel={pcs.length > 0 || !!qrHash}
+        onCancel={() => {
+          setQrHash(null);
+          setPairingMode(false);
+        }}
+        onPaired={handlePaired}
+      />
     );
   }
 

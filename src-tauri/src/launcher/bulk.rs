@@ -29,11 +29,13 @@
 //!    Roblox refusing an account with a 403 (its ticket, or its client's sign-in: that client is
 //!    closed) doubles the delay for the rest of the batch (`Pace`) and tries that account once
 //!    more; a second 403 in a row stops the batch.
-//! 4. Stops: `AppError::Challenge`, `AppError::Locked` (the vault locked mid-batch),
-//!    multi-instance turned off mid-batch, or an instance note saying it signed in as another
-//!    account or that Roblox wants a human check → that item `Failed`, the rest `Cancelled`,
-//!    `stopped` says why and what to do. An account removed, replaced (same id, another user) or
-//!    signed out (Invalid) mid-batch fails only its item; one found Challenged stops the batch.
+//!    Roblox wanting a human check (`AppError::Challenge` at the ticket) fails only that account
+//!    and slows the batch like a 403, without a retry; a second refusal or check in a row stops it.
+//!    A human check inside a started client fails only its item, and its client stays open for it.
+//! 4. Stops: `AppError::Locked` (the vault locked mid-batch), multi-instance turned off mid-batch,
+//!    or an instance note saying it signed in as another account → that item `Failed`, the rest
+//!    `Cancelled`, `stopped` says why and what to do. An account removed, replaced (same id, another
+//!    user), signed out (Invalid) or found Challenged mid-batch fails only its item.
 //!    `CookieInvalid` and other errors fail only that item; the batch goes on. Cancel stops
 //!    after the current step (never mid-launch): the rest `Cancelled`, `stopped = "Cancelled"`.
 //!    A stopped batch is done at once (its started clients stay in the instances list).
@@ -54,6 +56,7 @@ use crate::App;
 use crate::error::{AppError, Result};
 use crate::instances::rejoin::backoff;
 use crate::instances::{auth_failed, challenged, wrong_account};
+use crate::network::with_vpn_hint;
 use crate::roblox_api::types::UserPresence;
 use crate::model::{
     AccountStatus, AccountSummary, BulkItem, BulkProgress, BulkRequest, BulkStage, GameServer, Instance,
@@ -483,9 +486,6 @@ impl Run {
                     if let Some(why) = cant_launch(x.status) {
                         log::debug!("bulk batch {}: account {} can't launch: {why}", self.batch_id, a.id);
                         self.set_stage(i, BulkStage::Failed { message: why });
-                        if x.status == AccountStatus::Challenged {
-                            return stop_reason(&AppError::Challenge, &a.name);
-                        }
                         continue;
                     }
                 }
@@ -547,7 +547,13 @@ impl Run {
                         log::warn!("bulk batch {}: account {} failed: {e}", self.batch_id, a.id);
                         if !e.is_forbidden() {
                             self.set_stage(i, BulkStage::Failed { message: e.message() });
-                            if let Some(why) = stop_reason(&e, &a.name) {
+                            if matches!(e, AppError::Challenge) {
+                                if pace.refused() {
+                                    return Some(with_vpn_hint(tr!("Roblox wants human checks from several accounts in a row. Wait a few minutes.")));
+                                }
+                                break;
+                            }
+                            if let Some(why) = stop_reason(&e) {
                                 return Some(why);
                             }
                         }
@@ -560,10 +566,10 @@ impl Run {
                 }
                 if pace.refused() {
                     self.set_stage(i, BulkStage::Failed { message: auth_failed() });
-                    return Some(tr!("Roblox keeps refusing sign-ins (error 403). Wait a few minutes."));
+                    return Some(with_vpn_hint(tr!("Roblox keeps refusing sign-ins (error 403). Wait a few minutes.")));
                 }
                 self.set_stage(i, BulkStage::Queued);
-                self.note(tr!("Roblox refused {name} (error 403). Trying it once more, with more time between launches.", name = a.name));
+                self.note(with_vpn_hint(tr!("Roblox refused {name} (error 403). Trying it once more, with more time between launches.", name = a.name)));
                 if let Some(why) = self.wait(jittered(pace.delay(req.delay_ms)), || false).await {
                     return Some(why);
                 }
@@ -926,23 +932,20 @@ fn cant_launch(status: AccountStatus) -> Option<String> {
 /// A launch error that stops the batch (why and what to do); None when only that item fails.
 /// A refusal for now (`Wait`: an update that would close the running clients, Roblox's
 /// installer, a public network) refuses every account the same way, so it stops the rest too.
-fn stop_reason(e: &AppError, name: &str) -> Option<String> {
+fn stop_reason(e: &AppError) -> Option<String> {
     match e {
-        AppError::Challenge => {
-            Some(tr!("Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.", name = name))
-        }
         AppError::Locked => Some(tr!("The vault locked. Unlock it.")),
         AppError::Wait(why) => Some(why.clone()),
         _ => None,
     }
 }
 
-/// Mirrors one started client into its item; `Some(why)` when it signed in as another account
-/// or Roblox wants a human check. A refused sign-in is `launch_all`'s to answer.
+/// Mirrors one started client into its item; `Some(why)` when it signed in as another account.
+/// A refused sign-in is `launch_all`'s to answer; a human check fails only its item.
 fn mirror_item(item: &mut BulkItem, inst: &Instance, a: &Account) -> Option<String> {
     let name = &a.name;
     let why = match inst.note.as_deref() {
-        Some(n) if n == auth_failed() => {
+        Some(n) if n == auth_failed() || n == challenged() => {
             item.stage = BulkStage::Failed { message: n.to_owned() };
             return None;
         }
@@ -951,9 +954,6 @@ fn mirror_item(item: &mut BulkItem, inst: &Instance, a: &Account) -> Option<Stri
              each client's sign-in.",
             name = name
         ),
-        Some(n) if n == challenged() => {
-            tr!("Roblox wants a human check for {name}. Finish it in that client or close it.", name = name)
-        }
         _ => {
             item.stage = stage_of(inst, a.allow_disconnect);
             return None;
@@ -1291,17 +1291,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_challenge_a_locked_vault_a_refusal_for_now_or_a_wrong_account_stops_the_batch() {
-        let why = stop_reason(&AppError::Challenge, "Alt 1").unwrap();
-        assert!(why.contains("Alt 1") && why.contains("Sign in"), "{why}");
-        assert!(stop_reason(&AppError::Locked, "Alt 1").unwrap().contains("Unlock"));
+    fn only_a_locked_vault_a_refusal_for_now_or_a_wrong_account_stops_the_batch() {
+        assert!(stop_reason(&AppError::Locked).unwrap().contains("Unlock"));
         // The update hold refuses every account alike: said once, not on each row.
         let hold = "Roblox has an update. Close your clients first, then launch.";
-        assert_eq!(stop_reason(&AppError::Wait(hold.into()), "Alt 1").as_deref(), Some(hold));
+        assert_eq!(stop_reason(&AppError::Wait(hold.into())).as_deref(), Some(hold));
         // One account being busy is about that account only: the rest go on.
-        assert_eq!(stop_reason(&AppError::Busy("Alt 1 is already running.".into()), "Alt 1"), None);
-        for e in [AppError::CookieInvalid, AppError::Network("x".into()), AppError::Roblox("HTTP 500".into())] {
-            assert_eq!(stop_reason(&e, "Alt 1"), None, "{e}");
+        assert_eq!(stop_reason(&AppError::Busy("Alt 1 is already running.".into())), None);
+        for e in [AppError::Challenge, AppError::CookieInvalid, AppError::Network("x".into()), AppError::Roblox("HTTP 500".into())] {
+            assert_eq!(stop_reason(&e), None, "{e}");
         }
 
         let alt = Account { id: 1, user_id: 1, name: "Alt 1".into(), allow_disconnect: true };
@@ -1311,9 +1309,8 @@ mod tests {
         let why = mirror_item(&mut it, &instance(InstanceState::Joining, Some(WRONG_ACCOUNT)), &alt).unwrap();
         assert!(why.starts_with("Alt 1's client signed in as another account"), "{why}");
         assert_eq!(it.stage, failed(WRONG_ACCOUNT));
-        // A human check stops it too; other notes only mirror.
-        let why = mirror_item(&mut it, &instance(InstanceState::Joining, Some(CHALLENGED)), &alt).unwrap();
-        assert!(why.starts_with("Roblox wants a human check for Alt 1"), "{why}");
+        // A human check fails only its item; other notes only mirror.
+        assert_eq!(mirror_item(&mut it, &instance(InstanceState::Joining, Some(CHALLENGED)), &alt), None);
         assert_eq!(it.stage, failed(CHALLENGED));
         let replaced = "Replaced by another Roblox client";
         assert_eq!(mirror_item(&mut it, &instance(InstanceState::Joining, Some(replaced)), &alt), None);

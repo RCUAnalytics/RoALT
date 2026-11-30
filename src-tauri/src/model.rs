@@ -347,8 +347,14 @@ pub struct Settings {
     pub protect_main: bool,
     /// Each client's own Windows audio session is muted once it reaches a game (`instances::audio`).
     pub mute_on_launch: bool,
-    /// Launched clients go into this layout on RoALT's monitor; not Off: it replaces `tiny_on_launch`.
+    /// Launched clients go into this layout on `layout_monitor`; not Off: it replaces `tiny_on_launch`.
     pub window_layout: WindowLayout,
+    /// The window layout's monitor, by its Windows device name (`\\.\DISPLAY2`); "", or one not
+    /// plugged in: the one RoALT's window is on.
+    pub layout_monitor: String,
+    /// The window layout gives each account the spot it had before, also after a restart (kept in
+    /// the database, `tracker::SPOTS_KEY`); spots of accounts not running stay empty. Off forgets them.
+    pub keep_spots: bool,
     /// Restart a client whose private memory stays over this many MB (3 samples, 10 s apart),
     /// within the breaker; 0: off, else 512..=65 536.
     pub mem_restart_mb: u32,
@@ -722,6 +728,81 @@ pub struct DiscordRpc {
     pub custom_details: String,
     /// Optional custom bottom line (`state`, up to 128 chars; supports `{game}` and `{count}`).
     pub custom_state: String,
+    /// What Discord says the user is doing with RoALT: "Playing", "Watching"...
+    pub activity: RpcActivity,
+    /// What the member list and the user's status show: the app's name, or one of the lines.
+    pub status_text: RpcStatusText,
+    /// The picture beside the lines.
+    pub image: RpcImage,
+    /// The picture for `RpcImage::Custom`: an https:// link, up to 512 chars.
+    pub image_url: String,
+    /// The picture's hover text (up to 128 chars, placeholders as the lines); "" for RoALT's own.
+    pub image_text: String,
+    /// The top and second lines while no client is in a game; "" for the custom lines, else automatic.
+    pub idle_details: String,
+    pub idle_state: String,
+    /// Show nothing on Discord while no client is in a game.
+    pub only_in_game: bool,
+    /// Buttons of the user's own in place of RoALT's two (label up to 32 chars, https:// link);
+    /// a button without both is left out.
+    pub button1_label: String,
+    pub button1_url: String,
+    pub button2_label: String,
+    pub button2_url: String,
+}
+
+/// The verb Discord puts before the app's name.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum RpcActivity {
+    #[default]
+    Playing,
+    Watching,
+    Listening,
+    Competing,
+}
+
+/// What the member list shows: "Playing RoALT", or the top or second line in its place.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum RpcStatusText {
+    #[default]
+    App,
+    Details,
+    State,
+}
+
+/// The rich presence picture: RoALT's logo, the icon of the game being played (the logo while
+/// idling), the user's own link, or none.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum RpcImage {
+    #[default]
+    Logo,
+    Game,
+    Custom,
+    None,
+}
+
+/// What Discord shows for the current settings and clients (`rpc_preview`); `shown` false when
+/// nothing is (presence off, or `only_in_game` while idling).
+#[derive(Serialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RpcPreview {
+    pub shown: bool,
+    pub activity: RpcActivity,
+    pub status_text: RpcStatusText,
+    pub details: String,
+    pub state: Option<String>,
+    /// "roalt" for the logo, else the picture's link; None for no picture.
+    pub image: Option<String>,
+    pub image_text: String,
+    pub elapsed: bool,
+    pub buttons: Vec<String>,
 }
 
 impl Default for DiscordRpc {
@@ -733,6 +814,18 @@ impl Default for DiscordRpc {
             show_buttons: true,
             custom_details: String::new(),
             custom_state: String::new(),
+            activity: RpcActivity::Playing,
+            status_text: RpcStatusText::App,
+            image: RpcImage::Logo,
+            image_url: String::new(),
+            image_text: String::new(),
+            idle_details: String::new(),
+            idle_state: String::new(),
+            only_in_game: false,
+            button1_label: String::new(),
+            button1_url: String::new(),
+            button2_label: String::new(),
+            button2_url: String::new(),
         }
     }
 }
@@ -860,6 +953,8 @@ impl Default for Settings {
             protect_main: true,
             mute_on_launch: false,
             window_layout: WindowLayout::Off,
+            layout_monitor: String::new(),
+            keep_spots: false,
             mem_restart_mb: 0,
             mem_throttle: MemThrottle::default(),
             trim_every_min: 0,
@@ -961,6 +1056,10 @@ pub struct SettingsPatch {
     pub mute_on_launch: Option<bool>,
     #[ts(optional)]
     pub window_layout: Option<WindowLayout>,
+    #[ts(optional)]
+    pub layout_monitor: Option<String>,
+    #[ts(optional)]
+    pub keep_spots: Option<bool>,
     #[ts(optional)]
     pub mem_restart_mb: Option<u32>,
     #[ts(optional)]
@@ -1567,6 +1666,18 @@ pub struct BulkItem {
     pub stage: BulkStage,
     /// The tracked client, once started.
     pub instance_id: Option<String>,
+}
+
+/// A monitor the window layout can use (`Settings::layout_monitor`): its device name, size in pixels,
+/// and whether it is Windows' main one.
+#[derive(Serialize, TS, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MonitorInfo {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
 }
 
 /// The whole batch; `bulk://progress` carries it on every change.

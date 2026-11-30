@@ -40,6 +40,7 @@ export const qk = {
   servers: ["servers"],
   privateServers: ["privateServers"],
   client: ["client"],
+  monitors: ["monitors"],
   launchers: ["launchers"],
   appUpdate: ["appUpdate"],
   dataDir: ["dataDir"],
@@ -155,6 +156,8 @@ export const useOnline = (enabled: boolean) =>
 
 /** The Roblox client and its versions; roblox://client replaces it. */
 export const useRobloxClient = () => useQuery({ queryKey: qk.client, queryFn: api.robloxClient });
+/** The monitors the window layout can use; read again on each mount (one may have been plugged in). */
+export const useMonitors = (enabled: boolean) => useQuery({ queryKey: qk.monitors, queryFn: api.monitors, enabled, staleTime: 0 });
 
 /** The running or last batch; bulk://progress replaces it, null once dismissed. */
 // A dismissed batch stays hidden when the query is fetched again (bulk_current keeps the last).

@@ -198,10 +198,8 @@
   "its cookie is no longer valid. Sign in to it again.": "cookie-nya sudah tidak valid. Masuk lagi ke akun ini.",
   "Roblox wants a human check. Sign in to it again.": "Roblox meminta verifikasi manusia. Masuk lagi ke akun ini.",
   "its sign-in hasn't been checked yet. Check it first.": "data masuknya belum diperiksa. Periksa terlebih dahulu.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox meminta verifikasi manusia untuk {name}. Masuk lagi lewat Tambah akun > Masuk dengan Roblox.",
   "The vault locked. Unlock it.": "Brankas terkunci. Buka kuncinya.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "Klien {name} masuk sebagai akun lain. Tutup klien itu dan aktifkan Pengaturan > Lindungi login setiap klien.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox meminta verifikasi manusia untuk {name}. Selesaikan di klien itu atau tutup kliennya.",
   "{why}, then launch the accounts that were cancelled.": "{why}, lalu luncurkan akun yang dibatalkan.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox belum terpasang. Pasang dari roblox.com, lalu coba lagi. (Versi Microsoft Store tidak dapat dipakai: pasang versi dari roblox.com.)",
   "Roblox's folder is unknown.": "Folder Roblox tidak diketahui.",
@@ -420,5 +418,8 @@
   "Remote device watching": "Perangkat jarak jauh sedang menonton",
   "Stop remote watching": "Hentikan tontonan jarak jauh",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Versi RoALT ini terlalu lama untuk Remote. Perbarui RoALT agar bisa memakai Remote lagi.",
-  "Remote is paused. Resume it before pairing a device.": "Remote sedang dijeda. Lanjutkan sebelum memasangkan perangkat."
+  "Remote is paused. Resume it before pairing a device.": "Remote sedang dijeda. Lanjutkan sebelum memasangkan perangkat.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox meminta verifikasi manusia dari beberapa akun berturut-turut. Tunggu beberapa menit.",
+  "Links must start with https:// and have no spaces.": "Tautan harus diawali https:// dan tanpa spasi.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Sepertinya VPN sedang aktif, dan Roblox lebih sering menolak alamat VPN. Coba tanpa VPN, atau kecualikan Roblox dan RoALT darinya (split tunneling)."
 }

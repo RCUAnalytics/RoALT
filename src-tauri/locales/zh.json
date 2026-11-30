@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "它的 Cookie 已失效。请重新登录。",
   "Roblox wants a human check. Sign in to it again.": "Roblox 要求人机验证。请重新登录。",
   "its sign-in hasn't been checked yet. Check it first.": "它的登录状态尚未检查。请先检查。",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox 要求 {name} 进行人机验证。请通过“添加账号 > 通过 Roblox 登录”重新登录。",
   "The vault locked. Unlock it.": "保险库已锁定。请解锁。",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "{name} 的客户端登录了其他账号。请关闭该客户端，并开启“设置 > 保护每个客户端的登录”。",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox 要求 {name} 进行人机验证。请在该客户端中完成或关闭它。",
   "{why}, then launch the accounts that were cancelled.": "{why}，然后启动被取消的账号。",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "未安装 Roblox。请从 roblox.com 安装后重试。（无法使用 Microsoft Store 版本，请安装 roblox.com 上的版本。）",
   "Roblox's folder is unknown.": "找不到 Roblox 的文件夹。",
@@ -420,5 +418,8 @@
   "Remote device watching": "远程设备正在观看",
   "Stop remote watching": "停止远程观看",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "此 RoALT 版本过旧，无法使用 Remote。请更新 RoALT 后再使用 Remote。",
-  "Remote is paused. Resume it before pairing a device.": "Remote 已暂停。请先恢复，再配对设备。"
+  "Remote is paused. Resume it before pairing a device.": "Remote 已暂停。请先恢复，再配对设备。",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox 连续要求多个账号进行人机验证。请等待几分钟。",
+  "Links must start with https:// and have no spaces.": "链接必须以 https:// 开头且不能有空格。",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "似乎开启了 VPN，而 Roblox 更常拒绝 VPN 地址。请关闭 VPN 再试，或将 Roblox 和 RoALT 排除在 VPN 之外（分离隧道）。"
 }

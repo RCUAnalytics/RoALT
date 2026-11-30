@@ -198,10 +198,8 @@
   "its cookie is no longer valid. Sign in to it again.": "njegov kolačić više ne važi. Ponovo se prijavite na njega.",
   "Roblox wants a human check. Sign in to it again.": "Roblox traži provjeru da ste čovjek. Ponovo se prijavite na njega.",
   "its sign-in hasn't been checked yet. Check it first.": "njegova prijava još nije provjerena. Prvo je provjerite.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox traži provjeru da ste čovjek za {name}. Ponovo se prijavite na njega preko Dodaj račun > Prijavi se putem Robloxa.",
   "The vault locked. Unlock it.": "Trezor se zaključao. Otključajte ga.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "Klijent računa {name} prijavio se kao drugi račun. Zatvorite taj klijent i uključite Postavke > Zaštiti prijavu svakog klijenta.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox traži provjeru da ste čovjek za {name}. Završite je u tom klijentu ili ga zatvorite.",
   "{why}, then launch the accounts that were cancelled.": "{why}, a zatim pokrenite račune koji su otkazani.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox nije instaliran. Instalirajte ga s roblox.com, zatim pokušajte ponovo. (Verzija iz Microsoft Store ne može se koristiti: instalirajte onu s roblox.com.)",
   "Roblox's folder is unknown.": "Mapa Robloxa je nepoznata.",
@@ -444,5 +442,8 @@
   "Remote device watching": "Udaljeni uređaj gleda",
   "Stop remote watching": "Zaustavi daljinsko gledanje",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Ova verzija RoALT-a je prestara za Remote. Ažurirajte RoALT da ponovo koristite Remote.",
-  "Remote is paused. Resume it before pairing a device.": "Remote je pauziran. Nastavi ga prije uparivanja uređaja."
+  "Remote is paused. Resume it before pairing a device.": "Remote je pauziran. Nastavi ga prije uparivanja uređaja.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox traži provjeru da ste čovjek od više računa zaredom. Sačekaj nekoliko minuta.",
+  "Links must start with https:// and have no spaces.": "Linkovi moraju počinjati s https:// i ne smiju imati razmake.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Čini se da je VPN uključen, a Roblox češće odbija VPN adrese. Pokušaj bez njega ili izuzmi Roblox i RoALT iz njega (split tunneling)."
 }

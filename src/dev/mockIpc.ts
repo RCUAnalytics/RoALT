@@ -89,7 +89,7 @@ let settings: Settings = {
   adaptive: { enabled: false, background: { cpuCap: 25, eco: true, trimEveryMin: null, affinity: null } }, bandwidthKbps: 0,
   antiAfk: { enabled: false, intervalMin: 15 },
   discord: { crash: true, hang: true, memRestart: true, disconnect: true, restart: true, breaker: true, batchDone: true, launch: false, signIn: true, throttle: false, update: true, pc: false, statusEveryMin: 0, ping: "", pingLevel: "urgent" },
-  autoUpdate: false, selfUpdate: true, tabLayout: "top", discordPresence: true, discordRpc: { showGame: true, showCount: true, showElapsed: true, showButtons: true, customDetails: "", customState: "" }, onlineCount: true, news: true, restartEveryH: 0, closeAfterH: 0, showSponsor: true, signInWatch: true, toggleHotkey: "", tileHotkey: "", minimizeHotkey: "", minimizeOnLaunch: false, microWidth: 320, microHeight: 240, tinyOnLaunch: false, panicHotkey: "", cleanLogs: false, fpsCap: 0, lowGraphics: true, skipSplash: false, protectMain: true, muteOnLaunch: false, windowLayout: "off", lighterRendering: true, renderFlags: { msaa: "x1", texture: "lowest", mode: "default", graySky: false, noGrass: true, lowestFrm: true, pauseVoxelizer: false },
+  autoUpdate: false, selfUpdate: true, tabLayout: "top", discordPresence: true, discordRpc: { showGame: true, showCount: true, showElapsed: true, showButtons: true, customDetails: "", customState: "", activity: "playing", statusText: "app", image: "logo", imageUrl: "", imageText: "", idleDetails: "", idleState: "", onlyInGame: false, button1Label: "", button1Url: "", button2Label: "", button2Url: "" }, onlineCount: true, news: true, restartEveryH: 0, closeAfterH: 0, showSponsor: true, signInWatch: true, toggleHotkey: "", tileHotkey: "", minimizeHotkey: "", minimizeOnLaunch: false, microWidth: 320, microHeight: 240, tinyOnLaunch: false, panicHotkey: "", cleanLogs: false, fpsCap: 0, lowGraphics: true, skipSplash: false, protectMain: true, muteOnLaunch: false, windowLayout: "off", layoutMonitor: "", keepSpots: false, lighterRendering: true, renderFlags: { msaa: "x1", texture: "lowest", mode: "default", graySky: false, noGrass: true, lowestFrm: true, pauseVoxelizer: false },
   askBrowserLinks: false, customFlags: {}, customFlagsScope: "global", lockPurchases: true, rolimonsValues: false,
   allowPublicNetworks: true, language: "", modsOn: true, modsAck: false, onboarded: false,
   remote: { enabled: false, pcName: "", blockOnPublicNetwork: false, relayUrl: "wss://remote.roalt.dev/ws/remote", allowViewPreviews: true },
@@ -1283,6 +1283,20 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       instancesChanged();
       return args.on ? (args.size ?? [settings.microWidth, settings.microHeight]) : [800, 600];
     }
+    case "rpc_preview": {
+      // As rpc::status, roughly: enough to see the page's preview follow the settings.
+      const r = settings.discordRpc;
+      const playing = instances.some((i) => i.state === "inGame");
+      const shown = settings.discordPresence && (playing || !r.onlyInGame);
+      const idle = (a: string, b: string) => (!playing && a.trim() ? a : b.trim() ? b : null);
+      const details = idle(r.idleDetails, r.customDetails) ?? (playing ? (r.showGame ? "Playing Blox Fruits" : "Playing a Roblox game") : "Idling");
+      const state = idle(r.idleState, r.customState) ?? (r.showCount ? `Running ${instances.length} alts` : null);
+      const own = [[r.button1Label, r.button1Url], [r.button2Label, r.button2Url]].filter(([l, u]) => l.trim() && u.startsWith("https://")).map(([l]) => l);
+      const image = r.image === "none" ? null : r.image === "custom" && r.imageUrl.startsWith("https://") ? r.imageUrl : "roalt";
+      return { shown, activity: r.activity, statusText: r.statusText, details: shown ? details : "", state: shown ? state : null, image: shown ? image : null, imageText: r.imageText || "RoALT · Managing Roblox alts", elapsed: r.showElapsed, buttons: shown && r.showButtons ? (own.length ? own : ["Get RoALT", "Join Discord"]) : [] };
+    }
+    case "monitors":
+      return [{ id: String.raw`\\.\DISPLAY1`, width: 2560, height: 1440, primary: true }, { id: String.raw`\\.\DISPLAY2`, width: 1920, height: 1080, primary: false }];
     case "layout_preview_stop":
       return null;
     case "layout_preview":

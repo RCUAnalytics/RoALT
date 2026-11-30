@@ -78,6 +78,11 @@ impl AppError {
         matches!(self, Self::Roblox(why) if why == "HTTP 403")
     }
 
+    /// One a VPN often causes: Roblox refusing, checking or limiting its address, or unreachable.
+    fn vpn_may_cause(&self) -> bool {
+        matches!(self, Self::Challenge | Self::RateLimited(_) | Self::Network(_)) || self.is_forbidden()
+    }
+
     /// Logs this error (English, secret-free like every message) at a level fit for its kind.
     pub fn log(&self) {
         let level = match self {
@@ -120,6 +125,10 @@ pub struct ErrorPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub code: Option<String>,
+    /// What may help, in the current language (a VPN is on and this is an error one causes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hint: Option<String>,
 }
 
 impl Serialize for AppError {
@@ -130,6 +139,7 @@ impl Serialize for AppError {
             kind: self.kind().into(),
             message: self.message(),
             code: self.is_forbidden().then(|| "forbidden".into()),
+            hint: (self.vpn_may_cause() && crate::network::vpn_on()).then(crate::network::vpn_hint),
         }
         .serialize(s)
     }

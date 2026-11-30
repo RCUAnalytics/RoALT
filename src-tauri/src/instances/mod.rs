@@ -20,4 +20,4 @@ mod tracker;
 
 pub mod rejoin;
 pub mod remote_input;
-pub use tracker::{LOG_SKEW_SECS, Tracker, Transition, auth_failed, challenged, closed, frame_size, hung, layout_batch_done, unexpected, wrong_account};
+pub use tracker::{LOG_SKEW_SECS, Tracker, Transition, auth_failed, challenged, closed, SPOTS_KEY, frame_size, hung, layout_area, layout_batch_done, unexpected, wrong_account};

@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "hindi na valid ang cookie nito. Mag-sign in ulit dito.",
   "Roblox wants a human check. Sign in to it again.": "Humihingi ang Roblox ng human check. Mag-sign in ulit dito.",
   "its sign-in hasn't been checked yet. Check it first.": "hindi pa na-check ang sign-in nito. I-check muna.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Humihingi ang Roblox ng human check para kay {name}. Mag-sign in ulit gamit ang Magdagdag ng account > Mag-sign in gamit ang Roblox.",
   "The vault locked. Unlock it.": "Na-lock ang vault. I-unlock ito.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "Nag-sign in ang client ni {name} bilang ibang account. Isara ang client na iyon at i-on ang Settings > Protektahan ang sign-in ng bawat client.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Humihingi ang Roblox ng human check para kay {name}. Tapusin ito sa client na iyon o isara ito.",
   "{why}, then launch the accounts that were cancelled.": "{why}, tapos i-launch ang accounts na nakansela.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Hindi naka-install ang Roblox. I-install mula sa roblox.com, tapos subukan ulit. (Hindi magagamit ang version sa Microsoft Store: i-install ang galing sa roblox.com.)",
   "Roblox's folder is unknown.": "Hindi alam ang folder ng Roblox.",
@@ -432,5 +430,8 @@
   "Remote device watching": "May remote device na nanonood",
   "Stop remote watching": "Itigil ang remote na panonood",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Masyadong luma ang bersyong ito ng RoALT para sa Remote. I-update ang RoALT para magamit ulit ang Remote.",
-  "Remote is paused. Resume it before pairing a device.": "Naka-pause ang Remote. Ituloy ito bago mag-pair ng device."
+  "Remote is paused. Resume it before pairing a device.": "Naka-pause ang Remote. Ituloy ito bago mag-pair ng device.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Humihingi ang Roblox ng human check sa ilang account nang sunod-sunod. Maghintay ng ilang minuto.",
+  "Links must start with https:// and have no spaces.": "Dapat magsimula sa https:// ang mga link at walang espasyo.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Mukhang naka-on ang VPN, at mas madalas tanggihan ng Roblox ang mga VPN address. Subukan nang wala ito, o ialis ang Roblox at RoALT dito (split tunneling)."
 }
