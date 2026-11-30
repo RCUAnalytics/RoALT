@@ -1,0 +1,32 @@
+name: Build RoALT (custom relay)
+
+# Builds RoALT's Windows installer with the developer flag (-Dev), which shows the Relay URL box
+# in Settings -> Remote Dashboard so the app can use wss://remote.rcuanalytics.org/ws/remote.
+# Run it by hand: Actions -> "Build RoALT (custom relay)" -> Run workflow.
+# The installer appears under the run's "Artifacts" when it finishes (about 20-30 minutes).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Inno Setup 6.6+
+        run: choco upgrade innosetup --no-progress -y
+      - name: Build installer (-Dev)
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Dev
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RoALT-custom-relay-installer
+          path: installers/*.exe
+          if-no-files-found: error
+          retention-days: 30
