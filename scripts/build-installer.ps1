@@ -8,13 +8,13 @@
   C++ workload), Node.js and Inno Setup 6 (https://jrsoftware.org/isdl.php).
 
 .PARAMETER Dev
-  Also keeps a copy as installers\RoALT-Setup-<version>-dev-<yyyyMMdd-HHmm>.exe: one installer
-  per change, earlier ones never overwritten. The build never offers a RoALT update (ROALT_DEV,
+  Also keeps a copy as Downloads\RoALT-Setup-<version>-dev-<yyyyMMdd-HHmm>.exe (its symbols in
+  installers\<that name>-symbols): one installer per change, earlier ones never overwritten. The build never offers a RoALT update (ROALT_DEV,
   self_update.rs): the published release would replace it with older code.
 
 .PARAMETER Qa
   The QA team's build: as -Dev (no RoALT updates, symbols kept), named
-  installers\RoALT-Setup-<version>-qa-<yyyyMMdd-HHmm>.exe, and the first-run setup replays every time
+  Downloads\RoALT-Setup-<version>-qa-<yyyyMMdd-HHmm>.exe, and the first-run setup replays every time
   RoALT starts (VITE_ROALT_QA, features/onboarding/qa.ts). Never published: release.yml passes neither.
 
 .EXAMPLE
@@ -109,11 +109,13 @@ if ($LASTEXITCODE -ne 0) { Stop-Build "ISCC failed (exit $LASTEXITCODE)" 'fix th
 
 $setup = Get-Item "$root\dist-installer\RoALT-Setup-$version.exe"
 if ($indev) {
-    New-Item -ItemType Directory -Force "$root\installers" | Out-Null
     $kind = if ($Qa) { 'qa' } else { 'dev' }
-    $setup = Copy-Item $setup.FullName "$root\installers\RoALT-Setup-$version-$kind-$(Get-Date -Format 'yyyyMMdd-HHmm').exe" -PassThru
-    # This build's exe and PDB beside it: what names its frames in a watchdog log line.
-    $syms = New-Item -ItemType Directory -Force ($setup.FullName -replace '\.exe$', '-symbols')
+    $name = "RoALT-Setup-$version-$kind-$(Get-Date -Format 'yyyyMMdd-HHmm')"
+    # The Downloads folder wherever the user moved it (shell:Downloads follows the Known Folder).
+    $downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+    $setup = Copy-Item $setup.FullName "$downloads\$name.exe" -PassThru
+    # This build's exe and PDB under the installer's name: what names its frames in a watchdog log line.
+    $syms = New-Item -ItemType Directory -Force "$root\installers\$name-symbols"
     Copy-Item $exe, ($exe -replace '\.exe$', '.pdb') $syms.FullName
 }
 Write-Host ''

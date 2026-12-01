@@ -3,7 +3,34 @@
 What changed in each RoALT release. Patch releases between these list their commits on
 [GitHub Releases](https://github.com/inspectsoftware/RoALT/releases).
 
-## 1.4.0 (unreleased)
+## 1.5.0 (2026-11-30)
+
+### New
+
+- **Rich Presence your way.** The Discord page can now change the activity word (Playing,
+  Watching, Listening to, Competing in), what shows next to your name in member lists, separate
+  lines while idling, the picture (RoALT logo, the game's icon, your own link, or none) and its
+  hover text, and two buttons of your own. New placeholders: `{ingame}` (accounts in a game) and
+  `{games}`. Quick looks give you a starting point, a live preview shows what Discord shows, and
+  "Only while in a game" hides it the rest of the time.
+- **Pick the layout's monitor.** With two or more monitors, Play › Window layout lets you choose
+  which one the clients are laid out on. If that monitor is unplugged, RoALT's own is used.
+- **Remember each account's spot.** Turn it on under Play › Window layout and every account goes
+  back to the same spot, also after RoALT restarts. Spots of accounts that aren't running stay
+  empty.
+- **VPN hint.** When Roblox refuses a sign-in (error 403), asks for a human check, limits requests
+  or can't be reached while a VPN is on, RoALT says so and suggests trying without it or leaving
+  Roblox and RoALT out of it (split tunneling).
+
+### Changed
+
+- **One human check no longer stops a batch.** That account fails, the rest go on more slowly, and
+  only a second refusal or check in a row stops the batch. Accounts that need a check get a Sign in
+  again button in the launch progress.
+- **Closing Roblox closes it completely.** When a client ends, RoALT also closes the idle copy
+  Roblox leaves in the tray.
+
+## 1.4.0 (2026-11-25)
 
 ### New
 

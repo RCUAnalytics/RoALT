@@ -3,10 +3,11 @@ import { flushSync } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { api, type AccountSummary, type Favourite, type JoinCandidate, type SameServer } from "../../api";
 import { browseAs } from "../../app/navigation";
-import { publicBlock, useBulk, useFavourites, useGame, useGroups, useInstances, useMultiStatus, useNetwork, useRobloxClient, useSetSettings, useSettings, withGroupDefaults } from "../../data";
+import { publicBlock, useBulk, useFavourites, useGame, useGroups, useInstances, useMonitors, useMultiStatus, useNetwork, useRobloxClient, useSetSettings, useSettings, withGroupDefaults } from "../../data";
 import { fmtNum, t } from "../../i18n";
 import { announce, overlayOpen } from "../../ui/a11y";
 import { Disclosure } from "../../ui/Bits";
+import { Select } from "../../ui/Field";
 import { Button, IconButton } from "../../ui/Button";
 import { NumberField, OffOrNumberField, Segmented, Switch } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
@@ -115,6 +116,7 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
   const network = useNetwork().data;
   const delayMs = settings?.launchDelayMs ?? 6000;
   const layout = settings?.windowLayout ?? "off";
+  const monitors = useMonitors(layout !== "off").data;
   const setSettings = useSetSettings();
   const activity = useLaunchActivity();
   const [joinOpen, setJoinOpen] = useState(false);
@@ -449,12 +451,32 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
                           // Picking Fit or Tiny shows where the windows will go right away.
                           onChange={(windowLayout) => setSettings.mutate({ windowLayout }, { onSuccess: () => windowLayout !== "off" && chosen.length > 0 && previewLayout() })}
                         />
+                        {layout !== "off" && monitors && monitors.length > 1 && (
+                          <Select
+                            className="enter"
+                            aria-label={t("launch.layoutMonitor")}
+                            value={monitors.some((m) => m.id === settings?.layoutMonitor) ? settings!.layoutMonitor : ""}
+                            options={[
+                              { value: "", label: t("launch.monitorRoalt") },
+                              ...monitors.map((m, i) => ({
+                                value: m.id,
+                                label: t(m.primary ? "launch.monitorMain" : "launch.monitorN", { n: m.id.match(/\d+$/)?.[0] ?? i + 1, w: m.width, h: m.height }),
+                              })),
+                            ]}
+                            onChange={(layoutMonitor) => setSettings.mutate({ layoutMonitor }, { onSuccess: () => chosen.length > 0 && previewLayout() })}
+                          />
+                        )}
                         {layout !== "off" && (
                           <Button size="md" className="enter" icon={previewing ? "eyeOff" : "eye"} data-tip={previewing ? undefined : t("launch.layoutPreviewHint")} onClick={previewing ? stopPreview : previewLayout}>
                             {previewing ? t("launch.layoutPreviewStop") : t("launch.layoutPreview")}
                           </Button>
                         )}
                       </Option>
+                      {layout !== "off" && (
+                        <Option id="play-opt-spots" label={t("launch.keepSpots")} hint={t("launch.keepSpotsHint")}>
+                          <Switch label={t("launch.keepSpots")} checked={settings?.keepSpots ?? false} onChange={(keepSpots) => setSettings.mutate({ keepSpots })} />
+                        </Option>
+                      )}
                       <Option id="play-opt-rejoin" label={t("launch.autoRejoin")} hint={t("play.autoRejoinHint")}>
                         <Switch label={t("launch.autoRejoin")} checked={settings?.autoRejoin ?? false} onChange={(autoRejoin) => setSettings.mutate({ autoRejoin })} />
                       </Option>

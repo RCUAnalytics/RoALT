@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "ملف تعريف الارتباط الخاص به لم يعد صالحًا. سجّل الدخول إليه مجددًا.",
   "Roblox wants a human check. Sign in to it again.": "يطلب Roblox التحقق البشري. سجّل الدخول إليه مجددًا.",
   "its sign-in hasn't been checked yet. Check it first.": "لم يُفحص تسجيل دخوله بعد. افحصه أولًا.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "يطلب Roblox التحقق البشري لـ {name}. سجّل الدخول إليه مجددًا عبر إضافة حساب > تسجيل الدخول عبر Roblox.",
   "The vault locked. Unlock it.": "قُفلت الخزنة. افتحها.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "سجّل عميل {name} الدخول بحساب آخر. أغلق ذلك العميل وفعّل الإعدادات > حماية تسجيل دخول كل عميل.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "يطلب Roblox التحقق البشري لـ {name}. أكمله في ذلك العميل أو أغلقه.",
   "{why}, then launch the accounts that were cancelled.": "{why}، ثم شغّل الحسابات التي أُلغيت.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox غير مثبَّت. ثبّته من roblox.com، ثم حاول مجددًا. (لا يمكن استخدام إصدار Microsoft Store: ثبّت الإصدار من roblox.com.)",
   "Roblox's folder is unknown.": "مجلد Roblox غير معروف.",
@@ -480,5 +478,8 @@
   "Remote device watching": "جهاز عن بُعد يشاهد",
   "Stop remote watching": "إيقاف المشاهدة عن بُعد",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "إصدار RoALT هذا قديم جدًا على Remote. حدّث RoALT لتستخدم Remote من جديد.",
-  "Remote is paused. Resume it before pairing a device.": "Remote متوقف مؤقتًا. استأنفه قبل اقتران جهاز."
+  "Remote is paused. Resume it before pairing a device.": "Remote متوقف مؤقتًا. استأنفه قبل اقتران جهاز.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "يطلب Roblox التحقق البشري من عدة حسابات متتالية. انتظر بضع دقائق.",
+  "Links must start with https:// and have no spaces.": "يجب أن تبدأ الروابط بـ https:// وألا تحتوي على مسافات.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "يبدو أن شبكة VPN قيد التشغيل، وRoblox يرفض عناوين VPN أكثر من غيرها. جرّب بدونها، أو استثنِ Roblox وRoALT منها (تقسيم الأنفاق)."
 }

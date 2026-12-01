@@ -198,10 +198,8 @@
   "its cookie is no longer valid. Sign in to it again.": "dess cookie är inte längre giltig. Logga in på det igen.",
   "Roblox wants a human check. Sign in to it again.": "Roblox vill ha en mänsklig kontroll. Logga in på det igen.",
   "its sign-in hasn't been checked yet. Check it first.": "dess inloggning har inte kontrollerats än. Kontrollera den först.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox vill ha en mänsklig kontroll för {name}. Logga in på det igen med Lägg till konto > Logga in med Roblox.",
   "The vault locked. Unlock it.": "Valvet låstes. Lås upp det.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "{name}s klient loggade in som ett annat konto. Stäng den klienten och slå på Inställningar > Skydda varje klients inloggning.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox vill ha en mänsklig kontroll för {name}. Slutför den i klienten eller stäng den.",
   "{why}, then launch the accounts that were cancelled.": "{why}, och starta sedan kontona som avbröts.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox är inte installerat. Installera det från roblox.com och försök igen. (Versionen från Microsoft Store kan inte användas: installera den från roblox.com.)",
   "Roblox's folder is unknown.": "Roblox mapp är okänd.",
@@ -432,5 +430,8 @@
   "Remote device watching": "En fjärrenhet tittar",
   "Stop remote watching": "Stoppa fjärrvisning",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Den här versionen av RoALT är för gammal för Remote. Uppdatera RoALT för att använda Remote igen.",
-  "Remote is paused. Resume it before pairing a device.": "Remote är pausat. Återuppta det innan du parkopplar en enhet."
+  "Remote is paused. Resume it before pairing a device.": "Remote är pausat. Återuppta det innan du parkopplar en enhet.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox vill ha en mänsklig kontroll från flera konton i rad. Vänta några minuter.",
+  "Links must start with https:// and have no spaces.": "Länkar måste börja med https:// och får inte innehålla mellanslag.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Det verkar som att en VPN är på, och Roblox nekar VPN-adresser oftare. Försök utan den, eller undanta Roblox och RoALT från den (delad tunnel)."
 }

@@ -241,7 +241,7 @@ const LINK_ENTRIES: readonly Entry[] = [
   { id: "acct.launchArgs", place: accounts, label: "accounts.detail.launchArgs", control: LINK, aliases: ["args"] },
   { id: "acct.fpsCap", place: accounts, label: "accounts.detail.fpsCap", hint: "accounts.detail.fpsCapHint", control: LINK, aliases: ["fps"] },
   { id: "acct.customFlags", place: accounts, label: "flags.title", hint: "flags.accountHint", control: LINK, aliases: ["fflags", "fastflags", "flags"] },
-  { id: "launch.windowLayout", place: { view: "launch", link: true }, label: "launch.layout", hint: "launch.layoutHint", field: "windowLayout", control: LINK, aliases: ["tile", "fit", "tiny"] },
+  { id: "launch.windowLayout", place: { view: "launch", link: true }, label: "launch.layout", hint: "launch.layoutHint", field: "windowLayout", control: LINK, aliases: ["tile", "fit", "tiny", "monitor", "spot", "remember"] },
   { id: "launch.fpsCap", place: { view: "launch", link: true }, label: "launch.fpsCap", hint: "launch.fpsHint", control: LINK, aliases: ["fps"] },
   { id: "client.antiAfk", place: { view: "dashboard", link: true }, label: "launch.limits.antiAfkClient", control: LINK, aliases: ["afk"] },
   { id: "mods.on", place: { view: "mods", link: true }, label: "mods.useMods", hint: "mods.lead", control: LINK, aliases: ["mods", "modpack", "textures", "sounds", "sky", "cursor", "font", "bloxstrap"] },

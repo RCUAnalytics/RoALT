@@ -1,5 +1,6 @@
 //! Discord rich presence (`Settings.discord_presence` + `Settings.discord_rpc`): "Playing RoALT",
 //! idling or with the game and how many alts run, plus optional Get RoALT / Join Discord buttons.
+//! Everything it shows can be changed: the verb, the lines (idle ones too), the picture, the buttons.
 //!
 //! Spoken to the Discord app on this PC over its local IPC pipe `\\.\pipe\discord-ipc-N`: each
 //! frame is an opcode and a length (u32 LE each), then JSON. Every read and write uses overlapped
@@ -20,8 +21,8 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::App;
-use crate::commands::{cached_game_name, now_ms};
-use crate::model::{DiscordRpc, Instance, InstanceState};
+use crate::commands::{cached_game, now_ms};
+use crate::model::{DiscordRpc, Instance, InstanceState, RpcActivity, RpcImage, RpcPreview, RpcStatusText};
 
 /// The "RoALT" application on Discord's Developer Portal; its art asset `roalt` is the logo.
 const CLIENT_ID: &str = "1565066775752741165";
@@ -157,27 +158,50 @@ fn send(pipe: &File, activity: &Value, nonce: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Substitutes `{game}` and `{count}` in a custom RPC line (capped at Discord's 128-char limit).
-fn render_custom(template: &str, game: &str, count: usize) -> String {
+/// What a custom line can say: `{game}`, `{count}` (clients open), `{ingame}` (clients in a game)
+/// and `{games}` (games being played).
+struct Vars<'a> {
+    game: &'a str,
+    count: usize,
+    in_game: usize,
+    games: usize,
+}
+
+/// A custom line with its placeholders filled, capped at Discord's 128 chars (pure).
+fn render(template: &str, v: &Vars) -> String {
     template
         .trim()
-        .replace("{game}", game)
-        .replace("{count}", &count.to_string())
+        .replace("{game}", v.game)
+        .replace("{count}", &v.count.to_string())
+        .replace("{ingame}", &v.in_game.to_string())
+        .replace("{games}", &v.games.to_string())
         .chars()
         .take(128)
         .collect()
 }
 
+/// A link Discord takes for a picture or a button (pure).
+pub fn is_link(url: &str) -> bool {
+    url.starts_with("https://") && url.len() <= 512 && !url.contains(char::is_whitespace)
+}
+
 /// What the profile shows (pure), respecting `DiscordRpc` options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Presence {
+    activity: RpcActivity,
+    status_text: RpcStatusText,
     details: String,
     state: Option<String>,
+    /// The asset key `roalt` or a link; None: no picture.
+    image: Option<String>,
+    image_text: String,
     show_elapsed: bool,
-    show_buttons: bool,
+    buttons: Vec<(String, String)>,
 }
 
-fn status(instances: &[Instance], cfg: &DiscordRpc, game_name: impl Fn(i64) -> Option<String>) -> Presence {
+/// The presence for `instances`, None when nothing is to show (`only_in_game` while idling).
+/// `game`: a place's cached name and icon link.
+fn status(instances: &[Instance], cfg: &DiscordRpc, game: impl Fn(i64) -> Option<(String, Option<String>)>) -> Option<Presence> {
     let live: Vec<&Instance> = instances.iter().filter(|i| i.state != InstanceState::Exited).collect();
     let mut games: Vec<(i64, usize, i64)> = Vec::new(); // place, clients, first start
     for i in live.iter().filter(|i| i.state == InstanceState::InGame) {
@@ -191,8 +215,16 @@ fn status(instances: &[Instance], cfg: &DiscordRpc, game_name: impl Fn(i64) -> O
         }
     }
     let top = games.iter().max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
-    let resolved_game = top.and_then(|t| game_name(t.0));
-    let game_label = resolved_game.as_deref().unwrap_or("Roblox");
+    if cfg.only_in_game && top.is_none() {
+        return None;
+    }
+    let (resolved_game, icon) = top.and_then(|t| game(t.0)).map_or((None, None), |(name, icon)| (Some(name), icon));
+    let vars = Vars {
+        game: resolved_game.as_deref().unwrap_or("Roblox"),
+        count: live.len(),
+        in_game: games.iter().map(|g| g.1).sum(),
+        games: games.len(),
+    };
 
     let auto_details = match top {
         None => tr!("Idling"),
@@ -216,39 +248,107 @@ fn status(instances: &[Instance], cfg: &DiscordRpc, game_name: impl Fn(i64) -> O
             n => trn!(live.len(), "{n} alt · {games} games", "{n} alts · {games} games", games = n),
         })
     };
+    // While idling the idle lines win, else the custom ones; blank ones leave the automatic text.
+    let line = |idle: &str, custom: &str| {
+        let t = if top.is_none() && !idle.trim().is_empty() { idle } else { custom };
+        (!t.trim().is_empty()).then(|| render(t, &vars))
+    };
+    let details = line(&cfg.idle_details, &cfg.custom_details).unwrap_or(auto_details);
+    let state = line(&cfg.idle_state, &cfg.custom_state).or(auto_state);
 
-    let details = if !cfg.custom_details.trim().is_empty() {
-        render_custom(&cfg.custom_details, game_label, live.len())
-    } else {
-        auto_details
+    let logo = || "roalt".to_owned();
+    let image = match cfg.image {
+        RpcImage::Logo => Some(logo()),
+        RpcImage::Game => Some(icon.unwrap_or_else(logo)),
+        RpcImage::Custom => Some(if is_link(&cfg.image_url) { cfg.image_url.clone() } else { logo() }),
+        RpcImage::None => None,
     };
-    let state = if !cfg.custom_state.trim().is_empty() {
-        Some(render_custom(&cfg.custom_state, game_label, live.len()))
+    let image_text = if cfg.image_text.trim().is_empty() {
+        format!("RoALT · {}", tr!("Managing Roblox alts"))
     } else {
-        auto_state
+        render(&cfg.image_text, &vars)
     };
-    Presence { details, state, show_elapsed: cfg.show_elapsed, show_buttons: cfg.show_buttons }
+    let own: Vec<(String, String)> = [(&cfg.button1_label, &cfg.button1_url), (&cfg.button2_label, &cfg.button2_url)]
+        .into_iter()
+        .filter(|(label, url)| !label.trim().is_empty() && is_link(url))
+        .map(|(label, url)| (label.trim().chars().take(32).collect(), url.clone()))
+        .collect();
+    let buttons = match (cfg.show_buttons, own.is_empty()) {
+        (false, _) => Vec::new(),
+        (true, false) => own,
+        (true, true) => vec![(tr!("Get RoALT"), DOWNLOAD.to_owned()), (tr!("Join Discord"), INVITE.to_owned())],
+    };
+    Some(Presence { activity: cfg.activity, status_text: cfg.status_text, details, state, image, image_text, show_elapsed: cfg.show_elapsed, buttons })
 }
 
-/// The full activity for `Presence`, with the time that status began.
+/// The full activity for `Presence`, with the time that status began. The type and the status
+/// display only when not Discord's defaults, so a Discord that doesn't know them shows the rest.
 fn activity(p: &Presence, since_ms: i64) -> Value {
-    let mut obj = json!({
-        "details": p.details,
-        "assets": { "large_image": "roalt", "large_text": format!("RoALT · {}", tr!("Managing Roblox alts")) },
-    });
+    let mut obj = json!({ "details": p.details });
+    if let Some(image) = &p.image {
+        obj["assets"] = json!({ "large_image": image, "large_text": p.image_text });
+    }
     if let Some(state) = &p.state {
         obj["state"] = json!(state);
     }
     if p.show_elapsed {
         obj["timestamps"] = json!({ "start": since_ms / 1000 });
     }
-    if p.show_buttons {
-        obj["buttons"] = json!([
-            { "label": tr!("Get RoALT"), "url": DOWNLOAD },
-            { "label": tr!("Join Discord"), "url": INVITE },
-        ]);
+    if !p.buttons.is_empty() {
+        obj["buttons"] = p.buttons.iter().map(|(label, url)| json!({ "label": label, "url": url })).collect();
+    }
+    let kind = match p.activity {
+        RpcActivity::Playing => 0,
+        RpcActivity::Listening => 2,
+        RpcActivity::Watching => 3,
+        RpcActivity::Competing => 5,
+    };
+    if kind != 0 {
+        obj["type"] = json!(kind);
+    }
+    let shows = match p.status_text {
+        RpcStatusText::App => 0,
+        RpcStatusText::State => 1,
+        RpcStatusText::Details => 2,
+    };
+    if shows != 0 {
+        obj["status_display_type"] = json!(shows);
     }
     obj
+}
+
+/// What Discord shows now for the saved settings and the running clients (the Discord page's preview).
+pub fn preview(s: &App) -> crate::error::Result<RpcPreview> {
+    let v = s.db.settings()?;
+    let cfg = &v.discord_rpc;
+    let p = v.discord_presence.then(|| status(&s.tracker.list(), cfg, |p| game_of(s, p))).flatten();
+    let empty = RpcPreview {
+        shown: false,
+        activity: cfg.activity,
+        status_text: cfg.status_text,
+        details: String::new(),
+        state: None,
+        image: None,
+        image_text: String::new(),
+        elapsed: false,
+        buttons: Vec::new(),
+    };
+    Ok(p.map_or(empty, |p| RpcPreview {
+        shown: true,
+        activity: p.activity,
+        status_text: p.status_text,
+        details: p.details,
+        state: p.state,
+        image: p.image,
+        image_text: p.image_text,
+        elapsed: p.show_elapsed,
+        buttons: p.buttons.into_iter().map(|b| b.0).collect(),
+    }))
+}
+
+/// A place's cached name and icon link (`commands::cached_game`).
+fn game_of(s: &App, place_id: i64) -> Option<(String, Option<String>)> {
+    cached_game(s, place_id).map(|g| (g.name, g.icon_url))
 }
 
 /// Keeps the presence in step on its own thread (pipe I/O is bounded by `IO_TIMEOUT_MS`).
@@ -270,7 +370,7 @@ pub fn spawn(app: AppHandle) {
             }
             settings_failed = settings.is_err();
             let (on, cfg) = settings.map(|v| (v.discord_presence, v.discord_rpc)).unwrap_or_default();
-            let want = on.then(|| status(&s.tracker.list(), &cfg, |p| cached_game_name(&s, p)));
+            let want = on.then(|| status(&s.tracker.list(), &cfg, |p| game_of(&s, p))).flatten();
             if want.as_ref().map(|w| &w.details) != shown.as_ref().map(|w| &w.details) {
                 since = now_ms();
             }
@@ -335,17 +435,19 @@ mod tests {
         }
     }
 
-    fn name(p: i64) -> Option<String> {
-        (p == 10).then(|| "Blox Fruits".into())
+    const ICON: &str = "https://tr.rbxcdn.com/blox-fruits.png";
+
+    fn name(p: i64) -> Option<(String, Option<String>)> {
+        (p == 10).then(|| ("Blox Fruits".into(), Some(ICON.into())))
     }
 
     #[test]
     fn idles_until_a_client_is_in_a_game() {
         let def = DiscordRpc::default();
-        let p = status(&[], &def, name);
+        let p = status(&[], &def, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Idling", Some("Managing Roblox alts")));
         let joining = [inst(InstanceState::Joining, None, 1), inst(InstanceState::Exited, Some(10), 2)];
-        let p = status(&joining, &def, name);
+        let p = status(&joining, &def, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Idling", Some("1 alt open")));
     }
 
@@ -353,10 +455,10 @@ mod tests {
     fn shows_the_game_and_the_alt_count() {
         let def = DiscordRpc::default();
         let one = [inst(InstanceState::InGame, Some(10), 1)];
-        let p = status(&one, &def, name);
+        let p = status(&one, &def, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Playing Blox Fruits", Some("Running 1 alt")));
         let three = [inst(InstanceState::InGame, Some(10), 1), inst(InstanceState::InGame, Some(10), 2), inst(InstanceState::Starting, None, 3)];
-        let p = status(&three, &def, name);
+        let p = status(&three, &def, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Playing Blox Fruits", Some("Running 3 alts")));
     }
 
@@ -364,17 +466,17 @@ mod tests {
     fn picks_the_busiest_game_then_the_first_launched() {
         let def = DiscordRpc::default();
         let mixed = [inst(InstanceState::InGame, Some(20), 1), inst(InstanceState::InGame, Some(10), 2), inst(InstanceState::InGame, Some(10), 3)];
-        let p = status(&mixed, &def, name);
+        let p = status(&mixed, &def, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Playing Blox Fruits", Some("3 alts · 2 games")));
         let tie = [inst(InstanceState::InGame, Some(10), 5), inst(InstanceState::InGame, Some(20), 1)];
-        assert_eq!(status(&tie, &def, name).details, "Playing a Roblox game", "place 20 started first; its name isn't cached");
+        assert_eq!(status(&tie, &def, name).unwrap().details, "Playing a Roblox game", "place 20 started first; its name isn't cached");
     }
 
     #[test]
     fn respects_custom_rpc_settings() {
         let one = [inst(InstanceState::InGame, Some(10), 1), inst(InstanceState::InGame, Some(10), 2)];
         let hidden = DiscordRpc { show_game: false, show_count: false, show_elapsed: false, show_buttons: false, ..Default::default() };
-        let p = status(&one, &hidden, name);
+        let p = status(&one, &hidden, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Playing a Roblox game", None));
         let a = activity(&p, 5_000);
         assert!(a.get("state").is_none() && a.get("timestamps").is_none() && a.get("buttons").is_none());
@@ -384,7 +486,7 @@ mod tests {
             custom_state: "{count} accounts active".into(),
             ..Default::default()
         };
-        let p = status(&one, &custom, name);
+        let p = status(&one, &custom, name).unwrap();
         assert_eq!((p.details.as_str(), p.state.as_deref()), ("Grinding Blox Fruits", Some("2 accounts active")));
     }
 
@@ -398,10 +500,58 @@ mod tests {
 
     #[test]
     fn activity_has_both_buttons() {
-        let p = status(&[], &DiscordRpc::default(), name);
+        let p = status(&[], &DiscordRpc::default(), name).unwrap();
         let a = activity(&p, 5_000);
         assert_eq!(a["timestamps"]["start"], 5);
         assert_eq!(a["buttons"][0]["label"], "Get RoALT");
         assert_eq!(a["buttons"][1]["url"], INVITE);
+    }
+
+    #[test]
+    fn idle_lines_placeholders_and_hiding_while_idle() {
+        let cfg = DiscordRpc {
+            custom_details: "{ingame}/{count} in {game}".into(),
+            idle_details: "Idling".into(),
+            idle_state: "{count} open".into(),
+            ..Default::default()
+        };
+        let idle = [inst(InstanceState::Joining, None, 1)];
+        let p = status(&idle, &cfg, name).unwrap();
+        assert_eq!((p.details.as_str(), p.state.as_deref()), ("Idling", Some("1 open")));
+        let playing = [inst(InstanceState::InGame, Some(10), 1), inst(InstanceState::Joining, None, 2)];
+        let p = status(&playing, &cfg, name).unwrap();
+        assert_eq!(p.details, "1/2 in Blox Fruits", "the custom line while in a game");
+        assert_eq!(p.state.as_deref(), Some("Running 2 alts"), "no custom second line: automatic");
+        let hidden = DiscordRpc { only_in_game: true, ..Default::default() };
+        assert_eq!(status(&idle, &hidden, name), None, "nothing while idling");
+        assert!(status(&playing, &hidden, name).is_some());
+    }
+
+    #[test]
+    fn picture_verb_status_and_own_buttons() {
+        let playing = [inst(InstanceState::InGame, Some(10), 1)];
+        let cfg = DiscordRpc {
+            activity: RpcActivity::Watching,
+            status_text: RpcStatusText::Details,
+            image: RpcImage::Game,
+            image_text: "{games} game".into(),
+            button1_label: "My server".into(),
+            button1_url: "https://discord.gg/mine".into(),
+            button2_label: "Broken".into(),
+            button2_url: "http://insecure".into(),
+            ..Default::default()
+        };
+        let a = activity(&status(&playing, &cfg, name).unwrap(), 5_000);
+        assert_eq!((a["type"].as_i64(), a["status_display_type"].as_i64()), (Some(3), Some(2)));
+        assert_eq!((a["assets"]["large_image"].as_str(), a["assets"]["large_text"].as_str()), (Some(ICON), Some("1 game")));
+        assert_eq!(a["buttons"].as_array().map(Vec::len), Some(1), "a button without an https link is left out");
+        assert_eq!(a["buttons"][0]["url"], "https://discord.gg/mine");
+
+        let idle = DiscordRpc { image: RpcImage::Game, ..Default::default() };
+        assert_eq!(activity(&status(&[], &idle, name).unwrap(), 0)["assets"]["large_image"], "roalt", "no game: the logo");
+        let none = DiscordRpc { image: RpcImage::None, ..Default::default() };
+        let a = activity(&status(&[], &none, name).unwrap(), 0);
+        assert!(a.get("assets").is_none() && a.get("type").is_none() && a.get("status_display_type").is_none());
+        assert!(is_link("https://x.y/a.png") && !is_link("https://x.y/a b.png") && !is_link("javascript:alert(1)"));
     }
 }

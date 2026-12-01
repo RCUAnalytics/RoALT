@@ -198,10 +198,8 @@
   "its cookie is no longer valid. Sign in to it again.": "çerezi artık geçerli değil. Bu hesapta tekrar oturum açın.",
   "Roblox wants a human check. Sign in to it again.": "Roblox insan doğrulaması istiyor. Bu hesapta tekrar oturum açın.",
   "its sign-in hasn't been checked yet. Check it first.": "girişi henüz denetlenmedi. Önce denetleyin.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox {name} için insan doğrulaması istiyor. Hesap ekle > Roblox ile giriş yap ile bu hesapta tekrar oturum açın.",
   "The vault locked. Unlock it.": "Kasa kilitlendi. Kilidini açın.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "{name} istemcisi başka bir hesapla oturum açtı. O istemciyi kapatın ve Ayarlar > Her istemcinin oturumunu koru seçeneğini açın.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox {name} için insan doğrulaması istiyor. Bunu o istemcide tamamlayın veya istemciyi kapatın.",
   "{why}, then launch the accounts that were cancelled.": "{why}, ardından iptal edilen hesapları başlatın.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox yüklü değil. roblox.com'dan yükleyin, ardından tekrar deneyin. (Microsoft Store sürümü kullanılamaz: roblox.com'daki sürümü yükleyin.)",
   "Roblox's folder is unknown.": "Roblox'un klasörü bilinmiyor.",
@@ -432,5 +430,8 @@
   "Remote device watching": "Uzak bir cihaz izliyor",
   "Stop remote watching": "Uzaktan izlemeyi durdur",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Bu RoALT sürümü Remote için çok eski. Remote'u yeniden kullanmak için RoALT'ı güncelle.",
-  "Remote is paused. Resume it before pairing a device.": "Remote duraklatıldı. Bir cihaz eşleştirmeden önce devam ettir."
+  "Remote is paused. Resume it before pairing a device.": "Remote duraklatıldı. Bir cihaz eşleştirmeden önce devam ettir.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox art arda birkaç hesaptan insan doğrulaması istiyor. Birkaç dakika bekle.",
+  "Links must start with https:// and have no spaces.": "Bağlantılar https:// ile başlamalı ve boşluk içermemeli.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Görünüşe göre bir VPN açık ve Roblox VPN adreslerini daha sık reddediyor. VPN olmadan dene ya da Roblox ve RoALT'ı VPN dışında bırak (split tunneling)."
 }

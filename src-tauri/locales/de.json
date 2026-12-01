@@ -198,10 +198,8 @@
   "its cookie is no longer valid. Sign in to it again.": "sein Cookie ist nicht mehr gültig. Melde dich erneut an.",
   "Roblox wants a human check. Sign in to it again.": "Roblox will eine Prüfung, ob du ein Mensch bist. Melde dich erneut an.",
   "its sign-in hasn't been checked yet. Check it first.": "seine Anmeldung wurde noch nicht geprüft. Prüfe sie zuerst.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox will für {name} eine Prüfung, ob du ein Mensch bist. Melde dich über Konto hinzufügen > Mit Roblox anmelden erneut an.",
   "The vault locked. Unlock it.": "Der Tresor wurde gesperrt. Entsperre ihn.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "Der Client von {name} hat sich als anderes Konto angemeldet. Schließe diesen Client und schalte Einstellungen > Anmeldung jedes Clients schützen ein.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox will für {name} eine Prüfung, ob du ein Mensch bist. Schließe sie in diesem Client ab oder schließe ihn.",
   "{why}, then launch the accounts that were cancelled.": "{why}, starte dann die abgebrochenen Konten.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox ist nicht installiert. Installiere es von roblox.com und versuch es dann erneut. (Die Version aus dem Microsoft Store geht nicht: installiere die von roblox.com.)",
   "Roblox's folder is unknown.": "Der Ordner von Roblox ist unbekannt.",
@@ -432,5 +430,8 @@
   "Remote device watching": "Ein Gerät sieht per Fernzugriff zu",
   "Stop remote watching": "Fernzugriff-Zuschauen beenden",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Diese RoALT-Version ist zu alt für Remote. Aktualisiere RoALT, um Remote wieder zu nutzen.",
-  "Remote is paused. Resume it before pairing a device.": "Remote ist pausiert. Setze es fort, bevor du ein Gerät koppelst."
+  "Remote is paused. Resume it before pairing a device.": "Remote ist pausiert. Setze es fort, bevor du ein Gerät koppelst.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox will bei mehreren Konten nacheinander prüfen, ob du ein Mensch bist. Warte ein paar Minuten.",
+  "Links must start with https:// and have no spaces.": "Links müssen mit https:// beginnen und dürfen keine Leerzeichen enthalten.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Anscheinend ist ein VPN aktiv, und Roblox lehnt VPN-Adressen häufiger ab. Versuch es ohne, oder nimm Roblox und RoALT davon aus (Split-Tunneling)."
 }

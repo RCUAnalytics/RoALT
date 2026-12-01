@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HWND_TOP, IsIconic, IsZoomed, LWA_ALPHA,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
@@ -563,16 +563,15 @@ pub fn micro(id: &str, pid: u32, on: bool, size: (u32, u32)) -> Result<(u32, u32
     client_size(hwnd).ok_or_else(|| AppError::Invalid(tr!("That client's window has closed.")))
 }
 
-/// Lays the clients (instance id, pid) out in a grid on the work area (taskbar left free) of
-/// the monitor `near` is on: with `micro`, client areas of that size left to right and top to
+/// Lays the clients (instance id, pid) out in a grid on the work area `area` (`layout_area`):
+/// with `micro`, client areas of that size left to right and top to
 /// bottom (more than fit start over at the top, overlapping), each remembered as `micro` does;
 /// else cells sized so all fit, each as big as a 4:3 picture can be, and that is its normal size
 /// from then on (what `micro` remembered is dropped). Minimized clients stay so (Restore
 /// all first to include them), as do ones without a window or not responding. A cell under
 /// Roblox's minimum is kept small (`small_size`). Returns the ids given a cell, in cell order, each
 /// with the client size it is kept small at now (the tracker's `micro`), or None when placing it failed.
-pub fn tile(clients: &[(String, u32)], near: HWND, micro: Option<(u32, u32)>) -> Vec<(String, Option<Small>)> {
-    let Some(area) = work_area(near) else { return Vec::new() };
+pub fn tile(clients: &[(String, u32)], area: Rect, micro: Option<(u32, u32)>) -> Vec<(String, Option<Small>)> {
     let wins: Vec<(&str, u32, HWND)> = clients
         .iter()
         .filter_map(|(id, pid)| match process::main_window(*pid) {
@@ -607,19 +606,6 @@ pub const ROBLOX_MIN: (u32, u32) = (816, 638);
 pub fn small_size(cell: (i32, i32), frame: (i32, i32)) -> Option<(u32, u32)> {
     let (w, h) = ((cell.0 - frame.0).max(1) as u32, (cell.1 - frame.1).max(1) as u32);
     (w < ROBLOX_MIN.0 || h < ROBLOX_MIN.1).then_some((w, h))
-}
-
-/// The work area (taskbar left free) of the monitor `near` is on, as (x, y, w, h).
-pub fn work_area(near: HWND) -> Option<(i32, i32, i32, i32)> {
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: reads the monitor nearest to a window into a local with cbSize set; with
-    // MONITOR_DEFAULTTONEAREST there always is one.
-    if !unsafe { GetMonitorInfoW(MonitorFromWindow(near, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
-        log::warn!("monitor info unreadable, nothing laid out: {}", std::io::Error::last_os_error());
-        return None;
-    }
-    let w = mi.rcWork;
-    Some((w.left, w.top, w.right - w.left, w.bottom - w.top))
 }
 
 /// A window rect (x, y, width, height).

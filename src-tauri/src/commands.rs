@@ -1698,15 +1698,22 @@ pub fn bulk_current(s: State<'_, App>) -> Option<BulkProgress> {
 // ---------- servers ----------
 
 /// The game behind a place: name, creator, players, icon, whether it sells private servers.
-/// The game's name from what the app cached (`game_info`), however old; never asks Roblox.
+/// The game as the app cached it (`game_info`), however old; never asks Roblox.
+pub(crate) fn cached_game(s: &App, place_id: i64) -> Option<GameInfo> {
+    s.db.cache_get(&format!("game:{place_id}"), i64::MAX / 2, now_ms()).ok().flatten().and_then(|(json, _)| {
+        serde_json::from_str::<GameInfo>(&json).inspect_err(|e| log::debug!("cached game {place_id} unreadable: {e}")).ok()
+    })
+}
+
+/// The game's name from what the app cached (`cached_game`).
 pub(crate) fn cached_game_name(s: &App, place_id: i64) -> Option<String> {
-    s.db.cache_get(&format!("game:{place_id}"), i64::MAX / 2, now_ms())
-        .ok()
-        .flatten()
-        .and_then(|(json, _)| {
-            serde_json::from_str::<GameInfo>(&json).inspect_err(|e| log::debug!("cached game {place_id} unreadable: {e}")).ok()
-        })
-        .map(|g| g.name)
+    cached_game(s, place_id).map(|g| g.name)
+}
+
+/// What Discord shows now on the user's profile (`rpc::preview`).
+#[tauri::command]
+pub fn rpc_preview(s: State<'_, App>) -> Result<crate::model::RpcPreview> {
+    crate::rpc::preview(&s)
 }
 
 /// Cached for `settings.cache_minutes` (key `game:<place_id>`, JSON of `GameInfo`). No cookie.
@@ -2376,11 +2383,25 @@ async fn close_idle_tray_copies(s: &App) {
     if copies.is_empty() {
         return;
     }
-    log::info!("closing {} idle Roblox tray process(es) before a launch", copies.len());
+    log::info!("closing {} idle Roblox tray process(es)", copies.len());
     match close_all(copies, true, Duration::ZERO).await {
         Ok(results) => results.into_iter().filter_map(|r| r.err()).for_each(|e| log::warn!("could not close Roblox's tray process: {e}")),
         Err(e) => log::warn!("could not close Roblox's tray processes: {e}"),
     }
+}
+
+/// When to look for the tray copy Roblox starts as a client's window closes, after its end is seen.
+const TRAY_COPY_CHECKS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(12)];
+
+/// A client ended: closing Roblox leaves nothing behind, not even its tray copy.
+pub(crate) fn sweep_tray_copies(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for wait in TRAY_COPY_CHECKS {
+            tokio::time::sleep(wait).await;
+            close_idle_tray_copies(&app.state::<App>()).await;
+        }
+    });
 }
 
 #[tauri::command]
@@ -2663,7 +2684,7 @@ fn check_window_size((w, h): (u32, u32)) -> Result<()> {
     Ok(())
 }
 
-/// Lays every running client's window out in a grid on the monitor RoALT is on, `micro`-sized
+/// Lays every running client's window out in a grid on the layout's monitor (`layout_area`), `micro`-sized
 /// or as big as all fit (`window::tile`; hidden and minimized ones are left alone). How many it laid out.
 #[tauri::command]
 pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> Result<usize> {
@@ -2675,15 +2696,14 @@ pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> R
     // Held ones (Take control) stay where the user has them, layout or not.
     let left_alone = |id: &str| s.tracker.get(id).is_some_and(|i| i.held || played.contains(&i.account_id));
     let clients: Vec<(String, u32)> = s.tracker.clients().into_iter().filter(|c| !left_alone(&c.0)).map(|c| (c.0, c.1)).collect();
-    // As a number: a window handle can't cross threads.
-    let near = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map_or(0, |h| h.0 as isize);
+    let Some(area) = crate::instances::layout_area(&app, &v.layout_monitor) else {
+        log::warn!("monitor unreadable, nothing laid out");
+        return Ok(0);
+    };
     let size = micro.then_some((v.micro_width, v.micro_height));
     // A re-layout still placing stops: Tile places every window now.
     s.tracker.layout_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let cells = blocking(move || {
-        crate::instances::window::tile(&clients, windows::Win32::Foundation::HWND(near as *mut _), size)
-    })
-    .await?;
+    let cells = blocking(move || crate::instances::window::tile(&clients, area, size)).await?;
     for (id, placed) in &cells {
         if let Some(small) = placed {
             s.tracker.set_micro(id, *small);
@@ -2714,12 +2734,27 @@ pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> R
     Ok(cells.iter().filter(|c| c.1.is_some()).count())
 }
 
+/// The monitors the window layout can use, in Windows' order.
+#[tauri::command]
+pub fn monitors(app: AppHandle) -> Result<Vec<crate::model::MonitorInfo>> {
+    let primary = app.primary_monitor()?.and_then(|m| m.name().cloned());
+    Ok(app
+        .available_monitors()?
+        .into_iter()
+        .filter_map(|m| {
+            let id = m.name()?.clone();
+            let size = m.size();
+            Some(crate::model::MonitorInfo { primary: primary.as_ref() == Some(&id), id, width: size.width, height: size.height })
+        })
+        .collect())
+}
+
 /// How long the layout preview stays on screen.
 const PREVIEW_FOR: Duration = Duration::from_secs(6);
 /// Bumped by each preview: an older one's timer leaves a newer window alone.
 static PREVIEW_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Draws the window layout's spots for launching `account_ids` (in list order) over RoALT's monitor
+/// Draws the window layout's spots for launching `account_ids` (in list order) over the layout's monitor
 /// for a few seconds: numbered (launch order) with the account's name, spots of clients already
 /// running marked `running` (the caller's translated word). The same slots and cells a launch gets
 /// (`Tracker::preview_slots`, `window::slot_rect`). The window is see-through and click-through,
@@ -2736,8 +2771,7 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
     let accounts = s.db.accounts()?;
     let played = crate::instances::limits::played(&s);
     let ids: Vec<i64> = account_ids.iter().copied().filter(|id| accounts.iter().any(|a| a.id == *id) && !played.contains(id)).collect();
-    let main = app.get_webview_window("main").ok_or(AppError::Internal("no main window".into()))?;
-    let area = crate::instances::window::work_area(main.hwnd()?).ok_or(AppError::Internal("monitor unreadable".into()))?;
+    let area = crate::instances::layout_area(&app, &v.layout_monitor).ok_or(AppError::Internal("monitor unreadable".into()))?;
     let (slots, live) = s.tracker.preview_slots(&ids);
     let frame = crate::instances::frame_size(s.tracker.clients().iter().map(|c| c.1));
     let name = |id: i64| accounts.iter().find(|a| a.id == id).map(crate::launcher::bulk::name_of).unwrap_or_default();
@@ -4073,6 +4107,13 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     if let Some(p) = patch.protect_main { v.protect_main = p }
     if let Some(m) = patch.mute_on_launch { v.mute_on_launch = m }
     if let Some(l) = patch.window_layout { v.window_layout = l }
+    if let Some(m) = patch.layout_monitor {
+        if m.len() > 64 {
+            return Err(AppError::Internal("monitor name too long".into()));
+        }
+        v.layout_monitor = m;
+    }
+    if let Some(k) = patch.keep_spots { v.keep_spots = k }
     if let Some(a) = patch.anti_afk {
         // Roblox disconnects after 20 idle minutes.
         if !(1..=19).contains(&a.interval_min) {
@@ -4093,8 +4134,19 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     if let Some(u) = self_update { v.self_update = u }
     if let Some(p) = patch.discord_presence { v.discord_presence = p }
     if let Some(mut r) = patch.discord_rpc {
-        r.custom_details = r.custom_details.trim().chars().take(128).collect();
-        r.custom_state = r.custom_state.trim().chars().take(128).collect();
+        let line = |t: &str, max: usize| t.trim().chars().take(max).collect::<String>();
+        for t in [&mut r.custom_details, &mut r.custom_state, &mut r.idle_details, &mut r.idle_state, &mut r.image_text] {
+            *t = line(t, 128);
+        }
+        for t in [&mut r.button1_label, &mut r.button2_label] {
+            *t = line(t, 32);
+        }
+        for u in [&mut r.image_url, &mut r.button1_url, &mut r.button2_url] {
+            *u = u.trim().to_owned();
+            if !u.is_empty() && !crate::rpc::is_link(u) {
+                return Err(AppError::Invalid(tr!("Links must start with https:// and have no spaces.")));
+            }
+        }
         v.discord_rpc = r;
     }
     if let Some(o) = patch.online_count { v.online_count = o }
@@ -4180,6 +4232,12 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
         Some(false) => s.multi.release_shared(),
         Some(true) if v.multi_instance => protect_running(s, &v),
         _ => {}
+    }
+    if let Some(on) = patch.keep_spots {
+        s.tracker.keep_spots(on, None);
+        if !on && let Err(e) = s.db.set_setting_value(crate::instances::SPOTS_KEY, None) {
+            log::warn!("could not forget the layout spots: {e}");
+        }
     }
     // Once saved: a refused change never loosens the lock Browse is under.
     crate::browse::set_lock(v.lock_purchases);

@@ -41,4 +41,48 @@
   .dc-events {
     margin-top: 32px;
   }
+
+  /* The rich presence preview, shaped like Discord's activity card. */
+  .dc-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 420px;
+    margin-top: 12px;
+    padding: 12px;
+  }
+  .dc-card-verb {
+    font-weight: 600;
+    color: var(--fg-2);
+  }
+  .dc-card-body {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+  }
+  .dc-card-img {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 64px;
+    height: 64px;
+    border-radius: 8px;
+    object-fit: cover;
+    overflow: hidden;
+  }
+  .dc-card-own {
+    background: var(--surface-3);
+    color: var(--fg-2);
+  }
+  .dc-card-img:not(.dc-card-own) > svg {
+    width: 56px;
+    height: 56px;
+  }
+  .dc-card-button {
+    display: block;
+    padding: 6px 12px;
+    border-radius: 4px;
+    text-align: center;
+    background: var(--surface-3);
+  }
 }

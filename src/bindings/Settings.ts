@@ -104,9 +104,19 @@ protectMain: boolean,
  */
 muteOnLaunch: boolean, 
 /**
- * Launched clients go into this layout on RoALT's monitor; not Off: it replaces `tiny_on_launch`.
+ * Launched clients go into this layout on `layout_monitor`; not Off: it replaces `tiny_on_launch`.
  */
 windowLayout: WindowLayout, 
+/**
+ * The window layout's monitor, by its Windows device name (`\\.\DISPLAY2`); "", or one not
+ * plugged in: the one RoALT's window is on.
+ */
+layoutMonitor: string, 
+/**
+ * The window layout gives each account the spot it had before, also after a restart (kept in
+ * the database, `tracker::SPOTS_KEY`); spots of accounts not running stay empty. Off forgets them.
+ */
+keepSpots: boolean, 
 /**
  * Restart a client whose private memory stays over this many MB (3 samples, 10 s apart),
  * within the breaker; 0: off, else 512..=65 536.

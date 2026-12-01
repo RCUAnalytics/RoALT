@@ -211,10 +211,8 @@
   "its cookie is no longer valid. Sign in to it again.": "su cookie ya no es válida. Vuelve a iniciar sesión.",
   "Roblox wants a human check. Sign in to it again.": "Roblox pide una verificación humana. Vuelve a iniciar sesión.",
   "its sign-in hasn't been checked yet. Check it first.": "su sesión aún no se ha comprobado. Compruébala primero.",
-  "Roblox wants a human check for {name}. Sign in to it again with Add account > Sign in with Roblox.": "Roblox pide una verificación humana para {name}. Vuelve a iniciar sesión con Agregar cuenta > Iniciar sesión con Roblox.",
   "The vault locked. Unlock it.": "La bóveda se bloqueó. Desbloquéala.",
   "{name}'s client signed in as another account. Close that client and turn on Settings > Protect each client's sign-in.": "El cliente de {name} inició sesión con otra cuenta. Cierra ese cliente y activa Ajustes > Proteger el inicio de sesión de cada cliente.",
-  "Roblox wants a human check for {name}. Finish it in that client or close it.": "Roblox pide una verificación humana para {name}. Termínala en ese cliente o ciérralo.",
   "{why}, then launch the accounts that were cancelled.": "{why} y luego inicia las cuentas que se cancelaron.",
   "Roblox isn't installed. Install it from roblox.com, then try again. (The Microsoft Store version can't be used: install the one from roblox.com.)": "Roblox no está instalado. Instálalo desde roblox.com e inténtalo de nuevo. (La versión de Microsoft Store no sirve: instala la de roblox.com.)",
   "Roblox's folder is unknown.": "No se conoce la carpeta de Roblox.",
@@ -432,5 +430,8 @@
   "Remote device watching": "Un dispositivo remoto está mirando",
   "Stop remote watching": "Detener la vista remota",
   "This RoALT version is too old for Remote. Update RoALT to use Remote again.": "Esta versión de RoALT es demasiado antigua para Remote. Actualiza RoALT para volver a usar Remote.",
-  "Remote is paused. Resume it before pairing a device.": "Remote está en pausa. Reanúdalo antes de vincular un dispositivo."
+  "Remote is paused. Resume it before pairing a device.": "Remote está en pausa. Reanúdalo antes de vincular un dispositivo.",
+  "Roblox wants human checks from several accounts in a row. Wait a few minutes.": "Roblox pide una verificación humana a varias cuentas seguidas. Espera unos minutos.",
+  "Links must start with https:// and have no spaces.": "Los enlaces deben empezar con https:// y no tener espacios.",
+  "A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).": "Parece que hay una VPN activa, y Roblox rechaza más a menudo las direcciones de VPN. Prueba sin ella o deja Roblox y RoALT fuera de ella (túnel dividido)."
 }

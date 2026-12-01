@@ -8,12 +8,22 @@
 //! Read through the Network List Manager every `TICK`. Only networks with internet access
 //! count: Hyper-V, WSL and VPN adapters are often filed Public but reach nothing. The network's
 //! name is never read: it would show on a streamer's screen and in the log.
+//!
+//! VPN hint: when Roblox refuses sign-ins, asks for human checks, limits requests or can't be
+//! reached, `vpn_on` asks Windows which adapter internet traffic leaves through (a route lookup,
+//! nothing is sent) and whether it looks like a VPN's; if so the message gets `vpn_hint`.
 
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
+use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses,
+    GetBestInterface, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::Networking::WinSock::AF_INET;
 use windows::Win32::Networking::NetworkListManager::{
     INetworkListManager, NLM_CONNECTIVITY, NLM_CONNECTIVITY_IPV4_INTERNET, NLM_CONNECTIVITY_IPV6_INTERNET,
     NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY, NLM_NETWORK_CATEGORY_PUBLIC, NetworkListManager,
@@ -155,6 +165,71 @@ fn enforce(app: &AppHandle, why: &str) {
     log::info!("public network: launches blocked{}", if lock { ", vault locked" } else { "" });
 }
 
+const VPN_WORDS: [&str; 6] = ["vpn", "tap-", "wintun", "wireguard", "nordlynx", "tunnel"];
+
+/// Whether an adapter of this type and description looks like a VPN's (pure). PPP is left out:
+/// PPPoE broadband dials as PPP too.
+fn vpn_like(if_type: u32, description: &str) -> bool {
+    let description = description.to_lowercase();
+    matches!(if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL) || VPN_WORDS.iter().any(|w| description.contains(w))
+}
+
+/// Whether internet traffic leaves through a VPN's adapter now. A VPN that leaves Roblox out
+/// (split tunneling) still counts.
+pub fn vpn_on() -> bool {
+    let on = internet_adapter().is_some_and(|(if_type, description)| vpn_like(if_type, &description));
+    if on {
+        log::info!("network: a VPN seems to carry internet traffic");
+    }
+    on
+}
+
+/// The VPN hint, in the current language.
+pub fn vpn_hint() -> String {
+    tr!("A VPN seems to be on, and Roblox refuses VPN addresses more often. Try without it, or leave Roblox and RoALT out of it (split tunneling).")
+}
+
+/// `why`, with the VPN hint when a VPN is on.
+pub fn with_vpn_hint(why: String) -> String {
+    if vpn_on() { format!("{why} {}", vpn_hint()) } else { why }
+}
+
+/// The type and description of the adapter Windows routes internet traffic through.
+fn internet_adapter() -> Option<(u32, String)> {
+    let mut index = 0;
+    // SAFETY: a route lookup into a local u32.
+    if unsafe { GetBestInterface(u32::from_ne_bytes([1, 1, 1, 1]), &mut index) } != 0 {
+        return None;
+    }
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024;
+    for _ in 0..3 {
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: `buf` is `size` bytes, 8-aligned; on success Windows fills it with a list whose
+        // links all point inside it, read only while `buf` lives.
+        unsafe {
+            match GetAdaptersAddresses(AF_INET.0.into(), flags, None, Some(first), &mut size) {
+                0 => {}
+                e if e == ERROR_BUFFER_OVERFLOW.0 => continue,
+                e => {
+                    log::debug!("network: GetAdaptersAddresses failed ({e})");
+                    return None;
+                }
+            }
+            let mut next = first.cast_const();
+            while let Some(a) = next.as_ref() {
+                if a.Anonymous1.Anonymous.IfIndex == index {
+                    return Some((a.IfType, a.Description.to_string().unwrap_or_default()));
+                }
+                next = a.Next;
+            }
+        }
+        return None;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +253,19 @@ mod tests {
         // Both IPv4 and IPv6 internet bits.
         let both = net(NLM_NETWORK_CATEGORY_PUBLIC, NLM_CONNECTIVITY(NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0));
         assert!(public_of(&[both]));
+    }
+
+    #[test]
+    fn vpn_adapters_by_type_or_name() {
+        const ETHERNET: u32 = 6;
+        const PPP: u32 = 23;
+        assert!(vpn_like(IF_TYPE_PROP_VIRTUAL, "WireGuard Tunnel"));
+        assert!(vpn_like(IF_TYPE_TUNNEL, ""));
+        assert!(vpn_like(ETHERNET, "TAP-Windows Adapter V9"));
+        assert!(vpn_like(ETHERNET, "TAP-NordVPN Windows Adapter V9"));
+        assert!(vpn_like(PPP, "Work VPN"));
+        assert!(!vpn_like(ETHERNET, "Realtek PCIe GbE Family Controller"));
+        assert!(!vpn_like(ETHERNET, "Hyper-V Virtual Ethernet Adapter"));
+        assert!(!vpn_like(PPP, "Broadband Connection"));
     }
 }

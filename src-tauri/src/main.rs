@@ -906,6 +906,8 @@ fn main() {
             commands::instance_micro,
             commands::instances_tile,
             commands::layout_preview,
+            commands::monitors,
+            commands::rpc_preview,
             commands::layout_preview_stop,
             commands::bandwidth_status,
             commands::bandwidth_apply,

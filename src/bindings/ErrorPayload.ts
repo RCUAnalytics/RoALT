@@ -7,4 +7,8 @@ export type ErrorPayload = { kind: string, message: string,
 /**
  * Optional sub-kind for friendly UI messages (e.g. `"forbidden"` for a Roblox HTTP 403).
  */
-code?: string, };
+code?: string, 
+/**
+ * What may help, in the current language (a VPN is on and this is an error one causes).
+ */
+hint?: string, };

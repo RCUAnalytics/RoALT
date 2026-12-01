@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { BulkStage } from "../../api";
+import { browseAs } from "../../app/navigation";
 import { t, type Key } from "../../i18n";
 import { Button, IconButton } from "../../ui/Button";
 import { Icon } from "../../ui/Icon";
@@ -95,6 +96,11 @@ export function LaunchProgress({ onPick, variant = "full" }: { onPick: (ids: num
                 ))}
               </span>
               <span className={`mono col-span-2 ps-[30px] text-xs ${s.kind === "failed" ? "text-attention" : s.kind === "inGame" ? "text-fg" : "text-fg-3"}`}>{note}</span>
+              {r.account?.status === "challenged" && (
+                <span className="col-span-2 ps-[30px]">
+                  <Button size="sm" icon="signin" onClick={() => browseAs(r.accountId, "login")}>{t("accounts.detail.signInAgain")}</Button>
+                </span>
+              )}
             </li>
           );
         })}
