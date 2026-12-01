@@ -16,6 +16,8 @@
   color: #ededed;
   transition: opacity 300ms var(--ease-out);
 }
+.splash .mark { transition: opacity 160ms var(--ease-out); }
+.splash.leaving .mark { opacity: 0; }
 .splash.out {
   opacity: 0;
   pointer-events: none;

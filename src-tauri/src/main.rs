@@ -237,7 +237,7 @@ fn remove_old_db(data_dir: &Path, old: &Path) -> bool {
 }
 
 /// `hidden`: built in the tray (RoALT started by a Play click on roblox.com).
-fn main_window(app: &AppHandle, data_dir: &Path, skip_splash: bool, hidden: bool) -> std::result::Result<(), String> {
+fn main_window(app: &AppHandle, data_dir: &Path, skip_splash: bool, seasonal: bool, hidden: bool) -> std::result::Result<(), String> {
     let failed = |e: tauri::Error| -> ! {
         log::error!("main window failed: {e}");
         // Keep the raw Tauri error in roalt.log and offer a direct WebView2 download prompt.
@@ -260,6 +260,9 @@ fn main_window(app: &AppHandle, data_dir: &Path, skip_splash: bool, hidden: bool
     // The splash decides before any setting could reach the UI.
     if skip_splash || hidden {
         builder = builder.initialization_script("window.__ROALT_SKIP_SPLASH = true;");
+    }
+    if seasonal {
+        builder = builder.initialization_script("window.__ROALT_SEASONAL = true;");
     }
     if let Some(args) = cdp_args() {
         builder = builder.additional_browser_args(&args);
@@ -578,15 +581,15 @@ fn init(app: &TauriApp, data_dir: &Path, moved_from: Option<&Path>) -> std::resu
     app.manage(splash::Pending::default());
     if quiet {
         // In the tray, once that client is up: WebView2 starting alongside nearly doubled its start-up.
-        let (handle, dir, skip) = (app.handle().clone(), data_dir.to_owned(), settings.skip_splash);
+        let (handle, dir, skip, seasonal) = (app.handle().clone(), data_dir.to_owned(), settings.skip_splash, settings.seasonal);
         tauri::async_runtime::spawn(async move {
             launcher::links::started().await;
-            if let Err(message) = main_window(&handle, &dir, skip, true) {
+            if let Err(message) = main_window(&handle, &dir, skip, seasonal, true) {
                 fatal(&message);
             }
         });
     } else {
-        main_window(app.handle(), data_dir, settings.skip_splash, false)?;
+        main_window(app.handle(), data_dir, settings.skip_splash, settings.seasonal, false)?;
     }
     spawn_auto_lock(app.handle().clone());
     instances::Tracker::spawn(app.handle().clone());

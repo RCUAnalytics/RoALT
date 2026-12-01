@@ -3,6 +3,22 @@
 What changed in each RoALT release. Patch releases between these list their commits on
 [GitHub Releases](https://github.com/inspectsoftware/RoALT/releases).
 
+## 1.5.1 (2026-12-01)
+
+### New
+
+- **Seasonal touches.** From November 30 to January 6, RoALT gets a snowflake logo, a snowy
+  start-up and light snow behind the app. The snow holds still while RoALT isn't in front. Turn it
+  off in Settings › Appearance › Seasonal touches.
+- **Frost theme.** A new built-in theme with an icy blue accent, next to Midnight, Sakura,
+  Terminal, Ocean and Paper.
+- **A window edge.** RoALT's window now has a thin edge in your accent colour while it's in front,
+  fading to a faint line when it isn't. It's hidden while the window is maximized.
+
+### Fixed
+
+- **The start-up logo no longer jitters** when the window grows back to maximized.
+
 ## 1.5.0 (2026-11-30)
 
 ### New

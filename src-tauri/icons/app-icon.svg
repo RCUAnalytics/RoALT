@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- "Soft depth": a lime square under a tilted tile with a square hole (a nod to Roblox's mark). -->
   <defs>
     <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#16181C"/>
       <stop offset="1" stop-color="#08090B"/>
     </linearGradient>
-    <linearGradient id="lime" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#D6FB55"/>
-      <stop offset="1" stop-color="#AEDB1C"/>
+    <linearGradient id="ice" gradientUnits="userSpaceOnUse" x1="192" y1="162" x2="572" y2="602">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.45" stop-color="#E4F5FF"/>
+      <stop offset="1" stop-color="#9FD6FB"/>
     </linearGradient>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#FFFFFF"/>
@@ -17,9 +17,6 @@
       <feDropShadow dx="0" dy="28" stdDeviation="30" flood-color="#000" flood-opacity="0.55"/>
       <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000" flood-opacity="0.35"/>
     </filter>
-    <filter id="soft" x="-30%" y="-30%" width="160%" height="170%">
-      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#000" flood-opacity="0.45"/>
-    </filter>
     <filter id="inset" x="-50%" y="-50%" width="200%" height="200%">
       <feOffset dx="0" dy="10" in="SourceAlpha" result="o"/>
       <feGaussianBlur stdDeviation="8" in="o" result="b"/>
@@ -28,10 +25,58 @@
       <feComposite in2="ring" operator="in" result="shade"/>
       <feComposite in="shade" in2="SourceGraphic" operator="over"/>
     </filter>
+    <filter id="puff" x="-30%" y="-30%" width="160%" height="170%">
+      <feOffset dx="-4" dy="-16" in="SourceAlpha" result="up"/>
+      <feGaussianBlur stdDeviation="9" in="up" result="upb"/>
+      <feComposite in="SourceAlpha" in2="upb" operator="out" result="edge"/>
+      <feFlood flood-color="#5FA8E0" flood-opacity="0.55"/>
+      <feComposite in2="edge" operator="in" result="shade"/>
+      <feComposite in="shade" in2="SourceGraphic" operator="over" result="body"/>
+      <feGaussianBlur stdDeviation="16" in="SourceAlpha" result="haze"/>
+      <feFlood flood-color="#A8DCFF" flood-opacity="0.3"/>
+      <feComposite in2="haze" operator="in" result="glow"/>
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#000" flood-opacity="0.45" in="SourceAlpha" result="drop"/>
+      <feMerge>
+        <feMergeNode in="drop"/>
+        <feMergeNode in="glow"/>
+        <feMergeNode in="body"/>
+      </feMerge>
+    </filter>
+    <filter id="glint-warm" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="7" in="SourceAlpha" result="h"/>
+      <feFlood flood-color="#FFC861" flood-opacity="0.65"/>
+      <feComposite in2="h" operator="in" result="g"/>
+      <feMerge>
+        <feMergeNode in="g"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glint-ice" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="6" in="SourceAlpha" result="h"/>
+      <feFlood flood-color="#BFE6FF" flood-opacity="0.6"/>
+      <feComposite in2="h" operator="in" result="g"/>
+      <feMerge>
+        <feMergeNode in="g"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
   <rect width="1024" height="1024" rx="224" fill="url(#ground)"/>
   <rect x="1" y="1" width="1022" height="1022" rx="223" fill="none" stroke="#FFF" stroke-opacity="0.06" stroke-width="2"/>
-  <rect x="176" y="176" width="440" height="440" rx="44" fill="url(#lime)" filter="url(#soft)"/>
+  <g id="star-warm" filter="url(#glint-warm)" fill="#FFE6A8">
+    <path d="M704 176Q709.4 204.6 738 210Q709.4 215.4 704 244Q698.6 215.4 670 210Q698.6 204.6 704 176Z"/>
+    <circle cx="752" cy="282" r="8"/>
+  </g>
+  <g id="star-ice" filter="url(#glint-ice)" fill="#FFFFFF">
+    <path d="M200 696Q203.8 716.2 224 720Q203.8 723.8 200 744Q196.2 723.8 176 720Q196.2 716.2 200 696Z"/>
+    <circle cx="256" cy="774" r="7"/>
+  </g>
+  <g id="flake" filter="url(#puff)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#FFFFFF"><path d="M392 382L441.7 196.5M392 382L577.5 332.3M392 382L527.8 517.8M392 382L342.3 567.5M392 382L206.5 431.7M392 382L256.2 246.2" stroke-width="68"/><path d="M389.5 231.5L420.5 275.7L469.4 252.9M521.1 304.6L498.3 353.5L542.5 384.5M523.6 455.1L469.8 459.8L465.1 513.6M394.5 532.5L363.5 488.3L314.6 511.1M262.9 459.4L285.7 410.5L241.5 379.5M260.4 308.9L314.2 304.2L318.9 250.4" stroke-width="46"/><path d="M417.3 208.6L432.9 229.4L456.8 219.2M554.8 317.2L544.6 341.1L565.4 356.7M529.5 490.5L503.7 493.7L500.5 519.5M366.7 555.4L351.1 534.6L327.2 544.8M229.2 446.8L239.4 422.9L218.6 407.3M254.5 273.5L280.3 270.3L283.5 244.5" stroke-width="34"/><circle cx="392" cy="382" r="80" fill="#FFFFFF" stroke="none"/></g>
+    <g stroke="url(#ice)"><path d="M392 382L441.7 196.5M392 382L577.5 332.3M392 382L527.8 517.8M392 382L342.3 567.5M392 382L206.5 431.7M392 382L256.2 246.2" stroke-width="52"/><path d="M389.5 231.5L420.5 275.7L469.4 252.9M521.1 304.6L498.3 353.5L542.5 384.5M523.6 455.1L469.8 459.8L465.1 513.6M394.5 532.5L363.5 488.3L314.6 511.1M262.9 459.4L285.7 410.5L241.5 379.5M260.4 308.9L314.2 304.2L318.9 250.4" stroke-width="30"/><path d="M417.3 208.6L432.9 229.4L456.8 219.2M554.8 317.2L544.6 341.1L565.4 356.7M529.5 490.5L503.7 493.7L500.5 519.5M366.7 555.4L351.1 534.6L327.2 544.8M229.2 446.8L239.4 422.9L218.6 407.3M254.5 273.5L280.3 270.3L283.5 244.5" stroke-width="18"/><circle cx="392" cy="382" r="72" fill="url(#ice)" stroke="none"/></g>
+  </g>
+  <path id="shine" d="M415.8 293.1L439.1 206.2M480.9 358.2L567.8 334.9M457.1 447.1L520.7 510.7M368.2 470.9L344.9 557.8M303.1 405.8L216.2 429.1M326.9 316.9L263.3 253.3" fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="10" stroke-linecap="round"/>
+  <path id="core-hole" d="M398.5 357.9L416.1 375.5L409.7 399.7L385.5 406.1L367.9 388.5L374.3 364.3Z" fill="#0A0B0D" stroke="#0A0B0D" stroke-width="10" stroke-linejoin="round" filter="url(#inset)"/>
   <g transform="rotate(15 628 628)" filter="url(#lift)">
     <rect x="428" y="428" width="400" height="400" rx="44" fill="url(#tile)"/>
     <rect x="430" y="430" width="396" height="396" rx="42" fill="none" stroke="#FFF" stroke-opacity="0.8" stroke-width="3"/>

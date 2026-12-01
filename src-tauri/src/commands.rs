@@ -4104,6 +4104,7 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     if let Some(l) = patch.tab_layout { v.tab_layout = l }
     if let Some(c) = patch.close_to_tray { v.close_to_tray = c }
     if let Some(s) = patch.skip_splash { v.skip_splash = s }
+    if let Some(s) = patch.seasonal { v.seasonal = s }
     if let Some(p) = patch.protect_main { v.protect_main = p }
     if let Some(m) = patch.mute_on_launch { v.mute_on_launch = m }
     if let Some(l) = patch.window_layout { v.window_layout = l }

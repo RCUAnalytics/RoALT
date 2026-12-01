@@ -169,6 +169,10 @@ export const BUILTINS: readonly Builtin[] = [
     look: { base: "dark", colors: { ground: "#04161a", "surface-1": "#082128", "surface-2": "#0d2c35", island: "#0a2730", float: "#0c2a33", fg: "#dff8ff" } },
   },
   {
+    id: "frost", label: "look.theme.frost", accent: "#9bd8ff", corners: 150,
+    look: { base: "dark", colors: { ground: "#070e18", "surface-1": "#0c1826", "surface-2": "#132233", island: "#10202f", float: "#13263a", fg: "#e9f6ff", edge: "#284a66" } },
+  },
+  {
     id: "paper", label: "look.theme.paper", accent: "#b5562b", corners: 50,
     look: { base: "light", colors: { ground: "#f4efe4", "surface-1": "#fbf8f1", "surface-2": "#ece5d6", island: "#fbf8f1", float: "#fffdf8", fg: "#2b2418" } },
   },

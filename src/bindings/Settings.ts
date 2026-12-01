@@ -96,6 +96,10 @@ closeToTray: boolean,
  */
 skipSplash: boolean, 
 /**
+ * From November 30 to January 6: the snowflake logo, the snowy start-up and light snow behind the app.
+ */
+seasonal: boolean, 
+/**
  * Select-all (accounts list, launch picker) leaves the MAIN account out.
  */
 protectMain: boolean, 

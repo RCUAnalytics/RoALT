@@ -56,7 +56,7 @@ export function applyLook(css: string | null) {
 
 /** Whether RoALT's window has the focus, kept current. The window's, not the page's: the focus moving
  * into Browse's roblox.com pane (a webview of its own) leaves the window in front. */
-function useFocused() {
+export function useFocused() {
   const [focused, setFocused] = useState(() => document.hasFocus());
   useEffect(() => {
     const un = getCurrentWindow().onFocusChanged(({ payload }) => setFocused(payload));
