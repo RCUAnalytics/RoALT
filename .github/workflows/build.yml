@@ -1,7 +1,8 @@
 name: Build RoALT (custom relay)
 
-# Builds RoALT's Windows installer with the developer flag (-Dev), which shows the Relay URL box
-# in Settings -> Remote Dashboard so the app can use wss://remote.rcuanalytics.org/ws/remote.
+# Builds RoALT's Windows installer with the developer flag (-Dev): the Relay URL box shows in
+# Settings -> Remote Dashboard and RoALT never updates itself back to the official build.
+# The RCU Analytics relay is also made the default, so a fresh install needs no typing.
 # Run it by hand: Actions -> "Build RoALT (custom relay)" -> Run workflow.
 # The installer appears under the run's "Artifacts" when it finishes (about 20-30 minutes).
 on:
@@ -22,11 +23,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Inno Setup 6.6+
         run: choco upgrade innosetup --no-progress -y
+      - name: Use the RCU Analytics relay by default
+        shell: pwsh
+        run: |
+          $model = 'src-tauri\src\model.rs'
+          $mod = 'src-tauri\src\remote\mod.rs'
+          $m = [IO.File]::ReadAllText($model)
+          $r = [IO.File]::ReadAllText($mod)
+          $oldDefault = 'relay_url: "wss://remote.roalt.dev/ws/remote".into(),'
+          $oldCheck = 'relay_url == RemoteSettings::default().relay_url'
+          if ($m.Contains($oldDefault) -and $r.Contains($oldCheck)) {
+            [IO.File]::WriteAllText($model, $m.Replace($oldDefault, 'relay_url: "wss://remote.rcuanalytics.org/ws/remote".into(),'))
+            # RoALT's own relay stays "official", so the PC's RoALT login is never shown to ours.
+            [IO.File]::WriteAllText($mod, $r.Replace($oldCheck, 'relay_url == "wss://remote.roalt.dev/ws/remote"'))
+            Write-Host 'Default relay set to wss://remote.rcuanalytics.org/ws/remote'
+          } else {
+            Write-Host '::warning::RoALT source changed: default relay not set. Set Relay URL in RoALT by hand.'
+          }
       - name: Build installer (-Dev)
         run: powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Dev
       - uses: actions/upload-artifact@v4
         with:
           name: RoALT-custom-relay-installer
-          path: installers/*.exe
+          # RoALT 1.5.0+ writes the installer to dist-installer\ (older versions: installers\).
+          path: |
+            dist-installer/*.exe
+            installers/*.exe
           if-no-files-found: error
           retention-days: 30
