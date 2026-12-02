@@ -4,6 +4,7 @@ import type { VaultMode } from "../api";
 import { useOnline, useSettings } from "../data";
 import { fmtNum, t } from "../i18n";
 import { COFFEE, DISCORD_INVITE } from "../features/donate/links";
+import { useSeasonal } from "../features/season/season";
 import { Icon, Logo } from "../ui/Icon";
 import { MenuItem, MenuSeparator, Popover, useAnchor } from "../ui/Popover";
 import { toastError } from "../ui/Toast";
@@ -47,6 +48,7 @@ export function AppMenu({ unlocked, vaultMode, onRefresh, onDonate, onHallOfFame
   const anchor = useAnchor();
   const [open, setOpen] = useState(false);
   const counting = useSettings().data?.onlineCount ?? false;
+  const seasonal = useSeasonal();
   const online = useOnline(counting).data;
   // The cache outlives a switch turned off; the setting decides.
   const n = counting ? online?.online ?? null : null;
@@ -57,7 +59,7 @@ export function AppMenu({ unlocked, vaultMode, onRefresh, onDonate, onHallOfFame
   return (
     <>
       <button type="button" className="app-menu-btn" popoverTarget={id} style={anchor.style} aria-label="RoALT" aria-haspopup="menu" aria-expanded={open}>
-        <Logo />
+        <Logo snowflake={seasonal} />
         <span className="wordmark">RoALT</span>
         <Icon name="chevron" size={12} className="app-menu-chevron" />
       </button>

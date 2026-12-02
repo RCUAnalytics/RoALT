@@ -16,6 +16,7 @@ import { isLive } from "../features/launch/Running";
 import { draftFor, EMPTY_DRAFT, type Draft } from "../features/launch/target";
 import type { SettingsArea } from "../features/settings/areas";
 import { jumpTo } from "../features/settings/jumpTo";
+import { SeasonSnow } from "../features/season/Snow";
 import { useSplashPhase } from "../features/splash/phase";
 import { Onboarding, useOnboardingOpen } from "../features/onboarding/Onboarding";
 import { markSeenThisRun, onReplay, opensOnItsOwn, QA, seenThisRun } from "../features/onboarding/qa";
@@ -328,6 +329,7 @@ export function Shell({ vault, settings, islandSlot }: { vault: VaultStatus; set
   return (
     <div className="shell">
       <span className="sr-only" aria-live="polite">{viewName}</span>
+      {phase !== "play" && <SeasonSnow />}
       {islandSlot &&
         phase !== "play" &&
         createPortal(<Island model={model} live={<LiveActivities accounts={accounts.data} settings={settings} onPick={launchAs} />} />, islandSlot)}

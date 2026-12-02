@@ -150,7 +150,7 @@ const SETTINGS_ENTRIES: readonly Entry[] = [
   { id: "autoUpdate", place: launching, label: "settings.autoUpdate", more: "settings.autoUpdateHint", field: "autoUpdate", control: SWITCH, aliases: ["roblox", "version"] },
 
   { id: "theme", place: appearance, label: "settings.theme", hint: "settings.themeHint", field: "theme", control: CUSTOM, aliases: ["dark", "light", "mode", "custom"] },
-  { id: "themes", place: appearance, label: "look.themes", hint: "look.themesHint", field: ["theme", "look", "accent", "corners"], control: CUSTOM, aliases: ["theme", "preset", "midnight", "sakura", "terminal", "ocean", "paper"] },
+  { id: "themes", place: appearance, label: "look.themes", hint: "look.themesHint", field: ["theme", "look", "accent", "corners"], control: CUSTOM, aliases: ["theme", "preset", "midnight", "sakura", "terminal", "ocean", "frost", "paper"] },
   {
     id: "look", place: appearance, when: (c) => c.s.theme === "custom", fallback: "theme", label: "look.title", hint: "look.hint", field: "look", control: CUSTOM,
     aliases: ["colour", "color", "colours", "colors", "window", "title bar", "island", "navigation", "panels", "tabs", "buttons", "text", "borders", "customize", "customise"],
@@ -189,6 +189,7 @@ const SETTINGS_ENTRIES: readonly Entry[] = [
   },
   { id: "closeToTray", place: appearance, label: "settings.closeToTray", hint: "settings.closeToTrayHint", field: "closeToTray", control: SWITCH, aliases: ["minimize", "hide"] },
   { id: "skipSplash", place: appearance, label: "settings.skipSplash", hint: "settings.skipSplashHint", field: "skipSplash", control: SWITCH, aliases: ["intro", "startup", "animation"] },
+  { id: "seasonal", place: appearance, label: "settings.seasonal", hint: "settings.seasonalHint", field: "seasonal", control: SWITCH, aliases: ["christmas", "winter", "snow", "holiday", "festive", "december"] },
 
   {
     id: "encryption", place: security, label: "settings.encryption", field: "vault.mode", control: CUSTOM, aliases: ["dpapi", "aes", "password", "hello", "vault"],

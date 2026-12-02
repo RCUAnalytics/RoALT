@@ -343,6 +343,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Open at full size, without the start-up animation (`splash`); from the next start.
     pub skip_splash: bool,
+    /// From November 30 to January 6: the snowflake logo, the snowy start-up and light snow behind the app.
+    pub seasonal: bool,
     /// Select-all (accounts list, launch picker) leaves the MAIN account out.
     pub protect_main: bool,
     /// Each client's own Windows audio session is muted once it reaches a game (`instances::audio`).
@@ -950,6 +952,7 @@ impl Default for Settings {
             launch_args: String::new(),
             close_to_tray: false,
             skip_splash: false,
+            seasonal: true,
             protect_main: true,
             mute_on_launch: false,
             window_layout: WindowLayout::Off,
@@ -1050,6 +1053,8 @@ pub struct SettingsPatch {
     pub close_to_tray: Option<bool>,
     #[ts(optional)]
     pub skip_splash: Option<bool>,
+    #[ts(optional)]
+    pub seasonal: Option<bool>,
     #[ts(optional)]
     pub protect_main: Option<bool>,
     #[ts(optional)]

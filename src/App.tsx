@@ -17,7 +17,7 @@ import { t, useLang } from "./i18n";
 import { Announcer } from "./ui/a11y";
 import { MotionRoot } from "./ui/motion";
 import { Dialog } from "./ui/Dialog";
-import { TitleBar } from "./ui/TitleBar";
+import { TitleBar, WindowEdge } from "./ui/TitleBar";
 import { LoadFailed, toast, toastError, Toaster } from "./ui/Toast";
 import { TooltipHost } from "./ui/Tooltip";
 
@@ -33,6 +33,7 @@ export default function App() {
         <Root />
         <Toaster />
         <Splash />
+        <WindowEdge />
         <TooltipHost />
         <Announcer />
       </MotionRoot>

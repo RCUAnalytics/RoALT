@@ -51,7 +51,7 @@ assert.equal(readShared('{"v":1,"base":"dark","colors":{},"accent":"","corners":
 assert.deepEqual(readShared('{"v":1,"base":"light","colors":{"fg":"#ABCDEF","x":"#000000","ground":"blue"},"accent":"","corners":0}')?.colors, { fg: "#abcdef" }, "keeps only colours it knows");
 
 // A built-in is recognised until it is edited.
-assert.equal(builtinOf(BUILTINS[0].look)?.id, BUILTINS[0].id);
+for (const b of BUILTINS) assert.equal(builtinOf(b.look)?.id, b.id, `${b.id} is told apart`);
 assert.equal(builtinOf({ ...BUILTINS[0].look, colors: { ...BUILTINS[0].look.colors, fg: "#000001" } }), null);
 
 console.log("look: ok");

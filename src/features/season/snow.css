@@ -1,0 +1,32 @@
+@layer components {
+  .season-snow {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .season-snow i {
+    position: absolute;
+    top: -8px;
+    left: var(--x);
+    width: var(--s);
+    height: var(--s);
+    border-radius: 50%;
+    background: light-dark(#a9cfe8, #eaf8ff);
+    opacity: var(--o);
+    animation:
+      season-fall var(--d) linear var(--delay) infinite,
+      season-sway calc(var(--d) / 3) ease-in-out var(--delay) infinite alternate;
+  }
+  .season-snow.held i {
+    animation-play-state: paused;
+  }
+  @keyframes season-fall {
+    to { translate: 0 calc(100vh + 16px); }
+  }
+  @keyframes season-sway {
+    from { transform: translateX(calc(var(--sway) * -1)); }
+    to { transform: translateX(var(--sway)); }
+  }
+}

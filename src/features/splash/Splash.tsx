@@ -1,10 +1,15 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api";
+import { seasonalAtStart } from "../season/season";
 import { setSplashPhase, type SplashPhase } from "./phase";
+import { Flake, SnowCap, Snowfall } from "./Winter";
 import "./splash.css";
 
-/** When the window grows: the animation settles at 3 s (79% of 3.8 s), then holds 2 s. */
-const GROW_MS = 3000 + 2000;
+/** When the mark fades: the animation settles at 3 s (79% of 3.8 s), then holds 2 s. */
+const LEAVE_MS = 3000 + 2000;
+/** The window grows once the mark has faded (`.splash.leaving .mark` in splash.css): WebView2
+ * repaints behind the per-frame resize, so a mark still showing would jitter. */
+const GROW_MS = LEAVE_MS + 180;
 /** Set once the splash has run: a webview reload doesn't play it again. */
 const KEY = "roalt.splash";
 
@@ -40,6 +45,7 @@ setSplashPhase(FIRST);
  * (opened small by `splash::start`) grows into the app and this fades away. */
 export function Splash() {
   const [state, setState] = useState<SplashPhase>(FIRST);
+  const [leaving, setLeaving] = useState(false);
 
   useEffect(() => setSplashPhase(state), [state]);
 
@@ -55,27 +61,33 @@ export function Splash() {
       // Fades once the window has grown, even if growing failed.
       api.splashDone().finally(() => setState("out"));
     };
+    const leave = setTimeout(() => setLeaving(true), LEAVE_MS);
     const t = setTimeout(grow, GROW_MS);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(leave);
+      clearTimeout(t);
+    };
   }, [state]);
 
   if (state === "gone") return null;
   return (
     <div
-      className={`splash ${state === "out" ? "out" : ""}`}
+      className={`splash ${seasonalAtStart ? "winter" : ""} ${leaving ? "leaving" : ""} ${state === "out" ? "out" : ""}`}
       data-tauri-drag-region
       onTransitionEnd={(e) => e.target === e.currentTarget && setState("gone")}
       aria-hidden="true"
     >
+      {seasonalAtStart && <Snowfall />}
       <div className="mark" data-tauri-drag-region>
         <div className="logo">
-          <div className="cube" />
+          {seasonalAtStart ? <Flake /> : <div className="cube" />}
           <div className="tile">
-            <Tile className="red" fill="#ff2a4d" />
-            <Tile className="cyan" fill="#22e8ff" />
+            <Tile className="red" fill={seasonalAtStart ? "#5AA9FF" : "#ff2a4d"} />
+            <Tile className="cyan" fill={seasonalAtStart ? "#BFF4FF" : "#22e8ff"} />
             <Tile className="core" fill="#949494" />
             <Tile className="slice-a" fill="#ededed" />
-            <Tile className="slice-b" fill="#22e8ff" />
+            <Tile className="slice-b" fill={seasonalAtStart ? "#9FE7FF" : "#22e8ff"} />
+            {seasonalAtStart && <SnowCap />}
           </div>
         </div>
       </div>
