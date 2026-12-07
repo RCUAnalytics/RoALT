@@ -1,19 +1,8 @@
-//! Envelope encryption for everything secret.
-//!
-//! One random 256-bit data key encrypts every secret (AES-256-GCM, random 96-bit nonce per
-//! value, AAD = row identity). The data key itself is stored wrapped:
-//! - `Dpapi`: `DPAPI(data key)` for the current Windows user; opens without a prompt.
-//! - `Master`: `DPAPI(seal(Argon2id(password, salt), data key))`; locked until `unlock`.
-//!
-//! A master vault may also have a recovery record, the same wrap under a one-use code:
-//! `DPAPI(seal(Argon2id(code, salt), data key))`. The code itself is never stored.
-//!
-//! Switching mode only re-wraps the data key.
-
 pub mod backup;
 mod dpapi;
 mod hello;
 pub mod master;
+pub mod throttle;
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
@@ -27,7 +16,6 @@ use crate::model::VaultMode;
 pub use dpapi::{protect_with, unprotect_with};
 pub use hello::{hello_available, windows_hello};
 
-/// A secret string (cookie, password). Zeroed on drop, never printed.
 #[derive(Clone)]
 pub struct Secret(Zeroizing<String>);
 
@@ -47,12 +35,10 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// AAD for a stored cookie, so a blob cannot be moved to another account's row.
 pub fn cookie_aad(user_id: i64) -> Vec<u8> {
     format!("roalt.cookie:{user_id}").into_bytes()
 }
 
-/// Argon2id parameters stored next to a master-password vault.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kdf {
     pub salt: Vec<u8>,
@@ -61,16 +47,13 @@ pub struct Kdf {
     pub p: u32,
 }
 
-/// The `vault` table row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultRecord {
     pub mode: VaultMode,
     pub wrapped_key: Vec<u8>,
-    /// `Some` in master mode only.
     pub kdf: Option<Kdf>,
 }
 
-/// The `vault_recovery` table row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryRecord {
     pub wrapped_key: Vec<u8>,
@@ -87,25 +70,20 @@ pub struct Vault {
     inner: Mutex<Inner>,
 }
 
-/// Shortest master password accepted.
 pub const MIN_MASTER_PASSWORD: usize = 8;
 
-/// AAD for the sealed data key in master mode.
 const KEY_AAD: &[u8] = b"roalt.vault.key";
-/// AAD for the sealed data key in a recovery record.
 const RECOVERY_AAD: &[u8] = b"roalt.vault.recovery";
 
 type Key = Zeroizing<[u8; 32]>;
 
 impl Vault {
-    /// A new vault: random data key, DPAPI-wrapped, returned unlocked.
     pub fn create() -> Result<(Vault, VaultRecord)> {
         let key = Zeroizing::new(master::random_bytes::<32>());
         let rec = wrap_dpapi(&key)?;
         Ok((Vault::with(VaultMode::Dpapi, Some(key)), rec))
     }
 
-    /// DPAPI mode unwraps at once (unlocked). Master mode stays locked until `unlock`.
     pub fn open(rec: &VaultRecord) -> Result<Vault> {
         let key = match rec.mode {
             VaultMode::Dpapi => Some(unwrap_dpapi(rec)?),
@@ -121,13 +99,11 @@ impl Vault {
     fn guard(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| {
             log::warn!("vault lock was poisoned by an earlier panic; recovering");
-            // Cleared so this is logged once, not on every call.
             self.inner.clear_poison();
             e.into_inner()
         })
     }
 
-    /// A copy of the data key, or `Locked`.
     fn key(&self) -> Result<Key> {
         self.guard().key.clone().ok_or(AppError::Locked)
     }
@@ -140,7 +116,6 @@ impl Vault {
         self.guard().key.is_none()
     }
 
-    /// Master mode: derive, unwrap and keep the data key. `WrongPassword` on failure.
     pub fn unlock(&self, rec: &VaultRecord, password: &str) -> Result<()> {
         let key = match rec.mode {
             VaultMode::Dpapi => unwrap_dpapi(rec)?,
@@ -152,7 +127,6 @@ impl Vault {
         Ok(())
     }
 
-    /// Drops (zeroes) the data key. No-op in DPAPI mode, which cannot be locked.
     pub fn lock(&self) {
         let mut g = self.guard();
         if g.mode == VaultMode::Master {
@@ -160,14 +134,10 @@ impl Vault {
         }
     }
 
-    /// Re-authentication in master mode (reveal / copy cookie). `WrongPassword` on mismatch.
     pub fn check_password(&self, rec: &VaultRecord, password: &str) -> Result<()> {
         unwrap_master(rec, password).map(drop)
     }
 
-    /// Re-wraps the (unlocked) data key for `mode` and returns the new record.
-    /// Leaving master mode needs `current_password`; entering or changing it needs
-    /// `new_password` (at least `MIN_MASTER_PASSWORD` chars).
     pub fn rewrap(
         &self,
         rec: &VaultRecord,
@@ -189,20 +159,14 @@ impl Vault {
         }
     }
 
-    /// A new recovery code for the (unlocked) data key, and the record it opens. Saving the record
-    /// replaces the old one, which revokes the old code.
     pub fn seal_recovery(&self) -> Result<(Secret, RecoveryRecord)> {
         wrap_recovery(&*self.key()?)
     }
 
-    /// Switches the in-memory mode; call only after the record from `rewrap` is saved.
     pub fn set_mode(&self, mode: VaultMode) {
         self.guard().mode = mode;
     }
 
-    /// Generates a brand-new 256-bit data key and wraps it under `new_password` (Master mode).
-    /// Used when upgrading from DPAPI to Master so a previously captured DPAPI blob can no longer
-    /// decrypt secrets after the switch.
     pub fn prepare_master_rotation(&self, new_password: Option<&str>) -> Result<(Zeroizing<[u8; 32]>, VaultRecord)> {
         let _ = self.key()?;
         let pw = long_enough(new_password)?;
@@ -211,13 +175,11 @@ impl Vault {
         Ok((new_key, rec))
     }
 
-    /// Decrypts `blob` under the current key and re-encrypts it under `new_key` with the same AAD.
     pub fn reencrypt_with_key(&self, new_key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
         let plain = self.decrypt(aad, blob)?;
         master::seal(new_key, aad, &plain)
     }
 
-    /// Swaps the in-memory data key and mode after a key rotation has been committed to SQLite.
     pub fn commit_rotation(&self, new_key: Zeroizing<[u8; 32]>, mode: VaultMode) {
         let mut g = self.guard();
         g.key = Some(new_key);
@@ -225,13 +187,11 @@ impl Vault {
         g.last_activity = Instant::now();
     }
 
-    /// `Locked` when locked.
     pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let key = self.key()?;
         master::seal(&key, aad, plaintext)
     }
 
-    /// `Locked` when locked, `Crypto` when the blob or AAD does not match.
     pub fn decrypt(&self, aad: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let key = self.key()?;
         master::open(&key, aad, blob)
@@ -246,7 +206,6 @@ impl Vault {
         Ok(Secret::new(s))
     }
 
-    /// Marks user activity (auto-lock).
     pub fn touch(&self) {
         self.guard().last_activity = Instant::now();
     }
@@ -256,9 +215,6 @@ impl Vault {
     }
 }
 
-/// Opens `rec` with `code` and re-wraps the data key: under `new_password`, and under a fresh code
-/// since this one is now used. Returns the new vault record, code and recovery record; nothing
-/// changes until those are saved. `WrongPassword` when `code` does not open it.
 pub fn recover(rec: &RecoveryRecord, code: &str, new_password: &str) -> Result<(VaultRecord, Secret, RecoveryRecord)> {
     let new_password = long_enough(Some(new_password))?;
     let code = master::normalize_code(code).ok_or(AppError::WrongPassword)?;
@@ -299,7 +255,6 @@ fn unwrap_dpapi(rec: &VaultRecord) -> Result<Key> {
     to_key(&dpapi::unprotect(&rec.wrapped_key)?)
 }
 
-/// `WrongPassword` when `password` does not open the sealed data key.
 fn unwrap_master(rec: &VaultRecord, password: &str) -> Result<Key> {
     let kdf = rec.kdf.as_ref().ok_or_else(|| {
         log::error!("vault record is in master mode but has no KDF parameters");
@@ -371,7 +326,6 @@ mod tests {
         assert_eq!(Vault::open(&back).unwrap().decrypt(AAD, &blob).unwrap().as_slice(), b"cookie");
     }
 
-    /// A master vault holding one secret, locked again, with the record its code opens.
     fn locked_with_code() -> (VaultRecord, Vec<u8>, Secret, RecoveryRecord) {
         let (v, rec) = Vault::create().unwrap();
         let blob = v.encrypt(AAD, b"cookie").unwrap();
@@ -453,12 +407,10 @@ mod tests {
         let new_blob = v.reencrypt_with_key(&new_key, aad, &old_blob).unwrap();
         v.commit_rotation(new_key, VaultMode::Master);
 
-        // New master vault opens and decrypts the rotated blob.
         let v_new = Vault::open(&new_rec).unwrap();
         v_new.unlock(&new_rec, "strong master password").unwrap();
         assert_eq!(&*v_new.decrypt(aad, &new_blob).unwrap(), b"secret-cookie");
 
-        // The old DPAPI-wrapped key cannot decrypt ciphertexts created under the rotated key.
         let v_old = Vault::open(&old_rec).unwrap();
         assert!(v_old.decrypt(aad, &new_blob).is_err());
     }

@@ -2,27 +2,12 @@
 .SYNOPSIS
   Builds the Windows installer: dist-installer\RoALT-Setup-<version>.exe.
 
-.DESCRIPTION
-  Release-builds the app (npm run tauri build -- --no-bundle), then compiles installer\RoALT.iss
-  with Inno Setup 6. Prints the installer's path and SHA-256. Needs Rust (with the Build Tools'
-  C++ workload), Node.js and Inno Setup 6 (https://jrsoftware.org/isdl.php).
-
 .PARAMETER Dev
-  Also keeps a copy as Downloads\RoALT-Setup-<version>-dev-<yyyyMMdd-HHmm>.exe (its symbols in
-  installers\<that name>-symbols): one installer per change, earlier ones never overwritten. The build never offers a RoALT update (ROALT_DEV,
-  self_update.rs): the published release would replace it with older code.
+  Also copies it to Downloads as RoALT-Setup-<version>-dev-<yyyyMMdd-HHmm>.exe, symbols in
+  installers\. Never offers a RoALT update.
 
 .PARAMETER Qa
-  The QA team's build: as -Dev (no RoALT updates, symbols kept), named
-  Downloads\RoALT-Setup-<version>-qa-<yyyyMMdd-HHmm>.exe, and the first-run setup replays every time
-  RoALT starts (VITE_ROALT_QA, features/onboarding/qa.ts). Never published: release.yml passes neither.
-
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Dev
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -Qa
+  As -Dev, named -qa-, and the first-run setup replays on every start. Never published.
 #>
 param([switch]$Dev, [switch]$Qa)
 $indev = $Dev -or $Qa
@@ -36,7 +21,6 @@ function Stop-Build([string]$What, [string]$Fix) {
     exit 1
 }
 
-# Runs a native command; its exit code, not its stderr, says whether it worked.
 function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$Fix) {
     $ErrorActionPreference = 'Continue'
     & $Exe @Arguments
@@ -45,7 +29,6 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$Fix) {
     }
 }
 
-# tauri.conf.json carries the version; package.json and Cargo.toml must agree.
 $version = (Get-Content -Raw "$root\src-tauri\tauri.conf.json" | ConvertFrom-Json).version
 $npmVersion = (Get-Content -Raw "$root\package.json" | ConvertFrom-Json).version
 $cargoVersion = [regex]::Match((Get-Content -Raw "$root\src-tauri\Cargo.toml"), '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"').Groups[1].Value
@@ -54,7 +37,6 @@ if ($npmVersion -ne $version -or $cargoVersion -ne $version) {
     Stop-Build "versions differ: src-tauri\tauri.conf.json $version, package.json $npmVersion, src-tauri\Cargo.toml $cargoVersion" 'set all three to the same version'
 }
 
-# Inno Setup first, so a missing compiler fails before the long build.
 $iscc = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -62,9 +44,7 @@ $iscc = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { Stop-Build 'Inno Setup 6.6 or newer (ISCC.exe) was not found' 'install it from https://jrsoftware.org/isdl.php (or: winget install JRSoftware.InnoSetup), then run this again' }
 
-# The encrypted database (SQLCipher) builds OpenSSL from source, which needs a native Perl:
-# Git's MSYS Perl doesn't work for MSVC builds.
-# A portable Strawberry Perl already on PATH counts too.
+# SQLCipher builds OpenSSL from source, which needs a native Perl: Git's MSYS Perl fails for MSVC.
 $pathPerl = Get-Command perl.exe -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -match 'strawberry' } | Select-Object -First 1
 $perl = @("C:\Strawberry\perl\bin", "$env:ProgramFiles\Strawberry\perl\bin", $(if ($pathPerl) { Split-Path $pathPerl.Source })) |
     Where-Object { $_ -and (Test-Path "$_\perl.exe") } | Select-Object -First 1
@@ -72,12 +52,9 @@ if (-not $perl) { Stop-Build 'Strawberry Perl was not found (OpenSSL, for the en
 $env:PATH = "$perl;$env:PATH"
 
 Write-Host "Building RoALT $version (release$(if ($Qa) { ', QA' }))"
-# Set or cleared for every build: a release must never inherit them from the shell.
 $env:ROALT_DEV = if ($indev) { '1' } else { $null }
 $env:VITE_ROALT_QA = if ($Qa) { '1' } else { $null }
-# An indev build's PDB has RoALT's function names (debug info goes in the PDB, not the exe), so a
-# stuck main thread's stack in the log (`watchdog`) can be named. LTO makes them internal: public
-# symbols alone don't name them.
+# LTO internalizes functions: only debug info in the PDB names them in a watchdog stack.
 $env:CARGO_PROFILE_RELEASE_STRIP = if ($indev) { 'none' } else { $null }
 $env:CARGO_PROFILE_RELEASE_DEBUG = if ($indev) { 'line-tables-only' } else { $null }
 Push-Location $root
@@ -90,7 +67,6 @@ try {
     Pop-Location
 }
 
-# Where cargo put the build (CARGO_TARGET_DIR may move it).
 $meta = & cargo metadata --no-deps --format-version 1 --manifest-path "$root\src-tauri\Cargo.toml" | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { Stop-Build 'cargo metadata failed' 'run it yourself to see why' }
 $exe = Join-Path $meta.target_directory 'release\roalt.exe'
@@ -111,10 +87,9 @@ $setup = Get-Item "$root\dist-installer\RoALT-Setup-$version.exe"
 if ($indev) {
     $kind = if ($Qa) { 'qa' } else { 'dev' }
     $name = "RoALT-Setup-$version-$kind-$(Get-Date -Format 'yyyyMMdd-HHmm')"
-    # The Downloads folder wherever the user moved it (shell:Downloads follows the Known Folder).
+    # shell:Downloads follows a moved Downloads folder.
     $downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
     $setup = Copy-Item $setup.FullName "$downloads\$name.exe" -PassThru
-    # This build's exe and PDB under the installer's name: what names its frames in a watchdog log line.
     $syms = New-Item -ItemType Directory -Force "$root\installers\$name-symbols"
     Copy-Item $exe, ($exe -replace '\.exe$', '.pdb') $syms.FullName
 }

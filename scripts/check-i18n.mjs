@@ -1,21 +1,13 @@
-// Fails when a translation catalog is incomplete or out of step with English:
-// - UI (src/i18n/locales/*.json): every key of en.json, with one entry per plural category of the
-//   language for plural keys (`key_one`/`key_other` in English), no extra keys, the same
-//   `{placeholders}` and `<tags>` as English.
-// - Rust (src-tauri/locales/*.json): every `tr!`/`trn!` key in src-tauri/src, likewise.
-// `--rust-keys` prints the Rust keys as an English catalog instead (a template for translators).
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-// Every catalog beside en.json: a language added there is checked without being listed here.
 const LANGS = readdirSync(join(root, "src", "i18n", "locales")).map((f) => f.replace(/\.json$/, "")).filter((l) => l !== "en").sort();
 const PLURAL = /_(zero|one|two|few|many|other)$/;
 const read = (p) => JSON.parse(readFileSync(join(root, p), "utf8"));
 const categories = (lang) => [...new Set(Array.from({ length: 200 }, (_, n) => new Intl.PluralRules(lang).select(n)))].sort();
 const marks = (s) => [...s.matchAll(/\{\w+\}|<\/?\w+>/g)].map((m) => m[0]).filter((m) => m !== "{count}" && m !== "{n}").sort().join(" ");
 
-// ---- Rust keys ----
 function rsFiles(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory() ? rsFiles(join(dir, e.name)) : e.name.endsWith(".rs") ? [join(dir, e.name)] : [],
@@ -40,18 +32,15 @@ if (process.argv.includes("--rust-keys")) {
 
 const problems = [];
 const warnings = [];
-// Genuine loanwords like "{amount} Robux" or "place {place}" stay below ~12 per language;
-// failing above 20 stops a half-translated catalog from slipping through CI silently.
 const MAX_UNTRANSLATED_PER_LANG = 20;
 
 for (const lang of LANGS) {
   const cats = categories(lang);
   let langWarnings = 0;
 
-  // UI
   const en = read("src/i18n/locales/en.json");
   const cat = read(`src/i18n/locales/${lang}.json`);
-  const want = new Map(); // key -> English text it must match
+  const want = new Map();
   for (const [k, v] of Object.entries(en)) {
     if (PLURAL.test(k)) {
       const base = k.replace(PLURAL, "");
@@ -74,7 +63,6 @@ for (const lang of LANGS) {
   }
   for (const k of Object.keys(cat)) if (!want.has(k)) problems.push(`${lang}.json: extra key "${k}"`);
 
-  // Rust
   const rs = read(`src-tauri/locales/${lang}.json`);
   for (const [k] of rust.text) {
     const got = rs[k];

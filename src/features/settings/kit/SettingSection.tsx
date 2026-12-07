@@ -2,20 +2,26 @@ import { useId, type ReactNode } from "react";
 import { t, type Key } from "../../../i18n";
 import { Collapse } from "../../../ui/motion";
 import { entry } from "../registry";
-import { EntryRow, useCtx } from "./SettingRow";
+import { EntryRow, Scoped, useScopeCtx } from "./SettingRow";
 
-/** A group of rows: a heading over one panel, rows apart by hairlines. A row with a condition opens
- * and closes in place. `children` go after the rows (a list that isn't settings, say). */
-export function SettingSection({ label, ids = [], sub, block, children }: {
+type SectionProps = {
   label?: Key;
   ids?: readonly string[];
-  /** Under a titled part of its page (a Settings area): the heading is one level down. */
   sub?: boolean;
-  /** Its name as a block of Settings' page, for the list at the side to find it. */
   block?: string;
   children?: ReactNode;
-}) {
-  const ctx = useCtx();
+};
+
+export function SettingSection(props: SectionProps) {
+  return (
+    <Scoped>
+      <Section {...props} />
+    </Scoped>
+  );
+}
+
+function Section({ label, ids = [], sub, block, children }: SectionProps) {
+  const ctx = useScopeCtx();
   const heading = useId();
   const Heading = sub ? "h3" : "h2";
   return (

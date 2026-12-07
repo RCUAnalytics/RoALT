@@ -21,13 +21,10 @@ const ROW = ".rail-item";
 
 type RowActs = { open: (id: number) => void; close: (id: number) => void; focus: (k: string) => void };
 
-/** One account's row. Memoized on what it shows: a long rail re-renders only the rows that changed. */
 const RailRow = memo(function RailRow({ id, account: a, open, state, status, ready, current, tabIndex, compact, still, drag, act }: {
   id: number;
   account: AccountSummary;
-  /** It has a tab on Home. */
   open: boolean;
-  /** Its live client's state. */
   state: Instance["state"] | undefined;
   status: HomeTab["status"];
   ready: boolean;
@@ -83,10 +80,6 @@ const RailRow = memo(function RailRow({ id, account: a, open, state, status, rea
   );
 });
 
-/** The "accounts on the side" layout's left part: Overview and every account, each opening on Home.
- * An account's row opens its tab there, as the strip's + does; × (or Delete) closes it, and a ring
- * says "Play with N" will start it. One Tab stop: the arrows move, Alt and the arrows reorder.
- * `onHome`: Home is on screen, the only place a row is the current one. */
 export function AccountRail({ width, accounts, instances, home, onHome, onOpen, onAdd }: {
   width: number;
   accounts: AccountSummary[];
@@ -101,25 +94,21 @@ export function AccountRail({ width, accounts, instances, home, onHome, onOpen, 
   const [who, setWho] = useState("");
   const [focused, setFocused] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
-  // Sortable's own column holds the rows: that is what glides.
   const col = useMemo(() => ({ get current() { return list.current?.querySelector<HTMLElement>(":scope > .sort-col") ?? null; } }), []);
   const needle = who.trim().toLowerCase();
   const shown = needle ? accounts.filter((a) => `${a.alias}\n${a.displayName}\n${a.username}`.toLowerCase().includes(needle)) : accounts;
   const ids = byOrder(shown.map((a) => a.id), home.order);
   const hold = useFlip(col, { key: ids.join() });
-  // A long list's rows don't move: no glides, no ring popping in.
   const still = ids.length > STAGGER.listLimit;
   const running = instances.filter(isLive).length;
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const ready = new Set(readyTabs(home.tabs, byId, instances).map((tab) => tab.accountId));
   const news = useNewsFeed().unread;
   const here = onHome ? (home.active === null ? "overview" : String(home.active)) : null;
-  // The row that takes the Tab key: the one last focused, else the current one, while it is shown.
   const keys = [...(needle ? [] : ["news", "overview"]), ...ids.map(String), "add"];
   const stop = [focused, here].find((k) => k !== null && keys.includes(k)) ?? keys[0];
   const tab = (k: string) => (k === stop ? 0 : -1);
   const on = (k: string) => k === here && <motion.span layoutId={ON} className="home-rail-on" transition={SPRING.smooth} />;
-  // Per row only what it shows, so a poll re-renders just the rows that changed.
   const liveState = new Map<number, Instance["state"]>();
   for (const i of instances) if (isLive(i) && !liveState.has(i.accountId)) liveState.set(i.accountId, i.state);
   const openTabs = new Set(home.tabs.map((x) => x.accountId));
@@ -130,7 +119,6 @@ export function AccountRail({ width, accounts, instances, home, onHome, onOpen, 
     close: (id) => latest.current.home.close(id),
     focus: setFocused,
   }));
-  // Each row's drag keys, steady across renders; they call the newest ones Sortable handed out.
   const drags = useRef(new Map<number, DragProps>());
   const steady = useRef(new Map<number, DragProps>());
   const steadyDrag = (id: number, drag: DragProps) => {

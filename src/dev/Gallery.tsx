@@ -1,5 +1,3 @@
-// Dev-only: every primitive in its states, the island on a fake model, and a live contrast table
-// (?gallery). Toggles for theme, accent, RTL and reduced motion. Never in a production build.
 import { useEffect, useState, type ReactNode } from "react";
 import { applyAccent, contrast, GROUNDS } from "../app/theme";
 import { Button, IconButton } from "../ui/Button";

@@ -1,15 +1,4 @@
-//! End-to-end cryptography for RoALT Remote Dashboard (`remote`).
-//!
-//! Uses NIST P-256 (ECDH + ECDSA SHA-256), HKDF-SHA256, and AES-256-GCM so every operation
-//! matches browser native `SubtleCrypto` byte-for-byte with non-extractable keys in IndexedDB.
-//!
-//! Wire formats:
-//! - Public keys: 65-byte SEC1 uncompressed P-256 (`0x04 || X(32) || Y(32)`).
-//! - ECDSA signatures: 64-byte IEEE P1363 raw `r || s` over SHA-256.
-//! - Handshake frame (`kind = 0x01`): `[0x01][ephem_pub: 65B][ecdsa_sig: 64B]` (130 bytes).
-//! - Encrypted frame (`kind = 0x02`): `[0x02][seq: u64 BE][ciphertext || 16B GCM tag]`.
-//!   - Nonce (12 bytes): `[dir: 1B][0, 0, 0][seq: u64 BE]` (`dir = 0x01` PC->Viewer, `0x02` Viewer->PC).
-//!   - AAD (10 bytes): `[0x01][dir: 1B][seq: u64 BE]`.
+//! Formats match the browser's SubtleCrypto: SEC1 uncompressed P-256 keys, IEEE P1363 `r || s` signatures.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -51,21 +40,17 @@ pub const PAIR_MODE_MANUAL: u8 = 0x02;
 
 const MANUAL_ALPHABET: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
-/// Persistent PC identity stored in the SQLCipher-encrypted database.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PcIdentity {
     pub pc_id: Uuid,
-    /// Random 32-byte secret (base64url) whose SHA-256 authenticates the PC to the relay.
     pub pc_secret: String,
-    /// 32-byte raw P-256 static private scalar (base64url).
     pub static_priv_b64: String,
 }
 
 impl PcIdentity {
     pub fn generate() -> Self {
         let mut priv_bytes = Zeroizing::new(random_bytes::<32>());
-        // Retry until valid non-zero scalar < curve order (virtually always 1 try).
         let sk = loop {
             if let Ok(sk) = SecretKey::from_slice(&*priv_bytes) {
                 break sk;
@@ -85,9 +70,6 @@ impl PcIdentity {
         sha256_hex(&self.pc_secret)
     }
 
-    /// The identity this PC shows `relay_url`. The official relay gets the stored secret; any other
-    /// relay gets one derived for that URL alone (and so its own pcId), so what a custom relay
-    /// learns can't be replayed to take this PC's place on the official relay.
     pub fn for_relay(&self, relay_url: &str, official: bool) -> Result<Self> {
         if official {
             return Ok(self.clone());
@@ -104,15 +86,12 @@ impl PcIdentity {
         SigningKey::from_slice(&raw).map_err(|_| AppError::Crypto)
     }
 
-    /// 65-byte SEC1 uncompressed public key.
     pub fn public_key_bytes(&self) -> Result<Vec<u8>> {
         let sk = self.signing_key()?;
         Ok(sk.verifying_key().to_encoded_point(false).as_bytes().to_vec())
     }
 }
 
-/// The pcId the relay accepts for a secret hash: the first 16 bytes of its SHA-256 (the relay's
-/// `pc_id_for_secret_hash`), so a pcId alone can't claim the PC's room.
 pub fn pc_id_for_secret_hash(secret_hash_hex: &str) -> Uuid {
     let d = Sha256::digest(secret_hash_hex.as_bytes());
     let mut b = [0u8; 16];
@@ -132,7 +111,6 @@ pub fn random_pair_id() -> String {
     hex::encode(random_bytes::<8>())
 }
 
-/// 8-character human-friendly manual code formatted `ABCD-1234`.
 pub fn random_manual_code() -> String {
     let mut out = String::with_capacity(9);
     let mut count = 0;
@@ -183,7 +161,6 @@ fn handshake_transcript(role: u8, pc_id: Uuid, device_id: Uuid, ephem_pub: &[u8;
     msg
 }
 
-/// Builds a 130-byte handshake frame: `[0x01][ephem_pub: 65B][ecdsa_sig: 64B]`.
 pub fn build_handshake(
     static_signing: &SigningKey,
     ephem_sk: &SecretKey,
@@ -201,7 +178,6 @@ pub fn build_handshake(
     out
 }
 
-/// Verifies a peer's 130-byte handshake frame and returns its ephemeral public key (65 bytes).
 pub fn verify_handshake(
     peer_static_pub_bytes: &[u8],
     frame: &[u8],
@@ -215,7 +191,6 @@ pub fn verify_handshake(
     let peer_vk = VerifyingKey::from_sec1_bytes(peer_static_pub_bytes).map_err(|_| AppError::Crypto)?;
     let mut ephem_pub = [0u8; 65];
     ephem_pub.copy_from_slice(&frame[1..66]);
-    // Validate point is on curve.
     let _ = parse_pubkey(&ephem_pub)?;
     let sig = Signature::from_slice(&frame[66..130]).map_err(|_| AppError::Crypto)?;
     let transcript = handshake_transcript(expected_peer_role, pc_id, device_id, &ephem_pub);
@@ -223,7 +198,6 @@ pub fn verify_handshake(
     Ok(ephem_pub)
 }
 
-/// Bidirectional AES-256-GCM session keys with replay-proof monotonic counters.
 pub struct SessionCipher {
     tx_key: Zeroizing<[u8; 32]>,
     rx_key: Zeroizing<[u8; 32]>,
@@ -234,8 +208,6 @@ pub struct SessionCipher {
 }
 
 impl SessionCipher {
-    /// Derives session keys from ephemeral ECDH.
-    /// `is_pc = true`: PC sends with `DIR_PC_TO_VIEWER`, receives with `DIR_VIEWER_TO_PC`.
     pub fn derive(
         my_ephem_sk: &SecretKey,
         peer_ephem_pub: &[u8; 65],
@@ -289,7 +261,6 @@ impl SessionCipher {
         (nonce, aad)
     }
 
-    /// Encrypts `plaintext` into `[0x02][seq: u64 BE][ciphertext || 16B tag]`.
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.checked_add(1).ok_or(AppError::Crypto)?;
@@ -304,7 +275,6 @@ impl SessionCipher {
         Ok(out)
     }
 
-    /// Decrypts `[0x02][seq: u64 BE][ciphertext || 16B tag]` enforcing strictly increasing `seq`.
     pub fn open(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
         if frame.len() < 9 + 16 || frame[0] != FRAME_DATA {
             return Err(AppError::Crypto);
@@ -322,7 +292,6 @@ impl SessionCipher {
     }
 }
 
-/// Derives the 32-byte AES-256-GCM key for QR-code pairing from `(pair_secret, pair_id)`.
 pub fn derive_qr_pair_key(pair_secret: &[u8], pair_id: &str) -> Result<Zeroizing<[u8; 32]>> {
     let hk = Hkdf::<Sha256>::new(Some(pair_id.as_bytes()), pair_secret);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -330,8 +299,6 @@ pub fn derive_qr_pair_key(pair_secret: &[u8], pair_id: &str) -> Result<Zeroizing
     Ok(key)
 }
 
-/// Pairing transcript hash: `SHA-256("roalt-remote-v2-pair" || mode || len(pair_id): u8 || pair_id
-/// || pc_ephem || browser_ephem || nonce(32))`. QR pairing has no ephemerals (both empty).
 pub fn pair_transcript(mode: u8, pair_id: &str, pc_ephem: &[u8], br_ephem: &[u8], nonce: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(PAIR_TRANSCRIPT_DOMAIN);
@@ -343,8 +310,6 @@ pub fn pair_transcript(mode: u8, pair_id: &str, pc_ephem: &[u8], br_ephem: &[u8]
     h.finalize().into()
 }
 
-/// The browser's manual-pairing commitment, sent before it sees the PC's ephemeral key:
-/// `SHA-256("roalt-remote-v2-commit" || browser_ephem(65) || nonce(32))`.
 pub fn pair_commit(br_ephem: &[u8; 65], nonce: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(PAIR_COMMIT_DOMAIN);
@@ -353,7 +318,6 @@ pub fn pair_commit(br_ephem: &[u8; 65], nonce: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Derives `(pair_key, 6-digit SAS "123 456")` for manual-code ECDH pairing, salted with the transcript.
 pub fn derive_manual_pair_keys(
     my_ephem_sk: &SecretKey,
     peer_ephem_pub: &[u8; 65],
@@ -375,8 +339,6 @@ fn pair_blob_aad(dir: u8, pair_id: &str) -> Vec<u8> {
     [PAIR_BLOB_DOMAIN, &[dir], pair_id.as_bytes()].concat()
 }
 
-/// Encrypts a pairing JSON payload as `base64url(nonce(12) || ciphertext+tag)` with
-/// AAD = `"roalt-remote-v2-blob" || dir || pair_id`, so a blob can't be reflected back to its sender.
 pub fn seal_pair_blob(key: &[u8; 32], dir: u8, pair_id: &str, plaintext: &[u8]) -> Result<String> {
     let nonce = random_bytes::<12>();
     let aad = pair_blob_aad(dir, pair_id);
@@ -389,7 +351,6 @@ pub fn seal_pair_blob(key: &[u8; 32], dir: u8, pair_id: &str, plaintext: &[u8]) 
     Ok(URL_SAFE_NO_PAD.encode(&out))
 }
 
-/// Inverse of `seal_pair_blob`.
 pub fn open_pair_blob(key: &[u8; 32], dir: u8, pair_id: &str, b64: &str) -> Result<Vec<u8>> {
     let blob = URL_SAFE_NO_PAD.decode(b64).map_err(|_| AppError::Crypto)?;
     if blob.len() < 12 + 16 {
@@ -411,8 +372,6 @@ fn pc_bind_message(transcript: &[u8; 32], pc_id: Uuid, pc_pub: &[u8], device_id:
     [PC_BIND_DOMAIN, transcript, pc_id.as_bytes(), pc_pub, device_id.as_bytes()].concat()
 }
 
-/// Checks the browser's proof that it holds `device_pub`'s private key for this pairing:
-/// ECDSA over `"roalt-remote-v2-device" || transcript || device_id(16) || device_pub(65)`.
 pub fn verify_device_binding(device_pub: &[u8], transcript: &[u8; 32], device_id: Uuid, sig: &[u8]) -> Result<()> {
     let vk = VerifyingKey::from_sec1_bytes(device_pub).map_err(|_| AppError::Crypto)?;
     let sig = Signature::from_slice(sig).map_err(|_| AppError::Crypto)?;
@@ -425,8 +384,6 @@ pub fn sign_device_binding(device: &SigningKey, transcript: &[u8; 32], device_id
     sig.to_bytes().to_vec()
 }
 
-/// The PC's 64-byte signature binding its static key to this pairing:
-/// ECDSA over `"roalt-remote-v2-pc" || transcript || pc_id(16) || pc_pub(65) || device_id(16)`.
 pub fn sign_pc_binding(signing: &SigningKey, transcript: &[u8; 32], pc_id: Uuid, device_id: Uuid) -> Vec<u8> {
     let pc_pub = signing.verifying_key().to_encoded_point(false);
     let sig: Signature = signing.sign(&pc_bind_message(transcript, pc_id, pc_pub.as_bytes(), device_id));
@@ -439,7 +396,6 @@ mod tests {
 
     #[test]
     fn pc_id_matches_relay_rule() {
-        // Same vector as the relay's `pc_id_rule_vector` test (server/remote-relay).
         assert_eq!(pc_id_for_secret_hash(&sha256_hex("pc-secret")).to_string(), "d5d6cc8b-7d41-ca38-749e-6786be4d1849");
         let id = PcIdentity::generate();
         assert_eq!(id.pc_id, pc_id_for_secret_hash(&id.pc_secret_hash_hex()));
@@ -475,26 +431,21 @@ mod tests {
         let pc_pub_from_hs = verify_handshake(&pc.public_key_bytes().unwrap(), &pc_hs, DIR_PC_TO_VIEWER, pc_id, device_id).unwrap();
         let viewer_pub_from_hs = verify_handshake(&viewer.public_key_bytes().unwrap(), &viewer_hs, DIR_VIEWER_TO_PC, pc_id, device_id).unwrap();
 
-        // Wrong peer key or wrong role must fail.
         assert!(verify_handshake(&viewer.public_key_bytes().unwrap(), &pc_hs, DIR_PC_TO_VIEWER, pc_id, device_id).is_err());
         assert!(verify_handshake(&pc.public_key_bytes().unwrap(), &pc_hs, DIR_VIEWER_TO_PC, pc_id, device_id).is_err());
 
         let mut pc_cipher = SessionCipher::derive(&pc_ephem, &viewer_pub_from_hs, &pc_pub_from_hs, &viewer_pub_from_hs, true).unwrap();
         let mut viewer_cipher = SessionCipher::derive(&viewer_ephem, &pc_pub_from_hs, &pc_pub_from_hs, &viewer_pub_from_hs, false).unwrap();
 
-        // PC -> Viewer
         let f1 = pc_cipher.seal(b"hello viewer").unwrap();
         assert_eq!(viewer_cipher.open(&f1).unwrap(), b"hello viewer");
-        // Replay must fail!
         assert!(viewer_cipher.open(&f1).is_err());
 
-        // Tampered frame must fail!
         let mut f2 = pc_cipher.seal(b"second").unwrap();
         let last = f2.len() - 1;
         f2[last] ^= 0xFF;
         assert!(viewer_cipher.open(&f2).is_err());
 
-        // Viewer -> PC
         let r1 = viewer_cipher.seal(b"launch alts").unwrap();
         assert_eq!(pc_cipher.open(&r1).unwrap(), b"launch alts");
     }

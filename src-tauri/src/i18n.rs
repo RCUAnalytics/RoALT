@@ -1,12 +1,3 @@
-//! Translations of the text Rust shows the user (errors, notices, the tray menu, startup
-//! dialogs, Discord messages). The English text in the source is the key: `tr!("Not found.")`.
-//! `locales/<lang>.json` maps each key to its translation, or a plural key (`trn!`, keyed by the
-//! English "other" form) to one string per CLDR plural category of that language. English has no
-//! file. `scripts/check-i18n.mjs` checks every `tr!`/`trn!` key is in every catalog.
-//!
-//! Text is translated when it is made, in the language current then (`set`, from
-//! `Settings.language`); text stored earlier (a crash's note) stays in its language.
-
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::OnceLock;
@@ -14,7 +5,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::Deserialize;
 
-/// Supported languages; index 0 (English) is the default.
 pub const LANGS: [&str; 18] = ["en", "ar", "bs", "de", "es", "fil", "fr", "id", "ja", "ko", "pl", "pt", "ru", "sv", "th", "tr", "vi", "zh"];
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
@@ -61,7 +51,6 @@ fn catalog(i: usize) -> &'static Catalog {
     })
 }
 
-/// A Settings.language value ("" follows Windows' display language) to an index in `LANGS`.
 fn resolve(pref: &str) -> usize {
     let pick = |tag: &str| {
         let base = tag.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
@@ -74,12 +63,10 @@ fn resolve(pref: &str) -> usize {
     own.or_else(|| pick(&system_language())).unwrap_or(0)
 }
 
-/// Makes `pref` the language of all text made from now on.
 pub fn set(pref: &str) {
     CURRENT.store(resolve(pref) as u8, Ordering::Relaxed);
 }
 
-/// The current language's code.
 pub fn current() -> &'static str {
     LANGS[CURRENT.load(Ordering::Relaxed) as usize]
 }
@@ -94,7 +81,6 @@ fn system_language() -> String {
     String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1)])
 }
 
-/// CLDR plural category of a whole number in `lang`.
 fn category(lang: &str, n: u64) -> &'static str {
     let (d, h) = (n % 10, n % 100);
     let slavic_few = (2..=4).contains(&d) && !(12..=14).contains(&h);
@@ -133,7 +119,6 @@ fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
     out
 }
 
-/// `tr!`'s work: `key` in the current language, placeholders filled.
 pub fn tr(key: &'static str, args: &[(&str, &dyn Display)]) -> String {
     let i = CURRENT.load(Ordering::Relaxed) as usize;
     let text = match catalog(i).get(key) {
@@ -143,7 +128,6 @@ pub fn tr(key: &'static str, args: &[(&str, &dyn Display)]) -> String {
     fill(text, args)
 }
 
-/// `trn!`'s work: the form of `other` (or `one`) for `n`, with `{n}` and the placeholders filled.
 pub fn trn(n: u64, one: &'static str, other: &'static str, args: &[(&str, &dyn Display)]) -> String {
     let i = CURRENT.load(Ordering::Relaxed) as usize;
     let cat = category(LANGS[i], n);
@@ -155,14 +139,12 @@ pub fn trn(n: u64, one: &'static str, other: &'static str, args: &[(&str, &dyn D
     fill(&fill(text, &[("n", &n)]), args)
 }
 
-/// `tr!("Text with {name}.", name = value)`: the text in the current language.
 macro_rules! tr {
     ($key:literal $(, $name:ident = $value:expr)* $(,)?) => {
         $crate::i18n::tr($key, &[$((stringify!($name), &$value as &dyn ::std::fmt::Display)),*])
     };
 }
 
-/// `trn!(count, "{n} restart", "{n} restarts", more = value)`: the plural form for `count`.
 macro_rules! trn {
     ($count:expr, $one:literal, $other:literal $(, $name:ident = $value:expr)* $(,)?) => {
         $crate::i18n::trn(($count) as u64, $one, $other, &[$((stringify!($name), &$value as &dyn ::std::fmt::Display)),*])

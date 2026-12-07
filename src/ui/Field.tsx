@@ -1,12 +1,10 @@
 import { useId, type InputHTMLAttributes, type ReactNode, type Ref, type SelectHTMLAttributes } from "react";
 import { Icon, type IconName } from "./Icon";
 
-/** A label above its control, an optional one-line hint, an error tied to it (aria-describedby). */
 export function Field({ label, hint, error, children, className = "" }: {
   label: ReactNode;
   hint?: ReactNode;
   error?: ReactNode;
-  /** Gets the ids to wire: `<Input id={id} aria-describedby={describedBy} />`. */
   children: (ids: { id: string; describedBy?: string; invalid: boolean }) => ReactNode;
   className?: string;
 }) {
@@ -24,7 +22,6 @@ export function Field({ label, hint, error, children, className = "" }: {
   );
 }
 
-/** A text input with an optional leading icon (search, link). */
 export function Input({ leading, mono, invalid, className = "", ref, ...rest }: InputHTMLAttributes<HTMLInputElement> & {
   leading?: IconName;
   mono?: boolean;
@@ -51,11 +48,9 @@ export function Input({ leading, mono, invalid, className = "", ref, ...rest }: 
   );
 }
 
-/** A native select with the app's chevron. */
 export function Select<T extends string>({ value, onChange, options, className = "", ...rest }: Omit<SelectHTMLAttributes<HTMLSelectElement>, "onChange" | "value"> & {
   value: T;
   onChange: (v: T) => void;
-  /** `lang`: the option's own language (a language's native name), so screen readers voice it so. */
   options: readonly { value: T; label: string; lang?: string }[];
 }) {
   return (
@@ -72,7 +67,6 @@ export function Select<T extends string>({ value, onChange, options, className =
   );
 }
 
-/** A checkbox with its label. */
 export function Checkbox({ checked, onChange, label, disabled, className = "" }: {
   checked: boolean;
   onChange: (v: boolean) => void;

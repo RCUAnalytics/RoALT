@@ -8,8 +8,6 @@ import { SettingRow } from "../settings/kit/SettingRow";
 import { say, type Control } from "../settings/registry";
 import { ownCaps } from "./presets";
 
-/** Off, or a cap the field and the slider share: the slider for the feel of it, saved on release.
- * Switched on, both slide out from the switch. */
 function FpsControl() {
   const { entry, ctx, write, describedBy } = useRow();
   const range = entry.control as Extract<Control, { kind: "offOrValue" }>;
@@ -26,7 +24,6 @@ function FpsControl() {
   };
   const label = t(entry.label);
   return (
-    // The slider's own Morph beside the field's, not around it: nested, the outer spring chases the inner.
     <span className="flex items-center justify-end">
       <Morph>
         {fps !== 0 && (
@@ -52,7 +49,6 @@ function FpsControl() {
   );
 }
 
-/** The FPS cap; the accounts whose own cap wins over it are named under it. */
 export function FpsRow() {
   const own = ownCaps(useAccounts().data ?? []);
   return (

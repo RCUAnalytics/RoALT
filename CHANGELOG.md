@@ -3,6 +3,157 @@
 What changed in each RoALT release. Patch releases between these list their commits on
 [GitHub Releases](https://github.com/inspectsoftware/RoALT/releases).
 
+## 1.6.0 (2026-12-07)
+
+### New
+
+- **Sign in again, one after another.** When accounts need a new sign-in, Accounts and a Home
+  notice offer Sign in again with their count. Each one opens Roblox's sign-in with the username
+  filled in, and alias, groups and MAIN stay as they were. Signing in as another account is refused
+  and changes nothing. The tray tooltip counts the accounts and clients that need a look.
+- **Sign out other sessions.** An account's menu in Accounts can end every other sign-in of it:
+  web browsers, other tools and exported cookies. RoALT gets a new cookie and keeps working.
+  Accounts with a client running are skipped.
+- **Refresh sessions (off by default).** Gets each signed-in account a new session every 3 days,
+  so its cookie doesn't run out. Accounts with a client open are skipped. A refresh ends any copy
+  of the old cookie you exported or shared. Turn it on in Settings › Security › Refresh sessions,
+  shown while Watch sign-ins is on.
+- **Banned and warned accounts.** Sign-in checks now notice when Roblox's moderation bans or warns
+  an account. Accounts shows a tag and a "Banned or warned" filter, a warned account offers Open on
+  roblox.com, Discord is told, and batches and auto-rejoin skip banned accounts.
+- **Security checkup.** An account's details check 2-step verification, recovery (a verified email
+  plus a phone or a passkey), the email and an account PIN, each OK, Missing or Unknown, with a Fix
+  on roblox.com button. It's open for MAIN accounts and under More details for alts, and replaces
+  the 2FA and Email badges.
+- **Streamer mode.** The eye in the title bar, or Settings › Security › Streamer mode, shows
+  aliases (or "Account 5") instead of account names and blurs headshots, Robux, limiteds and the
+  Robux history. Browse and the Remote dashboard aren't masked.
+- **Name Roblox windows (off by default).** Each client's window title shows its account, like
+  "Alt 3 · Blox Fruits - Roblox", so the taskbar and Alt+Tab tell them apart. Pick Alias or
+  Username in Settings › Launching › Name Roblox windows.
+- **Next and previous client keys.** Settings › Shortcuts › Global keys › Next client and Previous
+  client bring each client to the front in turn. A minimized one is minimized again as the cycle
+  moves on.
+- **Select several clients on Home.** Ctrl+click, Shift+click or Ctrl+A selects client cards, and
+  a bar restores, minimizes, takes control of, sets limits for or closes just those.
+- **Countdowns on client cards.** A card shows what comes next: "Anti-AFK in", "Restarts in",
+  "Closes in" or "Tries again in". Compact cards show it on hover.
+- **Plain words for Roblox's errors.** Disconnect codes read as plain words on client cards, in
+  Crash history and in Discord, with Roblox's own line on hover. Auto-rejoin follows each one: a
+  shut-down server is rejoined on another server, connection and Roblox service problems wait
+  longer first, and a ban from the game, a join from another device or leaving the game isn't
+  rejoined, with a note saying why. Some come with a fix, such as Turn on anti-AFK.
+- **Rejoin the same server.** An account's Overrides tab in Accounts, or its group's defaults, can
+  send auto-rejoin back to the same public server after a disconnect. If it's gone or full, the
+  next try joins the game.
+- **Rescue after a failed teleport.** When a client's teleport fails, auto-rejoin sends it to the
+  server the other accounts launched into the same game are in.
+- **Outages.** When 3 or more clients drop within 30 seconds, RoALT treats it as an outage: one
+  notice and one Discord line instead of one per account, Home says since when it's down, and
+  relaunches keep trying for up to 12 hours instead of 1. One more line says when it's back.
+- **Keep the PC awake (on by default).** While RoALT looks after clients, Windows doesn't sleep on
+  its idle timer. If the PC sleeps anyway, waiting relaunches try again right after it wakes and
+  Discord gets one line. Turn it off in Settings › Launching › Keep the PC awake.
+- **Rejoin stuck clients (off by default).** Catches a client left on a reconnecting or error
+  screen while its window stays open, and rejoins it. Turn it on in Settings › Launching › Rejoin
+  clients stuck out of a server.
+- **Restart clients for Roblox updates (off by default).** When a Roblox update holds up a
+  relaunch, RoALT waits until nobody has used the PC for 10 minutes (or it's locked), closes every
+  client, updates Roblox and starts each one again where it was. Only for Roblox's own install.
+  Turn it on in Settings › Launching › Restart clients for Roblox updates.
+- **Multi-instance per Roblox build.** Settings › Launching › Multi-instance says whether it worked
+  on the current Roblox build, and Home warns when a build closes a client as another one starts.
+- **Close all clients at a set time.** Settings › Launching › Close all clients at closes every
+  client at the time you pick, with no rejoin, also after RoALT restarts.
+- **Activity log.** Crash history has an Activity tab: games joined, drops, relaunches, sign-in
+  trouble, outages, wake-ups and more, kept for 14 days with or without Discord. Filter it by
+  account and kind, or export it as CSV.
+- **While you were away.** After 2 hours or more away (Windows locked or RoALT in the tray), Home
+  sums up each account's drops, rejoins and restarts. The Discord page can also send a Night report
+  once a day at a time you pick (off by default).
+- **Before you walk away.** While clients run, Home warns about what could go wrong overnight:
+  auto-rejoin off, no Discord alerts, accounts that need to sign in again, nearly full memory, a
+  pending Windows restart or a waiting Roblox update.
+- **Taskbar progress.** RoALT's taskbar button fills as a batch launches, turns yellow when Roblox
+  slows it down and red when it stops, and shows an orange dot while a client waits to rejoin.
+- **Waiting for room.** When the PC's memory is nearly full and one more client wouldn't fit, a
+  launch waits and says why instead of starting a client that crashes. Full quality accounts still
+  launch.
+- **Load shield (off by default).** While a client loads into its first game, the others get half
+  their fair CPU share. The client in front, clients you took control of and Full quality accounts
+  run free. Turn it on in Settings › Performance › Load shield.
+- **Close the newest alt on high memory (off by default).** While the PC's memory stays over the
+  share you set (80 to 98%), RoALT closes the newest alt, one a minute, and doesn't rejoin it. MAIN,
+  Full quality, held, loading and front clients are never closed. Turn it on in Settings ›
+  Performance › Close the newest alt on high PC memory.
+- **Performance and efficiency cores.** On CPUs with both, Spread clients over CPU cores puts
+  background clients on the efficiency cores first, and a client's limits show which core is which.
+- **Background clients yield the GPU.** Clients in efficiency mode also get a lower GPU priority,
+  leaving more for the one you play.
+- **Game rules.** A preset's review can now apply it to one game, so clients launched into that game
+  get it. Settings › Performance › Game rules lists them. An account's own profile still wins.
+- **Measured room.** Measure in Settings › Performance › For this PC is saved for the preset in
+  use, and its card then reads "Room for about N (measured)".
+- **Windows check.** Settings › Performance › Windows checks the page file, the power plan and Game
+  Bar's background recording. The power plan and the recording have a Fix button with Undo.
+- **From your history.** For this PC suggests changes from what happened lately: anti-AFK in time
+  for a game whose idle kick keeps hitting, or lighter graphics for a group with memory restarts.
+- **RoALT's own cost.** With clients running, Monitor shows how much memory RoALT and the processes
+  it started use, Browse included.
+- **Command palette.** Ctrl+K searches pages, settings, favourites, recent games, running clients
+  and actions.
+- **Paste a link anywhere.** Ctrl+V with a Roblox link, place ID or @username outside a text field
+  fills Play without launching.
+- **Find a game by name.** Typing in Play suggests your favourites, recent games, and Roblox games
+  and players. Enter fills the field, and Ctrl+Enter still launches.
+- **Undo instead of confirm.** Removing accounts, favourites or groups happens at once, with Undo on
+  the notice for 8 seconds. Removing a MAIN account still asks first.
+- **Favourites bring their own performance.** A favourite's Performance option puts a preset or
+  this PC's current settings into Settings each time it's launched with one click (Home's Play now,
+  the tray, its key, Remote). The change stays.
+- **Favourite shortcuts.** A favourite's menu can add a shortcut to the desktop or the Start menu
+  that launches it, also while RoALT is closed. RoALT's taskbar menu lists your tray favourites and
+  Close all clients. From a command line, `RoALT.exe play --favourite-id N` and
+  `RoALT.exe close-all` do the same.
+- **Automatic backups.** Settings › Data › Automatic backups saves a password-locked .roalt backup
+  every day or week to a folder you pick and keeps the newest ones. Test restore checks that the
+  newest one opens.
+- **Settings and favourites file.** Settings › Data › Settings and favourites file exports your
+  settings, groups and favourites for another PC, without cookies, the webhook or Remote keys.
+  Importing shows what changes first.
+- **Slower password guessing.** After 3 wrong master password or recovery code tries, each next try
+  waits longer, up to 5 minutes, also after RoALT restarts. The next unlock says how many wrong
+  tries there were, and Discord can be told (Wrong vault passwords, off by default).
+- **Vault activity.** Settings › Security › Vault activity lists wrong tries, cookie reveals, copies
+  and exports, backups, master password changes and Remote devices paired or removed.
+- **Verify this copy.** Settings › About › Verify this copy compares RoALT.exe with the hash GitHub
+  lists for its release, and can look it up on VirusTotal. Releases list that hash from 1.6.0 on.
+- **Alerts on your phone (off by default).** Turn on Settings › Remote › Send alerts to paired
+  devices, then switch on alerts for the PC in the Remote dashboard. The alerts you picked under
+  Discord arrive as phone notifications, end-to-end encrypted, and an Inbox in the dashboard keeps
+  them. The dashboard's client cards also show the same countdowns as Home.
+- **RoALT's own requests.** Settings › About lists every outside host RoALT itself contacted since
+  it started, by host name only.
+
+### Changed
+
+- **A new database format.** 1.6.0 upgrades RoALT's data, and 1.5.x can't open it afterwards.
+  From now on RoALT keeps a copy of the database in `%LOCALAPPDATA%\RoALT\snapshots` before each
+  upgrade (the newest three), and the README explains how to go back with one.
+- **Timed restarts take turns.** With Restart clients every set, clients restart one at a time,
+  spread out and never while another one loads, so a client may run up to about twice as long.
+- **An account's own Sign in again button** now opens Roblox's sign-in the same way, not Browse.
+- **The start-up logo ends when RoALT is ready**, after 3 to 5 seconds instead of always 5.
+
+### Faster
+
+- **Start-up** takes up to 36% less time, and less code loads before the first screen.
+- **Switching pages** is about 40% faster, and opening Settings much faster.
+- **Home and Monitor** do about 65 to 75% less work while clients run, and the seasonal snow about
+  73% less.
+- **Long account lists** (300 accounts) take about half the work.
+- **Online status, clean-up and background reads** take a fraction of the time they did.
+
 ## 1.5.1 (2026-12-01)
 
 ### New

@@ -1,13 +1,3 @@
-//! Discord alerts (opt-in): what happens to the clients, posted to a webhook the user pastes.
-//! Contacted only once a webhook is set.
-//!
-//! The webhook URL holds its token, so it is a secret: kept in the vault (AES-GCM, `DISCORD_AAD`)
-//! as hex in the settings table, never logged, never sent to the UI (only its id's last digits).
-//! Messages go out only while the vault is unlocked. Events (`Settings.discord` picks them) are
-//! coalesced: at most one message every 2 s, carrying everything queued since; a 429 is waited
-//! out as Discord says (`retry_after`). Messages name accounts by display name and username,
-//! and never carry a cookie, ticket, launch link or log line.
-
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -20,33 +10,27 @@ use tauri::{AppHandle, Manager};
 
 use crate::App;
 use crate::error::{AppError, Result};
-use crate::instances::{Transition, hung, unexpected};
-use crate::model::{AccountSummary, BulkProgress, BulkStage, CrashKind, DiscordEvents, DiscordStatus, InstanceState, PingLevel};
+use crate::instances::{StatusCounts, Transition, hung, unexpected};
+use crate::model::{AccountSummary, BulkProgress, BulkStage, CrashKind, DiscordEvents, DiscordStatus, InstanceState, PingLevel, Standing};
 use crate::vault::Secret;
 
 const DISCORD_AAD: &[u8] = b"roalt.discord.webhook";
-/// The settings-table row holding the encrypted webhook (hex).
-const KEY: &str = "discord_webhook";
-/// At most one message this often.
+pub(crate) const KEY: &str = "discord_webhook";
 const GAP: Duration = Duration::from_secs(2);
-/// Events waiting beyond this many drop the oldest.
 const MAX_QUEUED: usize = 50;
-/// Consecutive network failures before a failing batch is dropped instead of retrying forever.
 const MAX_RETRIES: u32 = 6;
-/// Lines in one message; the rest are counted.
 const MAX_LINES: usize = 15;
+/// Discord rejects an embed whose description is longer.
+const MAX_DESCRIPTION: usize = 4096;
 const HOSTS: [&str; 6] =
     ["discord.com", "ptb.discord.com", "canary.discord.com", "discordapp.com", "ptb.discordapp.com", "canary.discordapp.com"];
 
-/// A checked webhook: `https://<host>/api/webhooks/<id>/<token>`.
 #[derive(Debug)]
 pub struct Webhook {
     pub url: Secret,
     pub id: String,
 }
 
-/// Accepts only Discord's own webhook URLs (discord.com or discordapp.com, also their ptb. and
-/// canary. hosts), https on the default port, with nothing but `/api/webhooks/<id>/<token>`.
 pub fn parse_webhook(raw: &str) -> Result<Webhook> {
     let bad = || AppError::Invalid(tr!("Paste a Discord webhook URL: https://discord.com/api/webhooks/<id>/<token>."));
     let u = url::Url::parse(raw.trim()).map_err(|_| bad())?;
@@ -67,8 +51,6 @@ pub fn parse_webhook(raw: &str) -> Result<Webhook> {
     Ok(Webhook { url: Secret::new(format!("https://{host}/api/webhooks/{id}/{token}")), id: id.to_owned() })
 }
 
-/// Who alerts ping, as typed: a user id (`123`, `<@123>`, `<@!123>`) or a role (`<@&123>`).
-/// Stored as `<@id>` or `<@&id>`; "" for no one.
 pub fn parse_ping(raw: &str) -> Result<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -87,8 +69,6 @@ pub fn parse_ping(raw: &str) -> Result<String> {
     Ok(if role { format!("<@&{id}>") } else { format!("<@{id}>") })
 }
 
-/// Puts a stored ping (`parse_ping`) in a webhook body: as its text, and as the one mention
-/// Discord may fire. Nothing for "".
 fn add_ping(body: &mut Value, ping: &str) {
     let (key, rest) = match ping.strip_prefix("<@&") {
         Some(r) => ("roles", r),
@@ -99,74 +79,70 @@ fn add_ping(body: &mut Value, ping: &str) {
     body["allowed_mentions"][key] = json!([id]);
 }
 
-/// What the UI shows of a webhook id: its last 4 digits.
 fn masked(id: &str) -> String {
     format!("…{}", &id[id.len().saturating_sub(4)..])
 }
 
-/// Something worth telling the user about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// `game`: the game's name when RoALT has it (escaped); else the place is named by its id.
     Crash { name: String, place_id: Option<i64>, game: Option<String> },
     Hang { name: String },
-    /// `reason`: why, in words (`reason_words`).
     Disconnect { name: String, reason: Option<String> },
-    /// A client first got into a game.
     Launch { name: String, place_id: Option<i64>, game: Option<String> },
-    /// The account's sign-in is in trouble; `note` says how (a client's note, or the saved sign-in died).
     SignIn { name: String, note: String },
-    /// A client is held to the memory throttle's CPU cap.
     Throttled { name: String },
-    /// A newer RoALT is out.
     Update { version: String },
-    /// The PC's memory stayed nearly full with `clients` running.
     PcMemory { pct: u32, clients: usize },
-    /// The clients' GPU use stayed nearly at its most.
     PcGpu { pct: u32, clients: usize },
-    /// An auto-rejoin (`Disconnect`) or auto-restart went ahead.
     Restart { name: String, cause: CrashKind },
-    /// The crash breaker gave up on the account.
     Breaker { name: String, count: u32, window_min: u32 },
-    /// A relaunch stopped for good (60-min timeout, invalid cookie, client wouldn't close, permanent error).
     GaveUp { name: String, reason: String },
     BatchDone { total: usize, in_game: usize, done: usize, failed: usize },
     Status { in_game: usize, disconnected: usize, given_up: usize, ram_mb: f64, cpu_pct: Option<f64> },
-    /// Windows was locked while anti-AFK looks after clients: it can't press keys until unlocked.
     AfkBlocked,
+    Woke { slept_min: u32, clients: usize, relaunching: usize },
+    Outage { clients: usize },
+    Recovered { minutes: u64 },
+    Report { lines: Vec<String>, needs_you: bool },
+    FleetUpdated { version: Option<String>, started: usize, total: usize },
+    MultiBroken { version: String },
+    VaultFailures { count: u32 },
 }
 
 impl Event {
-    fn wanted(&self, v: &DiscordEvents) -> bool {
+    pub(crate) fn wanted(&self, v: &DiscordEvents) -> bool {
         match self {
-            Self::Crash { .. } => v.crash,
+            Self::Crash { .. } | Self::MultiBroken { .. } => v.crash,
             Self::Hang { .. } => v.hang,
-            // Told with the disconnects it leads to.
-            Self::Disconnect { .. } | Self::AfkBlocked => v.disconnect,
+            Self::Disconnect { .. } | Self::AfkBlocked | Self::Woke { .. } | Self::Outage { .. } | Self::Recovered { .. } => v.disconnect,
             Self::Launch { .. } => v.launch,
             Self::SignIn { .. } => v.sign_in,
             Self::Throttled { .. } => v.throttle,
             Self::Update { .. } => v.update,
             Self::PcMemory { .. } | Self::PcGpu { .. } => v.pc,
             Self::Restart { cause: CrashKind::Mem, .. } => v.mem_restart,
-            Self::Restart { .. } => v.restart,
+            Self::Restart { .. } | Self::FleetUpdated { .. } => v.restart,
             Self::Breaker { .. } | Self::GaveUp { .. } => v.breaker,
             Self::BatchDone { .. } => v.batch_done,
             Self::Status { .. } => v.status_every_min > 0,
+            Self::Report { .. } => !v.report_at.is_empty(),
+            Self::VaultFailures { .. } => v.vault,
         }
     }
 
-    /// 2: bad, 1: worth a look, 0: news.
-    fn severity(&self) -> u8 {
+    pub(crate) fn severity(&self) -> u8 {
         match self {
-            Self::Crash { .. } | Self::Breaker { .. } | Self::GaveUp { .. } | Self::AfkBlocked => 2,
-            Self::Hang { .. } | Self::Disconnect { .. } | Self::SignIn { .. } | Self::PcMemory { .. } | Self::PcGpu { .. } => 1,
+            Self::Crash { .. } | Self::Breaker { .. } | Self::GaveUp { .. } | Self::AfkBlocked | Self::Outage { .. } | Self::MultiBroken { .. } | Self::VaultFailures { .. } => 2,
+            Self::Hang { .. } | Self::Disconnect { .. } | Self::SignIn { .. } | Self::PcMemory { .. } | Self::PcGpu { .. } | Self::Woke { .. } => 1,
             Self::BatchDone { failed, .. } if *failed > 0 => 1,
+            Self::Report { needs_you: true, .. } => 1,
+            Self::FleetUpdated { version: None, .. } => 1,
+            Self::FleetUpdated { started, total, .. } if started < total => 1,
             _ => 0,
         }
     }
 
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         match self {
             Self::Crash { name, game: Some(g), .. } => format!("💥 {}", tr!("**{name}**: the client crashed in {game}.", name = name, game = g)),
             Self::Crash { name, place_id: Some(p), .. } => {
@@ -213,11 +189,40 @@ impl Event {
                 let why = reason.trim().trim_end_matches('.');
                 format!("⛔ **{name}**: {why}.")
             }
-            // Why a batch stopped early is left out: that text names accounts by alias, also muted ones.
             Self::AfkBlocked => format!(
                 "🔒 {}",
                 tr!("Windows is locked, so anti-AFK can't press keys: clients in a game will be disconnected for idling after 20 minutes. Unlock the PC to keep them in.")
             ),
+            Self::Woke { slept_min, clients, relaunching } => format!(
+                "💤 {}",
+                trn!(
+                    *clients,
+                    "The PC slept for {minutes} min. {relaunching} of {n} client is being relaunched.",
+                    "The PC slept for {minutes} min. {relaunching} of {n} clients are being relaunched.",
+                    minutes = slept_min,
+                    relaunching = relaunching
+                )
+            ),
+            Self::Outage { clients } => format!(
+                "🌐 {}",
+                tr!("Roblox or the connection seems to be down (clients dropped at once: {n}). RoALT waits and brings them back.", n = clients)
+            ),
+            Self::Recovered { minutes } => format!("✅ {}", tr!("Back after {minutes} min: clients are coming back.", minutes = minutes)),
+            Self::FleetUpdated { version: Some(version), started, total } => format!(
+                "⬆️ {}",
+                tr!("Roblox updated to {version}. Clients started again: {started} of {total}.", version = version, started = started, total = total)
+            ),
+            Self::FleetUpdated { version: None, started, total } => format!(
+                "⚠️ {}",
+                tr!("Roblox couldn't be updated. Clients started again: {started} of {total}.", started = started, total = total)
+            ),
+            Self::MultiBroken { version } => format!(
+                "⚠️ {}",
+                tr!("Roblox {version} closed a client when another one started: multi-instance may not work on this build.", version = version)
+            ),
+            Self::VaultFailures { count } => format!("🔐 {}", vault_failures(*count)),
+            Self::Report { lines, .. } => lines.join("
+"),
             Self::BatchDone { total, in_game, done, failed } => {
                 let mut s = format!("🚀 {}", tr!("Batch finished: {in_game} of {total} in game", in_game = in_game, total = total));
                 if *done > 0 {
@@ -260,7 +265,6 @@ impl Event {
     }
 }
 
-/// An account as messages name it: display name and username (never a cookie or alias notes).
 pub fn name_of(a: Option<&AccountSummary>, account_id: i64) -> String {
     match a {
         Some(a) => escape(&format!("{} (@{})", a.display_name, a.username)),
@@ -268,7 +272,6 @@ pub fn name_of(a: Option<&AccountSummary>, account_id: i64) -> String {
     }
 }
 
-/// Keeps Discord's markdown out of names.
 fn escape(s: &str) -> String {
     s.chars().fold(String::with_capacity(s.len()), |mut out, c| {
         if matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '>' | '[' | ']' | '@') {
@@ -279,8 +282,6 @@ fn escape(s: &str) -> String {
     })
 }
 
-/// What a client's change is worth telling (pure): it got disconnected, stopped responding,
-/// or ended by itself (not after a disconnect, which was told already).
 pub fn change_of(t: &Transition) -> Option<CrashKind> {
     let (b, a) = (&t.before, &t.after);
     if a.state == InstanceState::Exited {
@@ -294,7 +295,6 @@ pub fn change_of(t: &Transition) -> Option<CrashKind> {
     (a.note.as_deref() == Some(&*hung) && b.note.as_deref() != Some(&*hung)).then_some(CrashKind::Hang)
 }
 
-/// The client got into a game for the first time (pure): not a rejoin, restart or reconnect.
 pub fn launched(t: &Transition) -> bool {
     let (b, a) = (&t.before, &t.after);
     t.first_game
@@ -303,13 +303,14 @@ pub fn launched(t: &Transition) -> bool {
         && !matches!(b.state, InstanceState::InGame | InstanceState::Disconnected)
 }
 
-/// The webhook body for some events (pure): one embed, one line each. `ping` is mentioned
-/// according to `ping_level` (`Urgent`: severity 2; `Warnings`: severity 1 or 2), never for news.
 pub fn message(events: &[Event], ping: &str, ping_level: PingLevel) -> Value {
-    let mut lines: Vec<String> = events.iter().take(MAX_LINES).map(Event::line).collect();
+    let mut reports_first: Vec<&Event> = events.iter().collect();
+    reports_first.sort_by_key(|e| !matches!(e, Event::Report { .. }));
+    let mut lines: Vec<String> = reports_first.into_iter().take(MAX_LINES).map(Event::line).collect();
     if events.len() > MAX_LINES {
         lines.push(trn!(events.len() - MAX_LINES, "…and {n} more.", "…and {n} more."));
     }
+    let description: String = lines.join("\n").chars().take(MAX_DESCRIPTION).collect();
     let severity = events.iter().map(Event::severity).max();
     let color = match severity {
         Some(2) => 0xE5_48_4D,
@@ -319,7 +320,7 @@ pub fn message(events: &[Event], ping: &str, ping_level: PingLevel) -> Value {
     let mut body = json!({
         "username": "RoALT",
         "allowed_mentions": { "parse": [] },
-        "embeds": [{ "title": "RoALT", "description": lines.join("\n"), "color": color }],
+        "embeds": [{ "title": "RoALT", "description": description, "color": color }],
     });
     let min_sev = match ping_level {
         PingLevel::Urgent => 2,
@@ -331,8 +332,6 @@ pub fn message(events: &[Event], ping: &str, ping_level: PingLevel) -> Value {
     body
 }
 
-/// How long Discord asks to wait after a 429: its JSON `retry_after` (seconds), else the
-/// Retry-After header, else 5 s; at least `GAP`, at most 10 minutes.
 fn retry_after(body: &str, header: Option<&str>) -> Duration {
     let secs = serde_json::from_str::<Value>(body)
         .ok()
@@ -343,13 +342,10 @@ fn retry_after(body: &str, header: Option<&str>) -> Duration {
     Duration::from_secs_f64(secs.min(600.0)).max(GAP)
 }
 
-/// The events waiting to go out and when the next message may (pure apart from the clock
-/// passed in).
 #[derive(Default)]
 pub struct Outbox {
     queue: VecDeque<Event>,
     not_before: Option<Instant>,
-    /// Consecutive network failures for the current batch (reset on success or drop).
     retries: u32,
 }
 
@@ -362,7 +358,6 @@ impl Outbox {
         self.queue.push_back(e);
     }
 
-    /// Everything queued, once the last message is far enough back.
     fn take(&mut self, now: Instant) -> Vec<Event> {
         if self.not_before.is_some_and(|t| now < t) {
             return Vec::new();
@@ -370,14 +365,11 @@ impl Outbox {
         self.queue.drain(..).collect()
     }
 
-    /// A message went out (or failed for good) at `now`.
-    /// Never shortens a longer wait Discord asked for.
     fn sent(&mut self, now: Instant) {
         self.retries = 0;
         self.not_before = Some(self.not_before.map_or(now + GAP, |t| t.max(now + GAP)));
     }
 
-    /// Discord said to wait `after`: the events go back in front.
     fn retry(&mut self, events: Vec<Event>, now: Instant, after: Duration) {
         for e in events.into_iter().rev() {
             self.queue.push_front(e);
@@ -388,8 +380,6 @@ impl Outbox {
         self.not_before = Some(now + after.max(GAP));
     }
 
-    /// Network failure backoff (30 s, 60 s, 120 s, 240 s, 300 s, capped at `MAX_RETRIES`).
-    /// Returns `Some(wait)` when requeued, or `None` when the retry cap was reached and the batch dropped.
     fn network_retry(&mut self, events: Vec<Event>, now: Instant) -> Option<Duration> {
         self.retries += 1;
         if self.retries > MAX_RETRIES {
@@ -406,13 +396,9 @@ impl Outbox {
 pub struct Discord {
     outbox: Mutex<Outbox>,
     http: std::result::Result<reqwest::Client, String>,
-    /// When the last status summary was queued.
     last_status: Mutex<Option<Instant>>,
-    /// Cached `configured` flag so background loops don't hit SQLite when no webhook is set.
     configured_cache: Mutex<Option<bool>>,
-    /// True once at least one client was seen by the status check, so dropping to 0 reports once.
     had_clients: AtomicBool,
-    /// Rate-limits the warning when alerts are dropped because the vault is locked.
     locked_warned: AtomicBool,
 }
 
@@ -446,45 +432,27 @@ impl Default for Discord {
     }
 }
 
-/// Lowercase hex, how vault blobs sit in the settings table.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
-}
-
-/// The stored webhook; None when none is set. `Locked` while the vault is.
 fn webhook(s: &App) -> Result<Option<Webhook>> {
     let Some(stored) = s.db.setting_value(KEY)? else { return Ok(None) };
-    let blob = unhex(&stored).ok_or(AppError::Crypto)?;
+    let blob = hex::decode(&stored).map_err(|_| AppError::Crypto)?;
     parse_webhook(s.vault.decrypt_secret(DISCORD_AAD, &blob)?.expose()).map(Some)
 }
 
-/// The stored webhook's URL, for a backup; None when none is set or it can't be read now.
 pub fn stored_url(s: &App) -> Option<zeroize::Zeroizing<String>> {
     webhook(s).ok().flatten().map(|h| h.url.expose().to_owned().into())
 }
 
-/// Re-encrypts the stored Discord webhook under `new_key`, returning the new hex string (or `None`
-/// if no webhook is stored).
 pub fn reencrypt_webhook(s: &App, new_key: &[u8; 32]) -> Result<Option<String>> {
     let Some(stored) = s.db.setting_value(KEY)? else { return Ok(None) };
-    let blob = unhex(&stored).ok_or(AppError::Crypto)?;
+    let blob = hex::decode(&stored).map_err(|_| AppError::Crypto)?;
     let rotated = s.vault.reencrypt_with_key(new_key, DISCORD_AAD, &blob)?;
-    Ok(Some(hex(&rotated)))
+    Ok(Some(hex::encode(&rotated)))
 }
 
-/// The stored ping and ping level; defaults when settings are unreadable, so the alert still goes.
 fn ping_settings(s: &App) -> (String, PingLevel) {
     s.db.settings().map(|v| (v.discord.ping, v.discord.ping_level)).unwrap_or_default()
 }
 
-/// While the vault is locked a stored webhook still shows as configured (its id unknown).
 pub fn status(s: &App) -> Result<DiscordStatus> {
     match webhook(s) {
         Ok(hook) => Ok(DiscordStatus { configured: hook.is_some(), webhook: hook.map(|h| masked(&h.id)) }),
@@ -493,13 +461,12 @@ pub fn status(s: &App) -> Result<DiscordStatus> {
     }
 }
 
-/// Stores the webhook (checked by `parse_webhook`), or forgets it on None or "".
 pub fn set(s: &App, url: Option<&str>) -> Result<DiscordStatus> {
     match url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => {
             let hook = parse_webhook(u)?;
             let blob = s.vault.encrypt(DISCORD_AAD, hook.url.expose().as_bytes())?;
-            s.db.set_setting_value(KEY, Some(&hex(&blob)))?;
+            s.db.set_setting_value(KEY, Some(&hex::encode(&blob)))?;
             *s.discord.configured_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
             log::info!("discord webhook set (id ending {})", masked(&hook.id));
         }
@@ -513,7 +480,6 @@ pub fn set(s: &App, url: Option<&str>) -> Result<DiscordStatus> {
     status(s)
 }
 
-/// Sends a test message at once (it still counts for the 2 s gap).
 pub async fn test(s: &App) -> Result<()> {
     let hook = webhook(s)?.ok_or_else(|| AppError::Invalid(tr!("Set a webhook first.")))?;
     let mut body = json!({
@@ -521,7 +487,6 @@ pub async fn test(s: &App) -> Result<()> {
         "allowed_mentions": { "parse": [] },
         "embeds": [{ "title": "RoALT", "description": format!("✅ {}", tr!("Test message: RoALT's alerts reach this channel.")), "color": 0xB4_F0_00 }],
     });
-    // The test pings too, so it shows the mention works.
     add_ping(&mut body, &ping_settings(s).0);
     let now = Instant::now();
     let r = post(s, &hook, &body).await;
@@ -535,14 +500,13 @@ pub async fn test(s: &App) -> Result<()> {
     }
 }
 
-/// One POST; Some(wait) when Discord rate-limited it. Errors never carry the URL.
 async fn post(s: &App, hook: &Webhook, body: &Value) -> Result<Option<Duration>> {
     let http = s.discord.http.as_ref().map_err(|e| AppError::Internal(e.clone()))?;
+    crate::http::note(hook.url.expose(), crate::model::Feature::Discord);
     let r = http.post(hook.url.expose()).json(body).send().await.map_err(|e| {
         let post_connect_timeout = e.is_timeout() && !e.is_connect();
         let msg = e.without_url().to_string();
-        // A timeout after connecting may mean Discord already received the message: don't retry
-        // and duplicate it. Connect/DNS errors haven't sent anything and can safely retry.
+        // A timeout after connecting may mean Discord got the message: a retry could duplicate it.
         if post_connect_timeout {
             AppError::Internal(format!("Discord timed out: {msg}"))
         } else {
@@ -558,14 +522,13 @@ async fn post(s: &App, hook: &Webhook, body: &Value) -> Result<Option<Duration>>
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
             Err(AppError::Invalid(tr!("Discord refused the webhook; it may have been deleted. Paste a new one.")))
         }
-        // Any other 4xx (e.g. 400 Bad Request, 413 Payload Too Large) will never succeed on retry.
         st if st.is_client_error() => Err(AppError::Invalid(tr!("Discord rejected the alert ({status}).", status = st.as_u16()))),
         st => Err(AppError::Network(tr!("Discord answered {status}.", status = st.as_u16()))),
     }
 }
 
-/// Queues an event when its toggle is on, a webhook is set and the vault is unlocked; whether it was.
 pub fn notify(app: &AppHandle, event: Event) -> bool {
+    crate::remote::webpush::notify(app, &event);
     let s = app.state::<App>();
     if !configured(&s) {
         return false;
@@ -589,31 +552,30 @@ pub fn notify(app: &AppHandle, event: Event) -> bool {
     true
 }
 
-/// A disconnect's reason in words (pure): Roblox's error code when the logged line ends in a known
-/// one, another code as it is, else the line itself, cut short. Never empty.
-// shortcut: the four codes are the common ones, from Roblox's error dialogs; add more as users meet them.
+pub(crate) fn vault_failures(count: u32) -> String {
+    tr!("Wrong master password or recovery code tries before this unlock: {n}.", n = count)
+}
+
 pub fn reason_words(reason: &str) -> String {
-    match reason.trim().rsplit(' ').next().and_then(|c| c.parse::<u32>().ok()) {
-        Some(267) => tr!("kicked by the game"),
-        Some(277) => tr!("connection lost"),
-        Some(278) => tr!("idle for 20 minutes"),
-        Some(288) => tr!("the server shut down"),
-        Some(code) => tr!("error {code}", code = code),
-        None => escape(&reason.trim().chars().take(80).collect::<String>()),
+    use crate::instances::reasons;
+    match reasons::advice(reason) {
+        Some(a) => a.what,
+        None => match reasons::code_of(reason) {
+            Some(code) => tr!("error {code}", code = code),
+            None => escape(&reason.trim().chars().take(80).collect::<String>()),
+        },
     }
 }
 
-/// How messages name the account, or None when its alerts are muted (`discord_muted`).
-fn named(app: &AppHandle, account_id: i64) -> Option<String> {
+pub(crate) fn named(app: &AppHandle, account_id: i64) -> Option<String> {
     let a = app.state::<App>().db.effective(account_id).inspect_err(|e| log::debug!("discord: account {account_id} unreadable: {e}")).ok();
     (!a.as_ref().is_some_and(|a| a.discord_muted)).then(|| name_of(a.as_ref(), account_id))
 }
 
-/// The tracker's poll saw these changes. Muted accounts (`discord_muted`) are left out.
 pub fn transitions(app: &AppHandle, moved: &[Transition]) {
+    let outage = crate::instances::rejoin::outage_since().is_some();
     for t in moved {
-        let kind = change_of(t);
-        // Told when it starts, not for as long as it lasts.
+        let kind = told(change_of(t), outage);
         let sign_in = t.after.sign_in_problem && !t.before.sign_in_problem;
         if kind.is_none() && !launched(t) && !sign_in {
             continue;
@@ -637,15 +599,16 @@ pub fn transitions(app: &AppHandle, moved: &[Transition]) {
     }
 }
 
-/// A client is now held to the memory throttle's CPU cap.
+fn told(kind: Option<CrashKind>, outage: bool) -> Option<CrashKind> {
+    kind.filter(|k| !(outage && *k == CrashKind::Disconnect))
+}
+
 pub fn throttled(app: &AppHandle, account_id: i64) {
     if let Some(name) = named(app, account_id) {
         notify(app, Event::Throttled { name });
     }
 }
 
-/// A webhook is set (whether or not the vault is unlocked to read it). Cached in memory so
-/// background loops do zero SQLite reads when no webhook is configured.
 pub fn configured(s: &App) -> bool {
     let mut cache = s.discord.configured_cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = *cache {
@@ -656,20 +619,27 @@ pub fn configured(s: &App) -> bool {
     v
 }
 
-/// Windows was locked while anti-AFK looks after clients (`session`).
 pub fn afk_blocked(app: &AppHandle) {
     notify(app, Event::AfkBlocked);
 }
 
-/// The account's saved sign-in stopped working, or Roblox wants a human check for it.
-pub fn sign_in(app: &AppHandle, account_id: i64, challenged: bool) {
+pub fn sign_in(app: &AppHandle, account_id: i64, note: String) {
     if let Some(name) = named(app, account_id) {
-        let note = if challenged { crate::instances::challenged() } else { tr!("The saved sign-in no longer works. Sign in again") };
         notify(app, Event::SignIn { name, note });
     }
 }
 
-/// A batch finished (`launcher::bulk`).
+pub fn standing(app: &AppHandle, account_id: i64, standing: Standing, until: Option<i64>) {
+    if let Some(name) = named(app, account_id) {
+        let note = match (standing, until) {
+            (Standing::Banned, Some(ms)) => tr!("Roblox banned this account until {date}", date = format!("<t:{}:f>", ms / 1000)),
+            (Standing::Banned, None) => tr!("Roblox banned this account"),
+            _ => tr!("Roblox warned this account. Open it on roblox.com to go on"),
+        };
+        notify(app, Event::SignIn { name, note });
+    }
+}
+
 pub fn batch_done(app: &AppHandle, p: &BulkProgress) {
     let count = |f: fn(&BulkStage) -> bool| p.items.iter().filter(|i| f(&i.stage)).count();
     notify(
@@ -683,17 +653,12 @@ pub fn batch_done(app: &AppHandle, p: &BulkProgress) {
     );
 }
 
-/// The PC's memory use (percent) from which it counts as nearly full, and for how long it must stay so.
 const PC_MEM_PCT: f64 = 90.0;
 const PC_MEM_FOR: Duration = Duration::from_secs(60);
-/// The same for the clients' summed GPU use.
 const PC_GPU_PCT: f64 = 95.0;
 const PC_GPU_FOR: Duration = Duration::from_secs(5 * 60);
-/// How often the PC is looked at for those.
 const PC_EVERY: Duration = Duration::from_secs(10);
 
-/// Something that is told once it has lasted, and again only after it stopped in between (pure
-/// apart from the clock passed in).
 #[derive(Default)]
 pub struct Sustained {
     since: Option<Instant>,
@@ -701,7 +666,6 @@ pub struct Sustained {
 }
 
 impl Sustained {
-    /// `over`: it is so now. True the one time it has been so for `hold` without a break.
     pub fn step(&mut self, over: bool, now: Instant, hold: Duration) -> bool {
         if !over {
             *self = Self::default();
@@ -714,7 +678,6 @@ impl Sustained {
     }
 }
 
-/// Runs for the app's lifetime: queues the periodic status and the PC alerts, sends what is queued.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let (mut memory, mut gpu, mut looked) = (Sustained::default(), Sustained::default(), Instant::now());
@@ -723,7 +686,11 @@ pub fn spawn(app: AppHandle) {
             let s = app.state::<App>();
             if looked.elapsed() >= PC_EVERY {
                 looked = Instant::now();
-                if configured(&s) {
+                let hooked = configured(&s);
+                if hooked {
+                    crate::activity::queue_report(&app);
+                }
+                if hooked || s.db.settings().is_ok_and(|v| v.remote.alerts) {
                     queue_status(&app).await;
                     queue_pc(&app, &mut memory, &mut gpu).await;
                 } else {
@@ -755,7 +722,6 @@ async fn deliver(s: &App, events: Vec<Event>) {
             log::info!("discord: rate limited, waiting {} s", wait.as_secs());
             s.discord.outbox().retry(events, now, wait);
         }
-        // An outage is when the alerts matter most: back off up to MAX_RETRIES before dropping.
         Err(AppError::Network(e)) => {
             let n = events.len();
             match s.discord.outbox().network_retry(events, now) {
@@ -770,12 +736,10 @@ async fn deliver(s: &App, events: Vec<Event>) {
     }
 }
 
-/// While its switch is on and clients run: tells once when the PC's memory, or the clients' GPU
-/// use, has stayed nearly at its most (`Sustained`). Nothing is measured while it is off.
 async fn queue_pc(app: &AppHandle, memory: &mut Sustained, gpu: &mut Sustained) {
     let s = app.state::<App>();
     let clients = s.tracker.clients();
-    if clients.is_empty() || !s.db.settings().is_ok_and(|v| v.discord.pc) || !configured(&s) {
+    if clients.is_empty() || !s.db.settings().is_ok_and(|v| v.discord.pc && (v.remote.alerts || configured(&s))) {
         (*memory, *gpu) = Default::default();
         return;
     }
@@ -793,7 +757,6 @@ async fn queue_pc(app: &AppHandle, memory: &mut Sustained, gpu: &mut Sustained) 
             notify(app, Event::PcMemory { pct: pct.round() as u32, clients: n });
         }
     }
-    // The clients' busiest engines, summed: what they ask of the GPU together (None: Windows didn't say).
     if let Some(pct) = sampled.iter().filter_map(|c| c.gpu_pct).reduce(|a, b| a + b).map(|p| p.min(100.0))
         && gpu.step(pct >= PC_GPU_PCT, now, PC_GPU_FOR)
     {
@@ -801,8 +764,6 @@ async fn queue_pc(app: &AppHandle, memory: &mut Sustained, gpu: &mut Sustained) 
     }
 }
 
-/// Every `status_every_min` minutes while clients run (and once when they all stop):
-/// how many are in game / disconnected / gave up, plus their RAM and CPU.
 async fn queue_status(app: &AppHandle) {
     let s = app.state::<App>();
     let every = s.db.settings().map_or(0, |v| v.discord.status_every_min);
@@ -818,7 +779,7 @@ async fn queue_status(app: &AppHandle) {
     if !due {
         return;
     }
-    let (in_game, disconnected, given_up) = s.tracker.status_counts();
+    let StatusCounts { in_game_or_joining: in_game, disconnected, given_up } = s.tracker.status_counts();
     let total = in_game + disconnected + given_up;
     if total == 0 {
         if s.discord.had_clients.swap(false, Ordering::Relaxed) {
@@ -838,7 +799,6 @@ async fn queue_status(app: &AppHandle) {
         Vec::new()
     });
     let ram_mb = m.iter().map(|c| c.memory_mb).sum();
-    // CPU needs an earlier sample of the same client; without one it's left out, not 0%.
     let cpu: Vec<f64> = m.iter().filter_map(|c| c.cpu_pct).collect();
     let cpu_pct = (!cpu.is_empty()).then(|| cpu.iter().sum());
     notify(app, Event::Status { in_game, disconnected, given_up, ram_mb, cpu_pct });
@@ -847,9 +807,8 @@ async fn queue_status(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Instance, LaunchTarget};
+    use crate::model::Instance;
 
-    // The notes in English (tests run in English).
     const HUNG: &str = "Not responding";
     const UNEXPECTED: &str = "Closed unexpectedly";
 
@@ -863,7 +822,6 @@ mod tests {
             assert_eq!(h.url.expose(), raw.trim(), "{host}");
             assert_eq!((h.id.as_str(), masked(&h.id).as_str()), ("123456789012345678", "…5678"));
         }
-        // Hosts are compared after the parser lowercases them.
         assert!(parse_webhook(&format!("https://Discord.com/api/webhooks/1/{TOKEN}")).is_ok());
         for bad in [
             "",
@@ -890,42 +848,9 @@ mod tests {
         assert_eq!(masked("12"), "…12");
     }
 
-    #[test]
-    fn hex_round_trip() {
-        let blob = [0u8, 1, 0xab, 0xff];
-        assert_eq!(hex(&blob), "0001abff");
-        assert_eq!(unhex("0001abff").unwrap(), blob);
-        assert_eq!(unhex("0001ab"), Some(vec![0, 1, 0xab]));
-        assert!(unhex("abc").is_none() && unhex("zz").is_none());
-    }
 
     fn inst(state: InstanceState, note: Option<&str>) -> Instance {
-        Instance {
-            id: "i".into(),
-            account_id: 1,
-            pid: 1,
-            state,
-            target: LaunchTarget::Place { place_id: 1818, launch_data: None },
-            place_id: Some(1818),
-            job_id: None,
-            started_at: 0,
-            ended_at: None,
-            via_bootstrapper: false,
-            note: note.map(Into::into),
-            rejoins: 0,
-            limits: Default::default(),
-            anti_afk: true,
-            afk_at: None,
-            throttled: false,
-            micro: false,
-            fps_cap: None,
-            relaunching: false,
-            relaunch_problem: None,
-            sign_in_problem: false,
-            micro_size: None,
-            applied_limits: crate::model::Limits::default(),
-            held: false,
-        }
+        Instance { id: "i".into(), pid: 1, state, note: note.map(Into::into), ..Instance::sample() }
     }
 
     #[test]
@@ -938,17 +863,14 @@ mod tests {
         assert_eq!(t(inst(InGame, Some(HUNG)), inst(InGame, Some(HUNG))), None, "still hung");
         assert_eq!(t(inst(InGame, None), inst(Exited, Some(UNEXPECTED))), Some(CrashKind::Crash));
         assert_eq!(t(inst(Starting, None), inst(Exited, Some(UNEXPECTED))), Some(CrashKind::Crash));
-        // Ended after a disconnect (already told), closed by the user or RoALT, replaced.
         assert_eq!(t(inst(Disconnected, None), inst(Exited, Some(UNEXPECTED))), None);
         assert_eq!(t(inst(InGame, None), inst(Exited, Some("Closed"))), None);
         assert_eq!(t(inst(InGame, Some(HUNG)), inst(Exited, Some("Closed"))), None);
         assert_eq!(t(inst(Joining, None), inst(Exited, Some("Replaced by another Roblox client"))), None);
-        // Ordinary progress.
         assert_eq!(t(inst(Starting, None), inst(Joining, None)), None);
         assert_eq!(t(inst(Joining, None), inst(InGame, None)), None);
         assert_eq!(t(inst(Disconnected, None), inst(InGame, None)), None, "reconnected");
 
-        // Getting into a game is a launch alert, once, and only for the first client.
         let l = |b: Instance, a: Instance| launched(&Transition { before: b, after: a, first_game: true, reason: None });
         assert!(l(inst(Joining, None), inst(InGame, None)));
         assert!(l(inst(Starting, None), inst(InGame, None)));
@@ -989,12 +911,17 @@ mod tests {
         assert_eq!(gave_up.line(), "⛔ **A**: its old client didn't close.");
         assert_eq!(gave_up.severity(), 2);
 
-        // Many at once: the first 15 lines, then a count.
         let many: Vec<Event> = (0..20).map(|n| Event::Disconnect { name: format!("A{n}"), reason: None }).collect();
         let text = message(&many, "", PingLevel::Urgent)["embeds"][0]["description"].as_str().unwrap().to_owned();
         assert_eq!(text.lines().count(), 16);
         assert!(text.ends_with("…and 5 more.") && text.starts_with("🔌 **A0**"));
         assert_eq!(message(&many, "", PingLevel::Urgent)["embeds"][0]["color"], 0xFFA05C);
+
+        let mut with_report = many.clone();
+        with_report.push(Event::Report { lines: vec!["night".into(), "x".repeat(5000)], needs_you: false });
+        let text = message(&with_report, "", PingLevel::Urgent)["embeds"][0]["description"].as_str().unwrap().to_owned();
+        assert!(text.starts_with("night\n"), "the report is never cut off by the line cap");
+        assert_eq!(text.chars().count(), MAX_DESCRIPTION);
     }
 
     #[test]
@@ -1007,6 +934,7 @@ mod tests {
         assert_eq!(idle.line(), "🔌 **A**: disconnected by Roblox (idle for 20 minutes).");
         assert_eq!(reason_words("Disconnection Notification. Reason: 267"), "kicked by the game");
         assert_eq!(reason_words("Lost connection with reason : 999"), "error 999");
+        assert_eq!(reason_words(crate::instances::reasons::STUCK), "stuck out of a server");
         assert_eq!(reason_words("Connection closed by *server*"), "Connection closed by \\*server\\*", "markdown kept out");
         assert_eq!(reason_words(&"x".repeat(200)).len(), 80);
 
@@ -1016,7 +944,6 @@ mod tests {
         assert_eq!(Event::Throttled { name: "A".into() }.line(), "🐢 **A**: slowed down, it uses too much memory.");
         assert_eq!(Event::Update { version: "1.2.0".into() }.line(), "⬆️ RoALT 1.2.0 is out.");
 
-        // On by default: sign-in trouble and updates. The throttle is news most don't want.
         let v = DiscordEvents::default();
         assert!(sign_in.wanted(&v) && Event::Update { version: "1.2.0".into() }.wanted(&v));
         assert!(!Event::Throttled { name: "A".into() }.wanted(&v));
@@ -1032,7 +959,6 @@ mod tests {
         assert!(!s.step(false, at(610), hold));
         assert!(!s.step(true, at(620), hold) && !s.step(true, at(679), hold), "counts from when it began again");
         assert!(s.step(true, at(680), hold), "and is told again");
-        // A dip in between starts the count over.
         let mut s = Sustained::default();
         assert!(!s.step(true, at(0), hold) && !s.step(false, at(30), hold) && !s.step(true, at(61), hold));
         assert_eq!(Event::PcMemory { pct: 93, clients: 12 }.line(), "🧠 This PC's memory is 93% full (clients running: 12).");
@@ -1059,14 +985,12 @@ mod tests {
         assert_eq!(m["allowed_mentions"], json!({ "parse": [], "users": ["123"] }));
         let m = message(&crash, "<@&9>", PingLevel::Urgent);
         assert_eq!(m["allowed_mentions"], json!({ "parse": [], "roles": ["9"] }));
-        // News and no ping: no mention at all.
         let news = [Event::Launch { name: "A".into(), place_id: None, game: None }, Event::Restart { name: "A".into(), cause: CrashKind::Crash }];
         assert_eq!(message(&news, "<@123>", PingLevel::Warnings).get("content"), None);
         assert_eq!(
             message(&crash, "", PingLevel::Urgent),
             json!({ "username": "RoALT", "allowed_mentions": { "parse": [] }, "embeds": message(&crash, "<@1>", PingLevel::Urgent)["embeds"] })
         );
-        // A disconnect (severity 1) doesn't ping on Urgent (default), but does on Warnings.
         let mixed = [news[0].clone(), Event::Disconnect { name: "B".into(), reason: None }];
         assert_eq!(message(&mixed, "<@123>", PingLevel::Urgent).get("content"), None);
         assert_eq!(message(&mixed, "<@123>", PingLevel::Warnings)["content"], "<@123>");
@@ -1097,7 +1021,10 @@ mod tests {
             client_limits: None,
             profile: None,
             fps_cap: None,
-
+            refreshed_at: None,
+            standing: Default::default(),
+            standing_until: None,
+            rejoin_same_server: false,
         };
         assert_eq!(name_of(Some(&a), 1), "\\*Nova\\* \\@everyone (\\@nova\\_builds)");
         assert_eq!(name_of(None, 7), "Account 7");
@@ -1117,6 +1044,56 @@ mod tests {
         assert!(!mem.wanted(&v) && crash_restart.wanted(&v));
         v.status_every_min = 30;
         assert!(status.wanted(&v));
+        let woke = Event::Woke { slept_min: 310, clients: 9, relaunching: 3 };
+        assert!(woke.wanted(&v));
+        v.disconnect = false;
+        assert!(!woke.wanted(&v), "follows the disconnect toggle");
+        assert_eq!(woke.line(), "💤 The PC slept for 310 min. 3 of 9 clients are being relaunched.");
+        let (down, back) = (Event::Outage { clients: 4 }, Event::Recovered { minutes: 12 });
+        assert!(!down.wanted(&v) && !back.wanted(&v), "follow the disconnect toggle");
+        v.disconnect = true;
+        assert!(down.wanted(&v) && back.wanted(&v));
+        assert_eq!((down.severity(), back.severity()), (2, 0));
+        assert_eq!(down.line(), "🌐 Roblox or the connection seems to be down (clients dropped at once: 4). RoALT waits and brings them back.");
+        assert_eq!(back.line(), "✅ Back after 12 min: clients are coming back.");
+        assert_eq!(told(Some(CrashKind::Disconnect), true), None, "held back during an outage");
+        assert_eq!(told(Some(CrashKind::Disconnect), false), Some(CrashKind::Disconnect));
+        assert_eq!(told(Some(CrashKind::Crash), true), Some(CrashKind::Crash));
+        let fleet = |started| Event::FleetUpdated { version: Some("version-aaaaaaaaaaaaaaaa".into()), started, total: 3 };
+        assert!(fleet(3).wanted(&v));
+        assert_eq!((fleet(3).severity(), fleet(2).severity()), (0, 1));
+        assert_eq!(fleet(2).line(), "⬆️ Roblox updated to version-aaaaaaaaaaaaaaaa. Clients started again: 2 of 3.");
+        let failed = Event::FleetUpdated { version: None, started: 3, total: 3 };
+        assert_eq!(failed.severity(), 1);
+        assert_eq!(failed.line(), "⚠️ Roblox couldn't be updated. Clients started again: 3 of 3.");
+        v.restart = false;
+        assert!(!fleet(3).wanted(&v), "follows the restart toggle");
+        let broken = Event::MultiBroken { version: "version-aaaaaaaaaaaaaaaa".into() };
+        assert!(broken.wanted(&v));
+        assert_eq!(broken.severity(), 2);
+        assert_eq!(broken.line(), "⚠️ Roblox version-aaaaaaaaaaaaaaaa closed a client when another one started: multi-instance may not work on this build.");
+        v.crash = false;
+        assert!(!broken.wanted(&v), "follows the crash toggle");
+        let vault = Event::VaultFailures { count: 5 };
+        assert!(!vault.wanted(&v), "off by default");
+        v.vault = true;
+        assert!(vault.wanted(&v));
+        assert_eq!(vault.severity(), 2);
+        assert_eq!(vault.line(), "🔐 Wrong master password or recovery code tries before this unlock: 5.");
+    }
+
+    #[test]
+    fn the_night_report_is_one_embed_orange_when_someone_needs_you() {
+        let mut v = DiscordEvents::default();
+        let calm = Event::Report { lines: vec!["a".into(), "b".into()], needs_you: false };
+        assert!(!calm.wanted(&v), "off by default");
+        v.report_at = "07:00".into();
+        assert!(calm.wanted(&v));
+        assert_eq!(calm.line(), "a
+b");
+        assert_eq!(message(std::slice::from_ref(&calm), "", PingLevel::Urgent)["embeds"][0]["color"], 0xB4F000);
+        let stuck = Event::Report { lines: vec!["a".into()], needs_you: true };
+        assert_eq!(message(&[stuck], "", PingLevel::Urgent)["embeds"][0]["color"], 0xFFA05C);
     }
 
     #[test]
@@ -1134,7 +1111,6 @@ mod tests {
         o.push(ev(3));
         assert_eq!(o.take(t0 + GAP), [ev(2), ev(3)]);
 
-        // A 429: the same events go again, first, after Discord's wait (never under 2 s).
         o.push(ev(4));
         o.retry(vec![ev(2), ev(3)], t0, Duration::from_secs(7));
         assert!(o.take(t0 + Duration::from_secs(6)).is_empty());
@@ -1144,12 +1120,10 @@ mod tests {
         o.retry(vec![ev(5)], t0, Duration::ZERO);
         assert!(o.take(t0 + Duration::from_millis(1_999)).is_empty());
 
-        // A flood keeps the newest 50.
         let mut o = Outbox::default();
         (0..60).for_each(|n| o.push(ev(n)));
         let out = o.take(t0);
         assert_eq!((out.len(), out.first(), out.last()), (MAX_QUEUED, Some(&ev(10)), Some(&ev(59))));
-        // Network retries back off exponentially and drop after MAX_RETRIES.
         let mut o = Outbox::default();
         let waits: Vec<Option<u64>> = (0..=MAX_RETRIES).map(|_| o.network_retry(vec![ev(1)], t0).map(|d| d.as_secs())).collect();
         assert_eq!(waits, [Some(30), Some(60), Some(120), Some(240), Some(300), Some(300), None]);

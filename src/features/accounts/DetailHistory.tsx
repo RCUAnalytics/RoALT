@@ -1,11 +1,9 @@
-// An account's history: its Robux over the last month with the newest transactions, and how its
-// clients ended.
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type AccountSummary } from "../../api";
 import { browseAs, requestNavigation } from "../../app/navigation";
 import type { RobuxKind } from "../../bindings/RobuxKind";
-import { qk, useCrashes } from "../../data";
+import { qk, useCrashes, useSettings } from "../../data";
 import { fmtNum, t, type Key } from "../../i18n";
 import { Skeleton } from "../../ui/Bits";
 import { Button } from "../../ui/Button";
@@ -21,7 +19,6 @@ const KINDS: Record<RobuxKind, Key> = {
   groupPayout: "history.kind.groupPayout",
   premiumStipend: "history.kind.premiumStipend",
 };
-/** Its ends shown here; the rest are in Crash history. */
 const CRASHES = 5;
 
 export function DetailHistory({ account: a }: { account: AccountSummary }) {
@@ -33,15 +30,15 @@ export function DetailHistory({ account: a }: { account: AccountSummary }) {
   );
 }
 
-/** Asked of Roblox when this tab opens and on Refresh, never on a timer. */
 function Robux({ account: a }: { account: AccountSummary }) {
   const [kind, setKind] = useState<RobuxKind>("purchase");
   const valid = a.status === "valid";
   const totals = useQuery({ queryKey: qk.robuxTotals(a.id), queryFn: () => api.robuxTotals(a.id), enabled: valid, staleTime: 5 * 60_000 });
   const rows = useQuery({ queryKey: qk.robux(a.id, kind), queryFn: () => api.robuxTransactions(a.id, kind), enabled: valid, staleTime: 5 * 60_000 });
   const m = totals.data;
+  const streamer = useSettings().data?.streamerMode ?? false;
   return (
-    <section className="flex flex-col gap-3">
+    <section className="flex flex-col gap-3" data-private="">
       <div className="flex items-center justify-between gap-2">
         <h4 className="label text-fg-2">{t("history.robux")}</h4>
         {valid && (
@@ -58,7 +55,7 @@ function Robux({ account: a }: { account: AccountSummary }) {
             <Problem error={totals.error} onRetry={() => void totals.refetch()} />
           ) : (
             // Roblox sends what went out as a negative number.
-            <StatGrid stats={[num("history.in", m?.incoming ?? null), num("history.out", m?.outgoing == null ? null : Math.abs(m.outgoing)), num("history.pending", m?.pending ?? null)]} />
+            <StatGrid stats={[num("history.in", m?.incoming ?? null), num("history.out", m?.outgoing == null ? null : Math.abs(m.outgoing)), num("history.pending", m?.pending ?? null)]} tips={!streamer} />
           )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Select
@@ -80,7 +77,7 @@ function Robux({ account: a }: { account: AccountSummary }) {
           ) : (
             <ul className="flex flex-col">
               {rows.data.map((r, i) => (
-                // By place: Roblox gives the lines no id RoALT reads.
+                // Roblox gives these lines no id.
                 <li key={i} className="flex items-baseline gap-2 py-2 border-b border-line last:border-b-0 min-w-0">
                   <span className="flex-1 min-w-0 flex flex-col">
                     <span className="truncate">{r.what || r.who || t(KINDS[kind])}</span>

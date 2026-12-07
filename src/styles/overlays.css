@@ -1,7 +1,5 @@
-/* What floats: dialogs, menus, sheets, toasts, tooltips. Top layer only; each opens from where it came
-   (translate + scale under @starting-style), exits faster than it entered. */
 @layer components {
-  /* Native <dialog>: fades and rises in, and out again (allow-discrete keeps it in the top layer). */
+  /* allow-discrete keeps the dialog in the top layer while it fades out. */
   .dlg {
     margin: auto;
     padding: 0;
@@ -82,8 +80,6 @@
     padding: 0 22px 20px;
   }
 
-  /* A drawer (`Drawer`): a modal <dialog> docked to the end side. It slides in on the slow spring and
-     out on the short exit; reduced motion, it only fades. */
   .drawer {
     --from: calc(100% + 16px);
     position: fixed;
@@ -163,7 +159,6 @@
     padding: 16px 22px 20px;
   }
 
-  /* Popover menu anchored to its trigger (opens below by default; flips when there's no room). */
   .menu {
     inset: auto;
     margin: 6px 0;
@@ -183,7 +178,6 @@
     opacity: 0;
     scale: var(--pop-scale);
     translate: 0 calc(var(--rise-sm) * -1);
-    /* From the trigger's corner (the menu opens beside its start edge). */
     transform-origin: top left;
     transition:
       opacity var(--dur-exit) var(--ease-in),
@@ -192,7 +186,6 @@
       overlay var(--dur-exit) allow-discrete,
       display var(--dur-exit) allow-discrete;
   }
-  /* It swells out of its trigger as a drop: smaller and rounder, then its corners settle. */
   .menu:popover-open {
     opacity: 1;
     scale: 1;
@@ -213,7 +206,6 @@
       border-radius: var(--drop-radius);
     }
   }
-  /* Opening upward: it grows from below. */
   .menu[data-up] {
     position-area: block-start span-inline-end;
     transform-origin: bottom left;
@@ -275,7 +267,6 @@
     font-weight: 500;
   }
 
-  /* An island sheet: anchored under its capsule, the island's own material. */
   .island-sheet {
     inset: auto;
     margin: 8px 0 0;
@@ -293,7 +284,6 @@
     color: var(--fg);
     box-shadow: var(--shadow-pop);
     opacity: 0;
-    /* Twice a popover's travel (it unfolds out of its capsule); none under reduced motion. */
     scale: calc(1 - (1 - var(--pop-scale)) * 2);
     translate: 0 calc(var(--rise-md) * -1.25);
     transform-origin: top center;
@@ -323,8 +313,6 @@
     }
   }
 
-  /* Toasts: pills at the bottom end. Their stack is a passive popover (the top layer, above a
-     dialog), without the browser's popover box. */
   .toaster {
     inset-block: auto 16px;
     inset-inline: auto 16px;
@@ -363,7 +351,6 @@
     transform: rotate(45deg);
   }
 
-  /* One tooltip for the app (ui/Tooltip): anchored to what it explains. */
   .tooltip {
     inset: auto;
     margin: 6px;
@@ -408,7 +395,6 @@
     box-shadow: none;
   }
 
-  /* A contextual pill toolbar: the island's material, docked where the work is. */
   .pill-toolbar {
     display: inline-flex;
     align-items: center;
@@ -419,12 +405,6 @@
     border-radius: var(--r-pill);
     background: var(--island);
     box-shadow: var(--shadow-island);
-  }
-  .pill-toolbar[data-placement="sticky-bottom"] {
-    position: sticky;
-    bottom: 16px;
-    z-index: 20;
-    margin-inline: auto;
   }
   .pill-sep {
     width: 1px;
@@ -438,5 +418,29 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+  }
+  .dlg.palette {
+    width: 560px;
+    margin-top: 12vh;
+    padding: 10px;
+  }
+  .palette-list {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    max-height: min(400px, 60vh);
+    margin-top: 6px;
+  }
+  .palette-list > [role="option"] {
+    cursor: pointer;
+  }
+  .palette-list > [data-active] {
+    background: var(--press);
+  }
+  @media (forced-colors: active) {
+    .palette-list > [data-active] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
   }
 }

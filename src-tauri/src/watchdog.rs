@@ -1,13 +1,6 @@
-//! The main thread runs the window, the tray icon and its menu: stuck there, RoALT can't even be
-//! quit from the tray. Every 5 s it is asked to answer; after 30 s without an answer what it is
-//! stuck in is logged (its call stack, as module+offset: `roalt.exe` ones are named with that
-//! build's PDB), and after 60 s RoALT restarts in the tray. Its clients run on and the new RoALT
-//! follows them again (`Tracker::readopt`). An open menu or a window being dragged is the user, not
-//! a hang.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{CloseHandle, HMODULE};
@@ -19,29 +12,23 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetGUIThreadInfo};
 use windows::core::PCWSTR;
 
-/// The restarted RoALT's arguments: wait for this pid to be gone, then start in the tray.
 const AFTER_ARG: &str = "--after";
 pub const TRAY_ARG: &str = "--tray";
-/// File in the data folder holding recent watchdog restart timestamps (Unix seconds).
 const RESTART_LOG: &str = "watchdog.json";
-/// Cap watchdog restarts so a persistent hang doesn't loop forever every 65 s.
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW_SECS: u64 = 10 * 60;
 
 const TICK: Duration = Duration::from_secs(5);
-/// Unanswered ticks before the stack is logged (30 s), and before RoALT restarts (60 s).
 const LOG_AFTER: u32 = 6;
 const RESTART_AFTER: u32 = 12;
 
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
-/// Quitting: the main thread is busy closing, and nothing is to restart.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 pub fn exiting() {
     EXITING.store(true, Ordering::Relaxed);
 }
 
-/// Watches the main thread; called on it, once the app is set up.
 pub fn spawn(app: AppHandle) {
     // SAFETY: no arguments.
     MAIN_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
@@ -84,7 +71,7 @@ pub fn spawn(app: AppHandle) {
     }
 }
 
-/// A menu is open or a window is being moved or sized on the main thread: it pumps that loop only.
+// A menu or a move/size drag runs a modal loop on the main thread, which then pumps only that.
 fn user_holds_it() -> bool {
     let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     // SAFETY: fills a local with cbSize set.
@@ -92,9 +79,7 @@ fn user_holds_it() -> bool {
         && gui.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0 | GUI_INMOVESIZE.0) != 0
 }
 
-/// The main thread's call stack, innermost first, as `module+0xoffset`. Read on a thread of its
-/// own, given 2 s: the unwinder takes a lock the stuck thread could hold. If the reader times out
-/// while the main thread is suspended, we resume it here so it is never left suspended.
+// Read on its own thread with a 2 s limit: the unwinder takes a lock the stuck thread could hold.
 fn main_stack() -> String {
     let tid = MAIN_THREAD.load(Ordering::Relaxed);
     let suspended = Arc::new(AtomicBool::new(false));
@@ -121,7 +106,6 @@ fn main_stack() -> String {
     }
 }
 
-/// True when `addr` is 8-byte aligned and points to 8 bytes of committed, readable memory.
 #[cfg(target_arch = "x86_64")]
 fn is_readable_stack_ptr(addr: u64) -> bool {
     use windows::Win32::System::Memory::{
@@ -149,8 +133,7 @@ fn is_readable_stack_ptr(addr: u64) -> bool {
     addr.saturating_add(8) <= region_end
 }
 
-/// Return addresses of thread `tid`, suspended meanwhile. Nothing is allocated while it is: it may
-/// hold the heap's lock.
+// Nothing is allocated while the thread is suspended: it may hold the heap's lock.
 #[cfg(target_arch = "x86_64")]
 fn read_stack(tid: u32, suspended: &AtomicBool) -> Vec<u64> {
     use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
@@ -159,9 +142,7 @@ fn read_stack(tid: u32, suspended: &AtomicBool) -> Vec<u64> {
     struct Aligned(CONTEXT);
     let mut frames = [0u64; 48];
     let mut n = 0;
-    // SAFETY: a thread of this process, resumed before its handle closes; the unwind reads only
-    // its stack (after verifying readability via `VirtualQuery`) and the loaded modules' unwind
-    // tables, into locals.
+    // SAFETY: a thread of this process, resumed before its handle closes; the unwind reads only its checked stack and the modules' unwind tables.
     unsafe {
         let Ok(h) = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, false, tid) else { return Vec::new() };
         if SuspendThread(h) != u32::MAX {
@@ -202,11 +183,9 @@ fn read_stack(_: u32, _: &AtomicBool) -> Vec<u64> {
     Vec::new()
 }
 
-/// `user32.dll+0x1a2b`; a bare address outside any module.
 fn module_offset(addr: u64) -> String {
     let mut m = HMODULE::default();
-    // SAFETY: looks up the module holding an address without keeping it loaded; the name goes into
-    // a local buffer.
+    // SAFETY: looks up the module holding an address without keeping it loaded, into a local buffer.
     unsafe {
         if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, PCWSTR(addr as *const u16), &mut m).is_err() {
             return format!("0x{addr:x}");
@@ -219,8 +198,6 @@ fn module_offset(addr: u64) -> String {
     }
 }
 
-/// Records `now_secs` if fewer than `max_restarts` occurred within `window_secs`; `None` when
-/// the restart cap is reached (pure).
 fn record_restart_in_window(times: &[u64], now_secs: u64, window_secs: u64, max_restarts: usize) -> Option<Vec<u64>> {
     let mut recent: Vec<u64> = times.iter().copied().filter(|&t| now_secs.saturating_sub(t) < window_secs).collect();
     if recent.len() >= max_restarts {
@@ -230,11 +207,10 @@ fn record_restart_in_window(times: &[u64], now_secs: u64, window_secs: u64, max_
     Some(recent)
 }
 
-/// Checks and updates `<data_dir>\watchdog.json`; returns `false` if the restart cap is reached.
 fn allow_restart(data_dir: &std::path::Path) -> bool {
     let path = data_dir.join(RESTART_LOG);
     let prev: Vec<u64> = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = crate::commands::now_secs();
     let Some(updated) = record_restart_in_window(&prev, now, RESTART_WINDOW_SECS, MAX_RESTARTS) else {
         return false;
     };
@@ -244,9 +220,6 @@ fn allow_restart(data_dir: &std::path::Path) -> bool {
     true
 }
 
-/// Does what quitting does off the main thread (at most 5 s: it may hold what that needs), starts
-/// RoALT again in the tray once this one is gone, and ends this one. Returns `false` without
-/// restarting when the restart cap has been reached.
 fn restart(app: &AppHandle) -> bool {
     if let Some(state) = app.try_state::<crate::App>()
         && !allow_restart(&state.data_dir)
@@ -281,9 +254,7 @@ fn restart(app: &AppHandle) -> bool {
     std::process::abort()
 }
 
-/// Takes this process's tray icon away, which a killed process leaves behind until the pointer
-/// passes over it. The shell knows it by tray-icon's window and its own id, counted from 1 per
-/// process: the first few go, those not in use just fail.
+// A killed process's tray icon stays until the pointer passes over it; the shell knows it by tray-icon's window and an id counted from 1 per process.
 fn remove_tray_icon() {
     use windows::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
@@ -304,8 +275,6 @@ fn remove_tray_icon() {
     }
 }
 
-/// Started by `restart`: waits (at most 10 s) until the RoALT it replaces is gone, so that one isn't
-/// the instance this start hands over to.
 pub fn wait_for_previous() {
     let mut args = std::env::args().skip_while(|a| a != AFTER_ARG).skip(1);
     let Some(pid) = args.next().and_then(|p| p.parse::<u32>().ok()) else { return };
@@ -337,7 +306,6 @@ mod tests {
         go_tx.send(()).unwrap();
         t.join().unwrap();
         println!("{}", frames.join(" < "));
-        // Waiting in the kernel, called from this test's own code.
         assert!(frames.len() > 3, "{frames:?}");
         assert!(frames[0].starts_with("ntdll.dll+"), "{frames:?}");
         let me = std::env::current_exe().unwrap();
@@ -353,7 +321,6 @@ mod tests {
         let r3 = record_restart_in_window(&r2, t0 + 130, 600, 3).unwrap();
         assert_eq!(r3.len(), 3);
         assert!(record_restart_in_window(&r3, t0 + 200, 600, 3).is_none());
-        // After the oldest entry ages out of the 10-minute window, restarting is allowed again.
         let r4 = record_restart_in_window(&r3, t0 + 601, 600, 3).unwrap();
         assert_eq!(r4.len(), 3);
     }

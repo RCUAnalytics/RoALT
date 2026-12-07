@@ -1,9 +1,3 @@
-//! Rolimons' values for limiteds, only while `settings.rolimons_values` is on. While an account's
-//! limiteds are counted or Browse › Limiteds is open, RoALT downloads
-//! Rolimons' public item list (one GET of api.rolimons.com, at most every 30 minutes; no user id,
-//! name or cookie is sent) and keeps it in the cache table. Rolimons isn't part of Roblox: values
-//! are their opinion, RAP stays Roblox's.
-
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -13,36 +7,25 @@ use crate::model::RolimonsItem;
 use crate::storage::Db;
 
 const URL: &str = "https://api.rolimons.com/items/v2/itemdetails";
-/// The list's row in the cache table, as downloaded.
 const KEY: &str = "rolimons";
-/// A list this old is downloaded again (when counting).
 const FRESH_MS: i64 = 30 * 60_000;
-/// After a failed download, none for this long.
 const RETRY_MS: i64 = 5 * 60_000;
-/// The list is about 200 KB.
 const MAX_BODY: usize = 4_000_000;
 
-/// Asset id → what Rolimons says about it.
 pub type Items = HashMap<i64, RolimonsItem>;
 
 #[derive(Default)]
 struct State {
-    /// When it was downloaded, and the list.
     items: Option<(i64, Arc<Items>)>,
     failed_at: i64,
 }
 
-/// Held across a download: two counts at once download once.
 static STATE: LazyLock<tokio::sync::Mutex<State>> = LazyLock::new(Default::default);
 
-/// The list RoALT holds (seeded from the cache table, at any age). With `fetch` (a count), one
-/// older than 30 minutes is downloaded again first, unless a download failed in the last 5. None
-/// when there is no list at all.
 pub async fn items(db: &Db, now: i64, fetch: bool) -> Option<Arc<Items>> {
     list(db, now, fetch).await.map(|(_, items)| items)
 }
 
-/// As `items`, with when the list was downloaded (Unix ms).
 pub async fn list(db: &Db, now: i64, fetch: bool) -> Option<(i64, Arc<Items>)> {
     items_in(&STATE, db, now, fetch, download).await
 }
@@ -74,15 +57,13 @@ where
     s.items.clone()
 }
 
-/// The list's body, or None (logged).
 async fn download() -> Option<String> {
     let http = crate::http::client("rolimons")?;
+    crate::http::note(URL, crate::model::Feature::Rolimons);
     crate::http::text("rolimons", http.get(URL).send().await, MAX_BODY).await
 }
 
-/// `{success, items: {"<assetId>": [name, acronym, rap, value, default value, demand, trend,
-/// projected, hyped, rare, ..]}}`, read by position: -1 is "none", flags are 1 or -1. Rows too
-/// short are left out; None when it isn't a list, or most rows are unreadable (the format changed).
+// Rolimons rows are positional: [name, acronym, rap, value, default value, demand, trend, projected, hyped, rare, ..]; -1 is none, flags are 1 or -1.
 fn parse(body: &str) -> Option<Items> {
     let v: Value = serde_json::from_str(body).inspect_err(|e| log::info!("rolimons: list unreadable: {e}")).ok()?;
     if v.get("success").and_then(Value::as_bool) != Some(true) {
@@ -171,7 +152,6 @@ mod tests {
         let state = tokio::sync::Mutex::new(State::default());
         let now = 10 * FRESH_MS;
         assert_eq!(items_in(&state, &db, now, false, never).await.map(|(at, i)| (at, i.len())), Some((0, 2)), "a kept list at any age");
-        // A count: the old list is downloaded again; a failed download keeps it and waits.
         assert_eq!(items_in(&state, &db, now, true, fails).await.map(|(_, i)| i.len()), Some(2));
         assert!(items_in(&state, &db, now + 60_000, true, never).await.is_some(), "no retry within 5 minutes");
         assert_eq!(items_in(&state, &db, now + RETRY_MS, true, fresh).await.map(|(at, _)| at), Some(now + RETRY_MS), "when it was downloaded");
@@ -179,7 +159,6 @@ mod tests {
         assert!(db.cache_get(KEY, 1, now + RETRY_MS).unwrap().is_some_and(|(b, _)| b.contains("777777")), "kept in the cache table");
     }
 
-    /// Against Rolimons: `cargo test rolimons::tests::live -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn live() {

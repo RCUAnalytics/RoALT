@@ -2,12 +2,4 @@
 import type { RpcActivity } from "./RpcActivity";
 import type { RpcStatusText } from "./RpcStatusText";
 
-/**
- * What Discord shows for the current settings and clients (`rpc_preview`); `shown` false when
- * nothing is (presence off, or `only_in_game` while idling).
- */
-export type RpcPreview = { shown: boolean, activity: RpcActivity, statusText: RpcStatusText, details: string, state: string | null, 
-/**
- * "roalt" for the logo, else the picture's link; None for no picture.
- */
-image: string | null, imageText: string, elapsed: boolean, buttons: Array<string>, };
+export type RpcPreview = { shown: boolean, activity: RpcActivity, statusText: RpcStatusText, details: string, state: string | null, image: string | null, imageText: string, elapsed: boolean, buttons: Array<string>, };

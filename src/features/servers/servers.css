@@ -1,5 +1,3 @@
-/* Servers: the browser's header, toolbar and tables. They follow the room the browser gets (the
-   Servers view, or Play's narrower drawer), not the window: a container query. */
 @layer views {
   .srv {
     container: srv / inline-size;
@@ -22,7 +20,6 @@
     background: var(--surface-2);
     color: var(--fg-3);
   }
-  /* A sort that needs a signed-in account: locked, but still focusable, so it can say why. */
   .srv-sorts .seg[aria-disabled="true"] {
     color: var(--fg-disabled);
     cursor: not-allowed;
@@ -30,15 +27,12 @@
   .srv-sort-menu {
     display: none;
   }
-  /* Sized by the room it gets, never by its rows (it scrolls them): the browser's own minimum stays
-     its header, its toolbar and this panel's min-height. */
   .srv-panel {
     contain: size;
   }
   .srv-panel thead th {
     background: var(--surface-1);
   }
-  /* The players bar: a new count springs to its share (the clip-path is set inline). */
   .srv-seats > span {
     background: var(--fg-2);
     transition: clip-path var(--dur-spring) var(--spring);
@@ -50,8 +44,6 @@
     transition: none;
   }
 
-  /* The send bar: where (and as whom) over who, the join beside them. Where the bar is narrow (the
-     side layout), who takes the whole width under both. */
   .srv-send {
     container: srv-send / inline-size;
   }
@@ -78,12 +70,10 @@
       align-items: start;
       row-gap: 8px;
     }
-    /* On the button's line. */
     .srv-send-where {
       min-height: var(--h-lg);
     }
   }
-  /* Its pick mark is the picked row's radio in small: ringed, then filled. */
   .srv-send-mark {
     position: relative;
     width: 12px;
@@ -115,8 +105,6 @@
   :root[data-rm] .srv-send-mark::after {
     scale: 1;
   }
-  /* Two rows of chips; more scroll, a whole row at a time (the picker's search, past 12 accounts,
-     stays above them). */
   .srv-send-who [role="group"] {
     max-height: calc(var(--h-sm) * 2 + 14px);
     overflow-y: auto;
@@ -135,7 +123,6 @@
       width: 40px;
       height: 40px;
     }
-    /* The sort menu carries its own reason. */
     .srv-ids,
     .srv-sorts,
     .srv-sorts-why {
@@ -150,7 +137,6 @@
       display: none;
     }
   }
-  /* Narrow (the drawer): Friends and FPS go first. */
   @container srv (width < 640px) {
     .srv-opt {
       display: none;

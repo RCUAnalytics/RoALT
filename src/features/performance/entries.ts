@@ -1,19 +1,17 @@
 import type { Entry } from "../settings/registry";
 import { RANGES } from "../../ui/ranges";
 
-// Settings' Performance area; its groups are in areas.ts.
 const perf = { view: "settings", area: "performance" } as const;
 const flags: Pick<Entry, "place" | "parent" | "when"> = { place: perf, parent: "lighterRendering", when: (c) => c.s.lighterRendering };
 const mb = { unit: { text: "MB" }, short: { text: "MB" } } as const;
 
-/** Performance's settings for the settings registry (search, jumps, rows), in screen order. */
 export const PERFORMANCE_ENTRIES: readonly Entry[] = [
-  // Search-only: the cards above the rows (panels of the area, not rows).
   { id: "presets", place: perf, label: "performance.presets", control: { kind: "action" } },
   { id: "maxAlts", place: perf, label: "performance.preset.maxAlts", hint: "performance.tagMaxAlts", control: { kind: "action" } },
   { id: "balanced", place: perf, label: "performance.preset.balanced", hint: "performance.tagBalanced", control: { kind: "action" } },
   { id: "defaults", place: perf, label: "performance.preset.defaults", hint: "performance.tagDefaults", control: { kind: "action" } },
   { id: "bench", place: perf, label: "performance.bench.title", hint: "performance.bench.intro", control: { kind: "action" }, aliases: ["benchmark", "measure"] },
+  { id: "osChecks", place: perf, label: "performance.os.title", hint: "performance.os.intro", control: { kind: "action" }, aliases: ["pagefile", "page file", "virtual memory", "power plan", "game bar", "commit"] },
 
   { id: "fpsCap", place: perf, label: "settings.fpsCap", hint: "performance.hintFps", more: "settings.fpsCapHint", field: "fpsCap", control: { kind: "offOrValue", ...RANGES.fpsCap, unit: { text: "FPS" }, short: { text: "FPS" } }, aliases: ["fps", "frame"] },
   { id: "lowGraphics", place: perf, label: "settings.lowGraphics", hint: "performance.hintLow", more: "settings.lowGraphicsHint", field: "lowGraphics", control: { kind: "switch" }, aliases: ["quality", "gpu"] },
@@ -51,7 +49,7 @@ export const PERFORMANCE_ENTRIES: readonly Entry[] = [
   { id: "noGrass", ...flags, label: "performance.noGrass", hint: "performance.hintNoGrass", field: "renderFlags.noGrass", control: { kind: "switch" } },
   { id: "lowestFrm", ...flags, label: "performance.lowestFrm", hint: "performance.hintLowestFrm", field: "renderFlags.lowestFrm", control: { kind: "switch" }, aliases: ["frm"] },
   { id: "pauseVoxelizer", ...flags, label: "performance.pauseVoxelizer", hint: "performance.hintPauseVoxelizer", field: "renderFlags.pauseVoxelizer", control: { kind: "switch" }, aliases: ["voxel"] },
-  { id: "customFlags", place: perf, label: "flags.title", hint: (c) => (c.s.customFlagsScope === "account" ? "flags.hintAccount" : "flags.hint"), more: "flags.more", field: ["customFlags", "customFlagsScope"], control: { kind: "custom" }, aliases: ["fflags", "fastflags", "flags", "ClientAppSettings", "bloxstrap"] },
+  { id: "customFlags", place: perf, label: "flags.title", hint: (c) => (c.s.customFlagsScope === "account" ? "flags.hintAccount" : "flags.hint"), more: "flags.more", field: ["customFlags", "customFlagsScope"], control: { kind: "custom" }, aliases: ["fflags", "fastflags", "flags", "ClientAppSettings", "bloxstrap"], risk: "customFlags" },
   { id: "minimize", place: perf, label: "settings.minimize", hint: "performance.hintMinimize", more: "settings.minimizeHint", field: "minimizeOnLaunch", control: { kind: "switch" }, aliases: ["hide"] },
   { id: "tinyOnLaunch", place: perf, label: "performance.tinyOnLaunch", hint: "performance.hintTinyOnLaunch", field: "tinyOnLaunch", control: { kind: "switch" }, aliases: ["micro", "small", "tiny window size", "width", "height"] },
   { id: "mute", place: perf, label: "performance.muteOnLaunch", hint: "performance.hintMuteOnLaunch", field: "muteOnLaunch", control: { kind: "switch" }, aliases: ["sound", "audio"] },
@@ -62,6 +60,7 @@ export const PERFORMANCE_ENTRIES: readonly Entry[] = [
     field: ["adaptive.background.cpuCap", "adaptive.background.eco", "adaptive.background.trimEveryMin"], control: { kind: "custom" }, aliases: ["eco", "efficiency", "cpu"],
   },
   { id: "fairCap", place: perf, label: "settings.fairCap", hint: "performance.fairCapShort", more: "settings.fairCapHint", field: "fairCap", control: { kind: "switch" }, aliases: ["cpu"] },
+  { id: "loadShield", place: perf, label: "settings.loadShield", hint: "performance.loadShieldShort", more: "settings.loadShieldHint", field: "loadShield", control: { kind: "switch" }, aliases: ["loading", "join", "boost"] },
   { id: "spread", place: perf, label: "settings.spread", more: "settings.spreadHint", field: "autoSpread", control: { kind: "switch" }, aliases: ["affinity", "cores"] },
   {
     id: "trim", place: perf, label: "settings.trim", hint: "performance.trimShort", more: ["settings.trimHint", "settings.commitStays"], field: "trimEveryMin",
@@ -79,10 +78,15 @@ export const PERFORMANCE_ENTRIES: readonly Entry[] = [
     id: "memRestart", place: perf, label: "settings.memRestart", hint: "performance.memRestartShort", more: "settings.memRestartHint", field: "memRestartMb",
     control: { kind: "offOrValue", ...RANGES.memRestartMb, ...mb }, aliases: ["ram", "commit", "relaunch"],
   },
+  {
+    id: "memPressureClose", place: perf, label: "settings.memPressureClose", hint: "performance.memPressureCloseShort", more: "settings.memPressureCloseHint", field: "memPressureClosePct",
+    control: { kind: "offOrValue", ...RANGES.memPressurePct, unit: "settings.unit.percent", short: "settings.unit.pct" }, aliases: ["ram", "memory", "close", "newest", "rule"],
+  },
 
   { id: "previewFps", place: perf, label: "dashboard.previewFps", hint: "performance.previewFpsHint", more: "performance.previewFpsMore", field: "local:previewFps", control: { kind: "custom" }, aliases: ["fps", "preview"] },
 
-  { id: "bandwidth", place: perf, label: "settings.bandwidth", more: "settings.bandwidthHint", field: "bandwidthKbps", control: { kind: "custom" }, aliases: ["qos", "upload", "kbps", "network"] },
+  { id: "bandwidth", place: perf, label: "settings.bandwidth", more: "settings.bandwidthHint", field: "bandwidthKbps", control: { kind: "custom" }, aliases: ["qos", "upload", "kbps", "network"], risk: "bandwidth" },
 
   { id: "share", place: perf, label: "performance.shareTitle", hint: "performance.shareHint", control: { kind: "action" }, aliases: ["export", "import", "code", "profile"] },
+  { id: "gameRules", place: perf, label: "performance.gameRules", hint: "performance.gameRulesHint", control: { kind: "action" }, aliases: ["game", "per game", "place"] },
 ];

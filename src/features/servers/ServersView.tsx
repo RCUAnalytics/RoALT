@@ -17,8 +17,6 @@ import { MultiNotice } from "../launch/MultiNotice";
 import { isLive, isRunning } from "../launch/Running";
 import { ServerBrowser, type ServerChoice } from "./ServerBrowser";
 
-/** The Servers view: the server browser, then the bar that joins the picked accounts to the picked
- * server. A join stays here; the island shows its progress. */
 export function ServersView({ accounts, picked, setPicked, place, setPlace }: {
   accounts: AccountSummary[];
   picked: number[];
@@ -39,32 +37,23 @@ export function ServersView({ accounts, picked, setPicked, place, setPlace }: {
   const has = new Set(picked);
   const live = new Set(instances.filter(isLive).map((i) => i.accountId));
   const valid = accounts.filter((a) => a.status === "valid");
-  // In list order, which is also the batch's. A playing account is only ever picked on its own
-  // (AccountPicker): joining moves its client, asked first.
   const mine = valid.filter((a) => has.has(a.id));
   const move = useMoveConfirm();
   const n = mine.length;
-  // Who asks Roblox (the signed-in sorts, private servers, the access check). A pick that started
-  // playing stays it, so a join doesn't reload the list under the user.
   const asker = mine.find((a) => a.id === asId) ?? mine[0];
   const askerName = asker ? accountName(asker) : "";
   const noJoin = t("servers.noJoin", { name: askerName });
-  // Sent besides the asker: Roblox checked none of them.
   const others = mine.some((a) => a.id !== asker?.id);
-  // With multi-instance off, one more client ends the one that runs.
+  // Without multi-instance, Roblox ends the running client when another starts.
   const replaces = n === 1 && instances.some((i) => isRunning(i) && i.accountId !== mine[0].id);
-  // The private list told the asker it can't join, and only the asker goes.
   const refused = restricted && n > 0 && !others;
   const pub = publicBlock(network, settings);
   const multiBlock = launchBlocked(n > 1 || (replaces && !!multi?.enabled), multi, batch);
   const blocked = !target || !n || refused || !!(pub ?? multiBlock);
-  // Multi-instance has its own notice, with the way out; no valid account, its own line.
   const reason =
     pub ??
     (batch && !batch.done ? t("launch.batchRunning") : null) ??
-    // The button's label already says the first missing pick.
     (!target ? (n ? null : t("servers.pickServerFirst")) : refused ? noJoin : null);
-  // Shown by the multi-instance notice or the no-valid-account line; pressing the button says it too.
   const noted = reason ? null : (multiBlock ?? (valid.length ? null : t("servers.noValidAccount")));
   const warnings = [
     restricted && others ? noJoin : null,
@@ -85,7 +74,6 @@ export function ServersView({ accounts, picked, setPicked, place, setPlace }: {
     <main className="scroll flex-1 min-w-0 page pb-6 flex flex-col gap-4">
       <ServerBrowser accounts={accounts} asker={asker?.id} place={place} setPlace={setPlace} onChoice={setChoice} />
       <div className="flex-none flex flex-col">
-        {/* The notice's room opens and closes with it. */}
         <Morph axis="height">
           <div className="has-[.notice]:pb-3">
             <MultiNotice wanted={n > 1} replaces={replaces} />
@@ -100,7 +88,6 @@ export function ServersView({ accounts, picked, setPicked, place, setPlace }: {
                   <span className={`truncate ${target?.kind === "server" ? "mono" : target ? "" : "text-fg-3"}`}>{summary}</span>
                 </Swap>
               </p>
-              {/* A choice only once several accounts are picked. */}
               <AnimatePresence initial={false}>
                 {mine.length > 1 && asker && (
                   <motion.span key="as" className="flex min-w-0" initial={{ opacity: 0, scale: 0.94 }} animate={{ opacity: 1, scale: 1, transition: SPRING.snappy }} exit={{ opacity: 0, transition: TWEEN.exit }}>
@@ -135,7 +122,6 @@ export function ServersView({ accounts, picked, setPicked, place, setPlace }: {
   );
 }
 
-/** As whom Roblox is asked: one of the picked accounts (a playing one stays askable, and says so). */
 function AsMenu({ accounts, asker, live, onPick }: { accounts: AccountSummary[]; asker: AccountSummary; live: Set<number>; onPick: (id: number) => void }) {
   const menu = `${useId()}as`;
   const anchor = useAnchor();

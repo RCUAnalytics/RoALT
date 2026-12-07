@@ -9,9 +9,6 @@ import { toastError } from "../../ui/Toast";
 
 const NOTICE_KEY = "roalt.multiInstanceNotice";
 
-/** Turns multi-instance on or off. The first time it is turned on, Roblox's stance on several
- * clients is shown first; render `dialog` next to the switch. */
-/** `onError`: where a failed switch is told (a toast unless the caller shows it at its row). */
 export function useMultiToggle(onStatus?: (s: MultiInstanceStatus) => void, onError: (e: unknown) => void = toastError) {
   const qc = useQueryClient();
   const [asking, setAsking] = useState(false);
@@ -40,9 +37,6 @@ export function useMultiToggle(onStatus?: (s: MultiInstanceStatus) => void, onEr
   return { toggle, dialog };
 }
 
-/** Says when multi-instance stands in the way, with the way out: turned off while several accounts
- * are `wanted` or a launch `replaces` the running client, or wanted but held up by a Roblox that
- * already runs. */
 export function MultiNotice({ wanted, replaces, className = "" }: { wanted: boolean; replaces?: boolean; className?: string }) {
   const qc = useQueryClient();
   const status = useMultiStatus().data;

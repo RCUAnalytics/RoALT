@@ -12,7 +12,15 @@ function fmtUptime(startedAt: number, endedAt: number | null): string {
   return `${h}h ${mins % 60}m`;
 }
 
-/** Why a card has no picture, from the PC's preview status (`instances::window::Status`). */
+const NEXT_LABEL = { antiAfk: "AFK", restart: "Restart", close: "Closes", relaunch: "Retry" } as const;
+
+function nextText(inst: RemoteInstance): string | null {
+  const n = inst.next?.[0];
+  if (!n) return null;
+  const left = n.at - Date.now();
+  return `${NEXT_LABEL[n.kind]} in ${left < 60_000 ? "<1m" : fmtUptime(0, left)}`;
+}
+
 function previewText(status: number | undefined, off: boolean, big = false): string {
   if (off) return "Live previews are off for View-only devices on this PC";
   if (status === 1) return "Window minimized";
@@ -97,7 +105,6 @@ export function ClientsView({
     return m;
   }, [snap.metrics]);
 
-  // Observe visible cards so we only stream live JPEG thumbnails for cards currently on screen.
   useEffect(() => {
     const io = new IntersectionObserver(
       (entries) => {
@@ -118,8 +125,7 @@ export function ClientsView({
     return () => io.disconnect();
   }, [activeInstances.length]);
 
-  // A hidden tab or locked phone isn't watching: the PC stops capturing (on Windows 10 that also
-  // takes the yellow border off the game).
+  // Hidden: the PC stops capturing (on Windows 10 that also takes the yellow border off the game).
   const idle = useIdle(IDLE_MS);
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState === "visible");
   useEffect(() => {
@@ -128,10 +134,8 @@ export function ClientsView({
     return () => document.removeEventListener("visibilitychange", onChange);
   }, []);
 
-  // Stop this PC's previews when the page closes or switches PC, not between updates (that would blank every thumbnail).
-  useEffect(() => () => manager.setPreviewTargets(rt.pc.pcId, []), [rt.pc.pcId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => manager.setPreviewTargets(rt.pc.pcId, []), [rt.pc.pcId]);
 
-  // Push preview subscription to PC whenever viewport visibility or focused modal changes.
   useEffect(() => {
     if (rt.status !== "online" || rt.previewsOff || snap.windowsLocked || !pageVisible || idle) {
       manager.setPreviewTargets(rt.pc.pcId, []);
@@ -149,7 +153,7 @@ export function ClientsView({
       }
     }
     manager.setPreviewTargets(rt.pc.pcId, targets);
-  }, [rt.pc.pcId, rt.status, rt.previewsOff, snap.windowsLocked, pageVisible, idle, focusedId, activeInstances.map((i) => i.id).join(","), [...visibleIds].sort().join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [rt.pc.pcId, rt.status, rt.previewsOff, snap.windowsLocked, pageVisible, idle, focusedId, activeInstances.map((i) => i.id).join(","), [...visibleIds].sort().join(",")]);
 
   const run = async (id: string, cmd: Record<string, unknown>, okMsg?: string) => {
     setBusyId(id);
@@ -167,7 +171,6 @@ export function ClientsView({
 
   return (
     <div className="space-y-4">
-      {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm text-zinc-400">
           <span className="font-semibold text-white">{activeInstances.length}</span> active client
@@ -219,7 +222,6 @@ export function ClientsView({
         </div>
       )}
 
-      {/* Active client cards */}
       {activeInstances.length === 0 ? (
         <div className="glass-card rounded-2xl p-10 text-center">
           <div className="text-base font-medium text-white">No active Roblox clients</div>
@@ -244,7 +246,6 @@ export function ClientsView({
                 }}
                 className="glass-card flex flex-col overflow-hidden rounded-2xl"
               >
-                {/* Live preview */}
                 <button
                   type="button"
                   onClick={() => setFocusedId(inst.id)}
@@ -274,11 +275,10 @@ export function ClientsView({
                     )}
                   </div>
                   <div className="absolute bottom-2 right-2 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                    {fmtUptime(inst.startedAt, inst.endedAt)}
+                    {[fmtUptime(inst.startedAt, inst.endedAt), nextText(inst)].filter(Boolean).join(" · ")}
                   </div>
                 </button>
 
-                {/* Metadata & quick controls */}
                 <div className="flex flex-1 flex-col gap-2.5 p-3.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -357,7 +357,6 @@ export function ClientsView({
         </div>
       )}
 
-      {/* Recently ended */}
       {endedInstances.length > 0 && (
         <div className="space-y-2 pt-2">
           <div className="text-xs font-medium uppercase tracking-wider text-zinc-500">Recently ended</div>
@@ -389,7 +388,6 @@ export function ClientsView({
         </div>
       )}
 
-      {/* Enlarged live inspector modal */}
       {focusedInst && (
         <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2 backdrop-blur-sm sm:items-center sm:p-4" onClick={() => setFocusedId(null)}>
           <div className="glass-card w-full max-w-3xl overflow-hidden rounded-2xl" onClick={(e) => e.stopPropagation()}>
@@ -463,7 +461,6 @@ export function ClientsView({
         </div>
       )}
 
-      {/* Per-client limits dialog */}
       {limitsInst && (
         <LimitsModal
           inst={limitsInst}

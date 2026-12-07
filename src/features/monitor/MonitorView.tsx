@@ -1,9 +1,9 @@
 import "./monitor.css";
 import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type ReactNode, type RefObject } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { asError, type AccountSummary, type ClientMetrics, type Instance } from "../../api";
+import { asError, type AccountSummary, type ClientMetrics, type Instance, type OwnUsage } from "../../api";
 import { requestNavigation } from "../../app/navigation";
-import { useInstances, useMetrics } from "../../data";
+import { useInstances, useMetrics, useOwnUsage } from "../../data";
 import { fmtNum, t, type Key } from "../../i18n";
 import { Skeleton } from "../../ui/Bits";
 import { Button } from "../../ui/Button";
@@ -14,9 +14,8 @@ import { friendly } from "../../ui/Toast";
 import { accountName, Avatar } from "../accounts/shared";
 import { LimitsDialog } from "../dashboard/LimitsDialog";
 import { isRunning, STATE_TONE, STATES, uptime, useNow } from "../launch/Running";
-import { mb, NONE, one, pct } from "./format";
+import { mb, NONE, one, pct, whole } from "./format";
 
-/** Samples kept per line: two minutes at one every 2 s, longer when reading them is slow (`metrics`). */
 const KEEP = 60;
 
 type Series = { cpu: number[]; mem: number[] };
@@ -26,15 +25,13 @@ type Sort = { col: Col; dir: "desc" | "asc" } | null;
 function rate(bps: number | null) {
   if (bps === null) return NONE;
   if (bps >= 1024 * 1024) return t("monitor.mbps", { n: one(bps / 1024 / 1024) });
-  if (bps >= 1024) return t("monitor.kbps", { n: fmtNum(Math.round(bps / 1024)) });
-  return t("monitor.bps", { n: fmtNum(Math.round(bps)) });
+  if (bps >= 1024) return t("monitor.kbps", { n: whole(bps / 1024) });
+  return t("monitor.bps", { n: whole(bps) });
 }
 const mbOr = (n: number | null) => (n === null ? NONE : mb(n));
-const whole = (n: number) => fmtNum(Math.round(n));
 const push = (list: number[], v: number) => [...list, v].slice(-KEEP);
 const nameOf = (i: Instance, a?: AccountSummary) => (a ? accountName(a) : t("monitor.accountId", { id: i.accountId }));
 
-/** What each column sorts by. Unknown (no sample yet, or Windows doesn't say) goes last either way. */
 const SORT_BY: Record<Col, (i: Instance, m?: ClientMetrics) => number | null | undefined> = {
   cpu: (_, m) => m?.cpuPct,
   memory: (_, m) => m?.memoryMb,
@@ -46,10 +43,8 @@ const SORT_BY: Record<Col, (i: Instance, m?: ClientMetrics) => number | null | u
   up: (i) => -i.startedAt,
   restarts: (i) => i.rejoins,
 };
-/** Kept for the session: coming back to Monitor finds the same order. */
 let lastSort: Sort = null;
 
-/** Descending, ascending, then launch order again. */
 const nextSort = (s: Sort, col: Col): Sort => (!s || s.col !== col ? { col, dir: "desc" } : s.dir === "desc" ? { col, dir: "asc" } : null);
 
 function sortRows(list: Instance[], by: Sort, metrics: Map<string, ClientMetrics>) {
@@ -62,15 +57,12 @@ function sortRows(list: Instance[], by: Sort, metrics: Map<string, ClientMetrics
   });
 }
 
-/** `list` in the order of `ids`; clients that are new since come after them. */
 function keepOrder(list: Instance[], ids: string[]) {
   const at = new Map(ids.map((id, n) => [id, n]));
   return [...list].sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
 }
 
-/** Rows rise in when they arrive and glide to their new place when the order changes. WAAPI on the
- * row, since motion's transforms stay off table rows; offsetTop, unlike useFlip's viewport rects,
- * doesn't move when the page scrolls between samples. */
+// WAAPI: motion's transforms stay off table rows.
 function useRowMotion(body: RefObject<HTMLTableSectionElement | null>, ids: string[]) {
   const tops = useRef<Map<string, number> | null>(null);
   const key = ids.join(" ");
@@ -84,7 +76,6 @@ function useRowMotion(body: RefObject<HTMLTableSectionElement | null>, ids: stri
       const was = before.get(r.dataset.id!);
       if (was === undefined) riseIn(r, fresh++);
       else if (was !== r.offsetTop && !prefersReducedMotion()) {
-        // A newer move replaces one still under way (or still waiting for frames).
         r.getAnimations().forEach((a) => a.cancel());
         r.animate([{ translate: `0 ${was - r.offsetTop}px` }, { translate: "0 0" }], { duration: DUR.move + 80, easing: EASE_CSS.out });
       }
@@ -92,10 +83,6 @@ function useRowMotion(body: RefObject<HTMLTableSectionElement | null>, ids: stri
   }, [key, body]);
 }
 
-/** One series over its last KEEP samples, filling in from the end (newest) over its baseline; it
- * stretches to its box, its stroke doesn't. `floor`: the smallest span its height stands for, so
- * noise stays flat. `zero`: drawn from 0 (a share); else from its lowest value (memory: the change
- * is the story). */
 function Sparkline({ values = [], floor, zero, label, format }: {
   values?: number[];
   floor: number;
@@ -127,9 +114,9 @@ function Sparkline({ values = [], floor, zero, label, format }: {
   );
 }
 
-function Figure({ label, chart, children }: { label: string; chart?: ReactNode; children: ReactNode }) {
+function Figure({ label, chart, tip, children }: { label: string; chart?: ReactNode; tip?: string; children: ReactNode }) {
   return (
-    <div className="mon-cell">
+    <div className="mon-cell" data-tip={tip}>
       <dt className="mon-label">{label}</dt>
       <dd className="mon-value">
         <bdi>{children}</bdi>
@@ -139,9 +126,8 @@ function Figure({ label, chart, children }: { label: string; chart?: ReactNode; 
   );
 }
 
-/** All clients together; the numbers ease between samples. */
-function Summary({ clients, list, totals }: { clients: number; list?: ClientMetrics[]; totals: Series }) {
-  // Null until some client reports it (Windows can't always say).
+function Summary({ clients, list, totals, own }: { clients: number; list?: ClientMetrics[]; totals: Series; own?: OwnUsage }) {
+  // Null until some client reports it: Windows can't always say.
   const total = (f: (m: ClientMetrics) => number | null) => (list?.some((m) => f(m) !== null) ? list.reduce((n, m) => n + (f(m) ?? 0), 0) : null);
   return (
     <div className="panel mon-strip">
@@ -164,23 +150,23 @@ function Summary({ clients, list, totals }: { clients: number; list?: ClientMetr
         <Figure label={t("monitor.io")}>
           <Num value={total((m) => ((m.readBps ?? m.writeBps) === null ? null : (m.readBps ?? 0) + (m.writeBps ?? 0)))} format={rate} />
         </Figure>
+        <Figure label={t("monitor.roalt")} tip={own && t("monitor.roaltHint", { cpu: pct(own.cpuPct), n: fmtNum(own.processes) })}>
+          <Num value={own?.memoryMb} format={mb} />
+        </Figure>
       </dl>
     </div>
   );
 }
 
-/** "3 running", in the worst state's hue. Its mark beats on each sample, so a stalled feed shows. */
 function LivePill({ running, beat }: { running: Instance[]; beat: number }) {
   const ref = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     const mark = ref.current?.querySelector(".status-mark");
     if (!beat || !mark) return;
-    // Opacity only, in either motion mode: a status mark pulses, it doesn't grow.
     const a = mark.animate([{ opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }], { duration: 500, easing: EASE_CSS.out });
     // A hidden window draws no frames: beats must not pile up behind it.
     return () => a.cancel();
   }, [beat]);
-  // Worst first: furthest from in game.
   const worst = (["disconnected", "starting", "joining"] as const).find((s) => running.some((i) => i.state === s));
   const tone = STATE_TONE[worst ?? "inGame"];
   return (
@@ -205,7 +191,6 @@ function Problem({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   );
 }
 
-/** Every running client, one row each, in launch order or sorted by a column. */
 function ClientTable({ running, byInst, hist, accounts, onLimits }: {
   running: Instance[];
   byInst: Map<string, ClientMetrics>;
@@ -215,7 +200,6 @@ function ClientTable({ running, byInst, hist, accounts, onLimits }: {
 }) {
   const now = useNow(30_000);
   const [sort, setSort] = useState(lastSort);
-  // While the pointer or the focus is on the rows, they hold their order: none moves from under it.
   const [frozen, setFrozen] = useState<string[] | null>(null);
   const inside = useRef({ pointer: false, focus: false });
   const shown = useRef<string[]>([]);
@@ -230,8 +214,7 @@ function ClientTable({ running, byInst, hist, accounts, onLimits }: {
   });
   useRowMotion(body, ids);
 
-  // A header keyboard focus lands on under a sticky column scrolls clear of it, ring (4 px) included:
-  // the browser's own scroll doesn't know what is sticky, and counts a header 32 px in view as seen.
+  // The browser's focus scroll ignores sticky columns: clear them by hand, focus ring (4 px) included.
   const clearSticky = (e: FocusEvent<HTMLTableSectionElement>) => {
     const el = e.target as HTMLElement;
     if (!el.matches(":focus-visible")) return;
@@ -250,7 +233,6 @@ function ClientTable({ running, byInst, hist, accounts, onLimits }: {
     const next = nextSort(sort, col);
     lastSort = next;
     setSort(next);
-    // Asked for: the new order shows even while the rows hold still, and then holds.
     setFrozen((f) => f && sortRows(running, next, byInst).map((i) => i.id));
   };
   const head = (col: Col, label: Key, hint?: Key) => {
@@ -265,7 +247,7 @@ function ClientTable({ running, byInst, hist, accounts, onLimits }: {
       </th>
     );
   };
-  // Undefined: the client's first sample isn't in yet. <bdi>: "796 MB" stays in that order right to left.
+  // <bdi>: "796 MB" stays in that order right to left.
   const cell = (text: string | undefined) => (text === undefined ? <Skeleton width={36} height={10} className="ms-auto" /> : <bdi>{text}</bdi>);
 
   return (
@@ -343,8 +325,6 @@ function ClientTable({ running, byInst, hist, accounts, onLimits }: {
   );
 }
 
-/** Live CPU, memory and IO of every client RoALT runs, sampled every 2 s: which one uses too much,
- * and its limits one click away. */
 export function MonitorView({ accounts }: { accounts: AccountSummary[] }) {
   const instances = useInstances();
   const metrics = useMetrics();
@@ -354,8 +334,6 @@ export function MonitorView({ accounts }: { accounts: AccountSummary[] }) {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const byInst = new Map((metrics.data ?? []).map((m) => [m.instanceId, m]));
 
-  // One point per new sample; clients that ended drop out. Set during render, not in an effect,
-  // so a sample costs one commit, not two. `seen` starts empty so cached data adds its point too.
   const { data } = metrics;
   const [seen, setSeen] = useState<ClientMetrics[]>();
   if (data && data !== seen) {
@@ -374,6 +352,7 @@ export function MonitorView({ accounts }: { accounts: AccountSummary[] }) {
   }
 
   const view = instances.error ? "error" : !instances.data ? "loading" : running.length ? "live" : "empty";
+  const own = useOwnUsage(view === "live").data;
   const limited = running.find((i) => i.id === limitsFor);
 
   return (
@@ -404,7 +383,7 @@ export function MonitorView({ accounts }: { accounts: AccountSummary[] }) {
             </div>
           ) : (
             <>
-              <Summary clients={running.length} list={metrics.data} totals={hist.totals} />
+              <Summary clients={running.length} list={metrics.data} totals={hist.totals} own={own} />
               <Collapse open={!!metrics.error} className="pt-6">
                 <Problem error={metrics.error} onRetry={() => void metrics.refetch()} />
               </Collapse>

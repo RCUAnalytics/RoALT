@@ -8,28 +8,33 @@ import { prefersReducedMotion } from "../../ui/motion";
 import { ENTRIES, entry, shown, type Ctx, type Entry } from "./registry";
 import { screenOf } from "./search";
 
-// The row a jump waits for, and the rows on screen that can take one.
 let pending: string | null = null;
 const targets = new Map<string, HTMLElement>();
+let drawRest: (() => void) | null = null;
 
-/** Row conditions as they are now, outside React. */
 function snapshot(): Ctx | null {
   const s = queryClient.getQueryData<Settings>(qk.settings);
   const vault = queryClient.getQueryData<VaultStatus>(qk.vault);
   return s && vault ? { s, vault, background: !!queryClient.getQueryData<{ url: string | null }>(qk.background)?.url } : null;
 }
 
-/** Asks for row `id`: once it is on screen it scrolls to the centre, takes the focus and flashes. */
 export function requestJump(id: string) {
   pending = id;
-  if (targets.has(id)) requestAnimationFrame(() => land(id));
-  else if (import.meta.env.DEV && !("link" in entry(id).place))
+  if (targets.has(id)) return void requestAnimationFrame(() => land(id));
+  if (entry(id).place.view === "settings") drawRest?.();
+  if (import.meta.env.DEV && !("link" in entry(id).place))
     setTimeout(() => pending === id && console.warn(`settings: the jump to "${id}" found no row within 1 s`), 1000);
 }
 
-/** Makes `ref` the jump target for entry `id` while it is mounted. SettingRow does this for its own
- * rows; a view gives one to anything else an entry stands for (a preset card, say). `onItsScreen`:
- * false for a row drawn away from its screen (search results), which the dev check then ignores. */
+export function useDrawRest(draw: (() => void) | null) {
+  useLayoutEffect(() => {
+    if (!draw) return;
+    drawRest = draw;
+    if (pending && !targets.has(pending) && entry(pending).place.view === "settings") draw();
+    return () => void (drawRest === draw && (drawRest = null));
+  }, [draw]);
+}
+
 export function useJumpTarget(id: string, ref: RefObject<HTMLElement | null>, onItsScreen = true) {
   useLayoutEffect(() => {
     const el = ref.current;
@@ -41,8 +46,6 @@ export function useJumpTarget(id: string, ref: RefObject<HTMLElement | null>, on
   }, [id, ref, onItsScreen]);
 }
 
-/** Opens the setting's view (and Settings area) and lands on its row; on its parent's (or fallback's)
- * while the row itself is hidden. */
 export function jumpTo(id: string) {
   const ctx = snapshot();
   let e = entry(id);
@@ -51,8 +54,6 @@ export function jumpTo(id: string) {
   requestJump(e.id);
 }
 
-// The row is looked up a frame after the ask: a copy on its way out (a search's, as the area
-// replaces it) has handed over to the one arriving by then.
 function land(id: string) {
   const el = targets.get(id);
   if (pending !== id || !el?.isConnected) return;
@@ -65,19 +66,44 @@ function land(id: string) {
   const r = el.getBoundingClientRect();
   const v = scroller?.getBoundingClientRect();
   if (!scroller || !v || (r.top >= v.top && r.bottom <= v.bottom)) return flash(el, reduced);
+  const release = reduced ? () => {} : drawForGlide(scroller, el);
   el.scrollIntoView({ block: "center", behavior: reduced ? "instant" : "smooth" });
   if (reduced) return flash(el, reduced);
-  // The flash waits for the scroll, so it is seen; a short scroll may not fire scrollend.
+  // A short scroll may not fire scrollend.
   const done = () => {
     clearTimeout(timer);
     scroller.removeEventListener("scrollend", done);
+    release();
     flash(el, reduced);
   };
   const timer = setTimeout(done, 700);
   scroller.addEventListener("scrollend", done);
 }
 
-// Dev: entries of the view (or Settings area) on screen that no row drew.
+// An off-screen block (content-visibility) keeps a guessed height: drawn here so a smooth glide aims right.
+export function drawForGlide(scroller: HTMLElement, target: HTMLElement) {
+  const waiting = new Set(scroller.querySelectorAll<HTMLElement>(".set-area > .set-section"));
+  const forced: HTMLElement[] = [];
+  for (let grew = true; grew; ) {
+    grew = false;
+    const view = scroller.getBoundingClientRect();
+    const at = target.getBoundingClientRect().top;
+    const from = Math.min(view.top, at) - view.height;
+    const to = Math.max(view.bottom, at + view.height) + view.height;
+    for (const b of waiting) {
+      const r = b.getBoundingClientRect();
+      if (r.bottom < from || r.top > to) continue;
+      waiting.delete(b);
+      b.style.contentVisibility = "visible";
+      forced.push(b);
+      grew = true;
+    }
+  }
+  return () => {
+    for (const b of forced) b.style.contentVisibility = "";
+  };
+}
+
 const drawn = new Set<string>();
 const told = new Set<string>();
 let auditTimer = 0;
@@ -88,7 +114,6 @@ function audit(id: string) {
   auditTimer = window.setTimeout(() => {
     const screen = screenOf(entry(id).place);
     const ctx = snapshot();
-    // The fixed keys are no rows: Settings' key table draws them.
     const missing = ENTRIES.filter((e: Entry) => screenOf(e.place) === screen && !("link" in e.place) && e.control.kind !== "shortcut" && !drawn.has(e.id) && !told.has(e.id) && (!ctx || shown(e, ctx)));
     for (const e of missing) told.add(e.id);
     if (missing.length) console.warn(`settings registry: nothing on ${screen} drew ${missing.map((e) => e.id).join(", ")}`);

@@ -17,8 +17,6 @@ import "./onboarding.css";
 const STEPS = ["welcome", "look", "safe", "use", "account", "done"] as const;
 type Step = (typeof STEPS)[number];
 
-/** The first-run setup: each step writes what's picked at once (skipping later keeps it), then a
- * short tour of the real screen. `onFinish(tour)`: finished or skipped; `tour` when it's wanted. */
 export function Onboarding({ open, settings, accounts, onAdd, onFinish }: {
   open: boolean;
   settings: Settings;
@@ -29,7 +27,6 @@ export function Onboarding({ open, settings, accounts, onAdd, onFinish }: {
   const [at, setAt] = useState(0);
   const [dir, setDir] = useState<1 | -1>(1);
   const [wasOpen, setWasOpen] = useState(open);
-  // Each opening starts at the beginning.
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) setAt(0);
@@ -39,7 +36,6 @@ export function Onboarding({ open, settings, accounts, onAdd, onFinish }: {
     setDir(by);
     setAt((i) => Math.min(STEPS.length - 1, Math.max(0, i + by)));
   };
-  // The first account just came in: on to the end.
   const count = accounts.length;
   const [before, setBefore] = useState(count);
   if (count !== before) {
@@ -147,7 +143,6 @@ function Look({ settings }: { settings: Settings }) {
   );
 }
 
-/** A card to pick: a title, its words, and whether it's the one on. */
 function Card({ on, title, text, tag, onPick }: { on: boolean; title: string; text: string; tag?: string; onPick: () => void }) {
   return (
     <button type="button" className="onb-card" aria-pressed={on} onClick={onPick}>
@@ -218,7 +213,6 @@ function Done() {
   return <Head icon="check" title={t("onboarding.done.title")} text={t("onboarding.done.text")} />;
 }
 
-/** When the setup opens: once the splash is gone and the accounts are known; `start` says whether. */
 export function useOnboardingOpen(ready: boolean, start: () => boolean) {
   const [open, setOpen] = useState(false);
   const [checked, setChecked] = useState(false);

@@ -1,5 +1,3 @@
-//! Response types. Lenient: unknown fields are ignored.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -10,7 +8,6 @@ pub struct AuthenticatedUser {
     pub display_name: String,
 }
 
-/// `GET users.roblox.com/v1/users/{id}`.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserDetails {
@@ -19,7 +16,6 @@ pub struct UserDetails {
     pub display_name: String,
     #[serde(default)]
     pub description: String,
-    /// ISO 8601.
     pub created: Option<String>,
     #[serde(default)]
     pub is_banned: bool,
@@ -27,7 +23,6 @@ pub struct UserDetails {
     pub has_verified_badge: bool,
 }
 
-/// Friends / followers / following counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocialCounts {
     pub friends: i64,
@@ -35,7 +30,6 @@ pub struct SocialCounts {
     pub following: i64,
 }
 
-/// One row of `POST presence.roblox.com/v1/presence/users`.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPresence {
@@ -48,14 +42,11 @@ pub struct UserPresence {
     pub universe_id: Option<i64>,
 }
 
-/// The `{data:[..]}` envelope of list answers.
 #[derive(Deserialize, Debug)]
 pub struct Data<T> {
     pub data: Vec<T>,
 }
 
-/// A row of `games.roblox.com/v1/games?universeIds=` as sent. Anything may be null or missing.
-/// Rows without id or rootPlaceId are dropped by the caller.
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Game {
@@ -68,7 +59,6 @@ pub struct Game {
     pub max_players: Option<i32>,
     pub create_vip_servers_allowed: Option<bool>,
     pub favorited_count: Option<i64>,
-    /// ISO 8601.
     pub created: Option<String>,
     pub updated: Option<String>,
     /// The old single genre ("All" for most); `genre_l1` replaces it.
@@ -82,17 +72,14 @@ pub struct Game {
     pub copying_allowed: Option<bool>,
 }
 
-/// A game's `creator` or a private server's `owner`.
 #[derive(Deserialize, Debug)]
 pub struct Party {
     pub id: Option<i64>,
     pub name: Option<String>,
-    /// "User" or "Group" (a game's creator).
     #[serde(rename = "type")]
     pub kind: Option<String>,
 }
 
-/// A row of `games.roblox.com/v1/games?universeIds=` with what the server browser shows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GameDetails {
     pub universe_id: i64,
@@ -108,13 +95,11 @@ pub struct GameDetails {
     pub updated: Option<String>,
     pub genre: Option<String>,
     pub subgenre: Option<String>,
-    /// The owning group, when a group made it.
     pub group_id: Option<i64>,
     pub avatar_type: Option<String>,
     pub copying: Option<bool>,
 }
 
-/// `experience-guidelines/get-age-recommendation`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgeRecommendation {
@@ -137,7 +122,6 @@ pub struct AgeSummary {
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgeLabel {
-    /// "Mild", "Moderate", "Minimal", "Restricted".
     pub display_name: Option<String>,
     pub minimum_age: Option<i64>,
 }
@@ -146,25 +130,21 @@ pub struct AgeLabel {
 #[serde(rename_all = "camelCase", default)]
 pub struct DescriptorUsage {
     pub descriptor: Option<Descriptor>,
-    /// false: the game was checked for it and doesn't have it.
     pub contains: Option<bool>,
 }
 
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Descriptor {
-    /// "Violence (Repeated/Mild)".
     pub display_name: Option<String>,
 }
 
-/// `develop.roblox.com/v1/universes/{id}`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UniverseRow {
     pub is_archived: Option<bool>,
 }
 
-/// A page of ids (`develop.roblox.com/v1/universes/{id}/places`).
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct IdPage {
@@ -178,14 +158,12 @@ pub struct IdRow {
     pub id: Option<i64>,
 }
 
-/// `groups.roblox.com/v1/groups/{id}`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GroupRow {
     pub member_count: Option<i64>,
 }
 
-/// A row of `groups.roblox.com/v2/users/{id}/groups/roles`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct GroupRoleRow {
@@ -207,7 +185,6 @@ pub struct RoleInfo {
     pub name: Option<String>,
 }
 
-/// A row of `accountinformation.roblox.com/v1/users/{id}/roblox-badges` (a bare array).
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RobloxBadgeRow {
@@ -216,7 +193,6 @@ pub struct RobloxBadgeRow {
     pub image_url: Option<String>,
 }
 
-/// `games.roblox.com/v2/users/{id}/games`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UserGamePage {
@@ -233,7 +209,6 @@ pub struct UserGameRow {
     pub place_visits: Option<i64>,
 }
 
-/// `games.roblox.com/v1/games/votes?universeIds=`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VoteRow {
@@ -242,7 +217,7 @@ pub struct VoteRow {
     pub down_votes: Option<i64>,
 }
 
-/// `apis.roblox.com/game-passes/v1/universes/{id}/game-passes`: an empty `nextPageToken` is the end.
+/// An empty `nextPageToken` is the end.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PassPage {
@@ -261,7 +236,6 @@ pub struct PassRow {
     pub price: Option<i64>,
 }
 
-/// `badges.roblox.com/v1/universes/{id}/badges`.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BadgePage {
@@ -288,7 +262,7 @@ pub struct BadgeStats {
     pub win_rate_percentage: Option<f64>,
 }
 
-/// `inventory.roblox.com/v1/users/{id}/assets/collectibles`: one row per copy.
+/// One row per copy.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CollectiblePage {
@@ -304,8 +278,6 @@ pub struct CollectibleRow {
     pub recent_average_price: Option<i64>,
 }
 
-/// A list read page by page. `more`: pages were left unread (the cap, or a later page failed);
-/// `complete`: nothing failed (stopping at the cap is still complete).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed<T> {
     pub items: Vec<T>,
@@ -313,7 +285,6 @@ pub struct Listed<T> {
     pub complete: bool,
 }
 
-/// One limited an account holds: its copies and RAP each (`Client::collectibles`).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Holding {
     pub asset_id: i64,
@@ -322,7 +293,6 @@ pub struct Holding {
     pub rap: i64,
 }
 
-/// `apis.roblox.com/explore-api/v1/get-sorts`: the Charts' lists. Lenient: everything optional.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExploreSorts {
@@ -332,11 +302,32 @@ pub struct ExploreSorts {
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExploreSort {
-    /// "Games" for a list of games (others: filters, banners).
     pub content_type: String,
     pub sort_id: String,
     pub sort_display_name: String,
     pub games: Vec<ExploreGame>,
+}
+
+/// Undocumented shape.
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OmniSearch {
+    pub search_results: Vec<OmniGroup>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OmniGroup {
+    pub content_group_type: String,
+    pub contents: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OmniUser {
+    pub content_id: Option<i64>,
+    pub username: String,
+    pub display_name: String,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -348,11 +339,9 @@ pub struct ExploreGame {
     pub player_count: i64,
     pub total_up_votes: i64,
     pub total_down_votes: i64,
-    /// An ad: left out.
     pub is_sponsored: bool,
 }
 
-/// `thumbnails.roblox.com/v1/users/avatar-headshot` (and `/v1/batch`).
 #[derive(Deserialize, Debug)]
 pub struct Thumbnails {
     pub data: Vec<Thumbnail>,
@@ -362,13 +351,12 @@ pub struct Thumbnails {
 #[serde(rename_all = "camelCase")]
 pub struct Thumbnail {
     pub target_id: i64,
-    /// Completed, Pending, Blocked, Error, InReview, TemporarilyUnavailable.
     pub state: String,
     /// `""` while Pending; Blocked may carry a placeholder.
     pub image_url: Option<String>,
 }
 
-/// `get-profiles`. Roblox silently drops fields it doesn't know, row by row.
+/// Roblox silently drops fields it doesn't know, row by row.
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Profiles {
@@ -389,7 +377,6 @@ pub struct Presences {
     pub user_presences: Vec<UserPresence>,
 }
 
-/// `GET twostepverification.roblox.com/v1/users/{id}/configuration`.
 #[derive(Deserialize, Debug)]
 pub struct TwoStepConfig {
     #[serde(default)]
@@ -405,8 +392,7 @@ pub struct TwoStepMethod {
     pub enabled: bool,
 }
 
-/// `sharelinks/v1/resolve-link`: one `*Data` object is filled, by link type. Unknown fields
-/// are ignored; every field is optional because Roblox omits them freely.
+/// Roblox omits fields freely.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShareLinkResolution {
@@ -420,11 +406,9 @@ pub struct ShareLinkResolution {
     pub profile_link_resolution_response_data: Option<ShareTarget>,
 }
 
-/// The union of the fields the website reads from any share-link payload.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShareTarget {
-    /// Valid | Expired | Invalid | InviterNotInExperience | ...
     pub status: Option<String>,
     pub place_id: Option<i64>,
     pub universe_id: Option<i64>,
@@ -436,19 +420,16 @@ pub struct ShareTarget {
     pub join_data: Option<serde_json::Value>,
 }
 
-/// `deeplinks/v2/resolve`.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShareLinkV2 {
-    /// Experience | StudioEdit | ...
     pub link_type: Option<String>,
     pub status: Option<String>,
     pub target_id: Option<i64>,
     pub custom_data: Option<serde_json::Value>,
 }
 
-/// A row of `friends/v1/users/{id}/friends/statuses`. `status` is an int (0-3) in the spec but
-/// strings have been seen; both are read by `FriendStatus::of`.
+/// `status` is an int (0-3) in the spec but strings have been seen.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct FriendStatusRow {
     pub id: i64,
@@ -456,19 +437,15 @@ pub struct FriendStatusRow {
     pub status: serde_json::Value,
 }
 
-/// How a stored account stands with another user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FriendStatus {
     NotFriends,
     Friends,
-    /// This account asked the other one.
     RequestSent,
-    /// The other one asked this account.
     RequestReceived,
 }
 
 impl FriendStatus {
-    /// Unknown values count as not friends: the worst case is one request Roblox refuses.
     pub fn of(v: &serde_json::Value) -> FriendStatus {
         let n = match v {
             serde_json::Value::Number(n) => n.as_i64(),
@@ -487,7 +464,6 @@ impl FriendStatus {
     }
 }
 
-/// A row of `friends/v1/users/{id}/friends/online`.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct FriendOnline {
     pub id: i64,
@@ -502,7 +478,6 @@ pub struct FriendOnline {
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct FriendPresence {
-    /// "Online" | "InGame" | "InStudio" | ...
     pub user_presence_type: Option<String>,
     #[serde(rename = "lastLocation")]
     pub last_location: Option<String>,
@@ -516,7 +491,7 @@ pub struct FriendPresence {
     pub universe_id: Option<i64>,
 }
 
-/// `games.roblox.com/v2/games/{placeId}/servers/Public`. `data` may be null.
+/// `data` may be null.
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerList {
@@ -524,8 +499,6 @@ pub struct ServerList {
     pub next_page_cursor: Option<String>,
 }
 
-/// A row of the server list. Roblox may leave anything out; rows without id / maxPlayers /
-/// playing are dropped by the caller.
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerRow {
@@ -537,9 +510,6 @@ pub struct ServerRow {
     pub friend_count: Option<i32>,
 }
 
-/// `games.roblox.com/v1/games/{placeId}/private-servers` (EXPERIMENTAL; no signed-in recording
-/// exists, so this follows the documented shape and accepts anything missing). No `Debug`:
-/// rows carry access codes.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivateServerList {
@@ -548,7 +518,6 @@ pub struct PrivateServerList {
     pub game_join_restricted: Option<bool>,
 }
 
-/// Rows without `vipServerId` are dropped by the caller. `accessCode` is a join secret.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivateServerRow {
@@ -557,12 +526,10 @@ pub struct PrivateServerRow {
     pub owner: Option<Party>,
     pub playing: Option<i32>,
     pub max_players: Option<i32>,
-    /// The job id while it runs.
     pub id: Option<String>,
     pub access_code: Option<String>,
 }
 
-/// `transaction-records/v1/users/{id}/transactions`: one page. Unrecorded signed in: all optional.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TransactionPage {
@@ -572,16 +539,13 @@ pub struct TransactionPage {
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TransactionRow {
-    /// ISO 8601.
     pub created: Option<String>,
     pub is_pending: Option<bool>,
-    /// The other side: a player, a group or Roblox.
     pub agent: Option<Named>,
     pub details: Option<TransactionDetails>,
     pub currency: Option<TransactionCurrency>,
 }
 
-/// Anything with a name, of which only the name is read.
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct Named {
@@ -591,20 +555,16 @@ pub struct Named {
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct TransactionDetails {
-    /// The item or pass.
     pub name: Option<String>,
-    /// The game it was sold in.
     pub place: Option<Named>,
 }
 
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct TransactionCurrency {
-    /// Negative when spent. A float in case Roblox sends one.
     pub amount: Option<f64>,
 }
 
-/// `.../transaction-totals?transactionType=summary`: the three totals RoALT shows.
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TransactionTotals {

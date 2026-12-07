@@ -2,7 +2,7 @@ import type { Entry } from "../settings/registry";
 import { RANGES } from "../../ui/ranges";
 
 const events = { view: "discord", group: "discord.events" } as const;
-const ev = (key: "launch" | "crash" | "hang" | "disconnect" | "restart" | "memRestart" | "breaker" | "batchDone" | "signIn" | "throttle" | "update" | "pc", label: Entry["label"], hint: Entry["label"]): Entry => ({
+const ev = (key: "launch" | "crash" | "hang" | "disconnect" | "restart" | "memRestart" | "breaker" | "batchDone" | "signIn" | "throttle" | "update" | "pc" | "vault", label: Entry["label"], hint: Entry["label"]): Entry => ({
   id: `ev.${key}`,
   place: events,
   label,
@@ -14,7 +14,6 @@ const ev = (key: "launch" | "crash" | "hang" | "disconnect" | "restart" | "memRe
 const rpcPlace = { view: "discord" } as const;
 const rpcOn = (c: { s: { discordPresence: boolean } }) => c.s.discordPresence;
 
-/** Discord's settings for the settings registry (search, jumps, rows), in screen order. */
 export const DISCORD_ENTRIES: readonly Entry[] = [
   { id: "presence", place: rpcPlace, label: "settings.discord", hint: "discord.presenceShort", more: "settings.discordHint", field: "discordPresence", control: { kind: "switch" }, aliases: ["rpc", "rich presence", "status"] },
   { id: "rpcPreview", place: rpcPlace, parent: "presence", when: rpcOn, fallback: "presence", label: "discord.rpc.preview", hint: "discord.rpc.previewHint", control: { kind: "custom" }, aliases: ["rpc", "rich presence", "preview"] },
@@ -92,8 +91,14 @@ export const DISCORD_ENTRIES: readonly Entry[] = [
   ev("throttle", "discord.evThrottle", "discord.evThrottleHint"),
   ev("update", "discord.evUpdate", "discord.evUpdateHint"),
   ev("pc", "discord.evPc", "discord.evPcHint"),
+  ev("vault", "discord.evVault", "discord.evVaultHint"),
   {
     id: "statusSummary", place: events, label: "discord.statusSummary", hint: "discord.statusSummaryHint", field: "discord.statusEveryMin",
     control: { kind: "offOrValue", ...RANGES.statusEveryMin, unit: "settings.unit.minutes", short: "settings.unit.min" }, aliases: ["report", "ram", "cpu"],
+  },
+  {
+    id: "reportAt", place: events, label: "discord.reportAt", hint: "discord.reportAtHint", field: "discord.reportAt",
+    control: { kind: "select", options: [{ value: "", label: "common.off" }, ...["06:00", "07:00", "08:00", "09:00", "10:00", "12:00"].map((v) => ({ value: v, label: { text: v } }))] },
+    aliases: ["night", "morning", "digest", "report", "away"],
   },
 ];

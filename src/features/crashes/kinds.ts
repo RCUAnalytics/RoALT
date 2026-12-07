@@ -1,4 +1,4 @@
-import type { Crash, CrashKind } from "../../api";
+import type { ActivityKind, Crash, CrashKind } from "../../api";
 import { t, type Key } from "../../i18n";
 
 export const CRASH_KINDS: Record<CrashKind, Key> = {
@@ -9,7 +9,28 @@ export const CRASH_KINDS: Record<CrashKind, Key> = {
   timed: "launch.crash.timed",
 };
 
-/** What the autopsy made of a client that just ended (`Crash.verdict`). The other kinds say it themselves. */
+export const ACTIVITY_KINDS: Record<ActivityKind, Key> = {
+  launch: "activity.kind.launch",
+  drop: "launch.crash.disconnect",
+  crash: "launch.crash.crash",
+  hang: "launch.crash.hang",
+  signIn: "activity.kind.signIn",
+  restart: "activity.kind.restart",
+  gaveUp: "activity.kind.gaveUp",
+  breaker: "activity.kind.breaker",
+  throttled: "discord.evThrottle",
+  refused: "activity.kind.refused",
+  batchDone: "discord.evBatchDone",
+  afkBlocked: "activity.kind.afkBlocked",
+  afkMissed: "activity.kind.afkMissed",
+  held: "dashboard.takeControl",
+  closed: "activity.kind.closed",
+  outage: "activity.kind.outage",
+  recovered: "activity.kind.recovered",
+  woke: "activity.kind.woke",
+  fleetUpdated: "activity.kind.fleetUpdated",
+};
+
 const VERDICTS: Record<string, Key> = {
   crashed: "crashes.verdict.crashed",
   noLog: "crashes.verdict.noLog",

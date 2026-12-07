@@ -9,10 +9,8 @@ import { signal } from "../../ui/signal";
 import { holdIsland, launchActivityId, launchStep, useLaunchActivityId, useLaunchStep } from "./launchQueue";
 import "./launch.css";
 
-/** The pill stays where the button was this long before it flies: its morph, and a moment to read. */
 const HOLD_MS = 560;
 
-// The pill in flight. It lives outside the button, which its view often swaps out as the launch starts.
 type Flight = { key: number; rect: DOMRect; text: string; gone: boolean };
 let flight: Flight | null = null;
 let hosts = 0;
@@ -23,22 +21,18 @@ function setFlight(f: Flight | null) {
   flightChanged();
 }
 
-/** Hands the pill to LaunchFlight; false when none is mounted. */
 function fly(rect: DOMRect, text: string) {
   if (!hosts) return false;
   setFlight({ key: ++flights, rect, text, gone: false });
   return true;
 }
 
-/** Where LaunchButton's pill takes off into the island's launch capsule (the same layoutId). Mount it
- * once, outside the views (Shell), so a flight outlives the button that started it. */
 export function LaunchFlight() {
   const f = useSyncExternalStore(subscribeFlight, () => flight);
   useEffect(() => {
     hosts++;
     return () => void hosts--;
   }, []);
-  // One frame in the layoutId's stack before the capsule mounts, so the capsule flies from it.
   useEffect(() => {
     if (!f || f.gone) return;
     const frame = requestAnimationFrame(() => {
@@ -64,13 +58,6 @@ export function LaunchFlight() {
   );
 }
 
-/** The primary launch control (Play, Servers' Join, Home's "Play with …"). Pressed, it morphs into a
- * pill saying what the launch is doing, then the pill flies into the island (LaunchFlight) as the
- * launch shows there; reduced motion: it cross-fades back in place. `onLaunch` starts the launch
- * (launchOne, launchSame or launchEach). Disabled (or while another launch starts) it stays focusable
- * and `reason` shows under it; pressing it says the reason again. `noted`: the reason when a notice
- * beside it already shows it (no line under it, but pressing it says it). `shortcut`: Ctrl+Enter
- * presses it (one per screen; not while a dialog or menu is open). `big`: Play's own, full width. */
 export function LaunchButton({ label, onLaunch, disabled = false, reason, noted, big, shortcut, icon = "play", className = "" }: {
   label: string;
   onLaunch: () => void;
@@ -87,7 +74,6 @@ export function LaunchButton({ label, onLaunch, disabled = false, reason, noted,
   const reduced = useReducedMotionFlag();
   const btn = useRef<HTMLButtonElement>(null);
   const reasonId = useId();
-  // This button's own launch, from its press until the island has it.
   const [pill, setPill] = useState<{ before: string | null; at: number } | null>(null);
   const holding = useRef(false);
   const said = useRef({ step: "", why: "" });
@@ -119,7 +105,6 @@ export function LaunchButton({ label, onLaunch, disabled = false, reason, noted,
   const pressed = useRef(press);
   pressed.current = press;
 
-  // The launch is on show: after the morph, the pill takes off. It ended without one: back in place.
   useEffect(() => {
     if (!pill) return;
     if (shownId !== null && shownId !== pill.before) {
@@ -135,8 +120,8 @@ export function LaunchButton({ label, onLaunch, disabled = false, reason, noted,
       setPill(null);
       release();
     }
-  }, [pill, shownId, step, reduced]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => release, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [pill, shownId, step, reduced]);
+  useEffect(() => release, []);
 
   useEffect(() => {
     if (!shortcut) return;
@@ -150,7 +135,6 @@ export function LaunchButton({ label, onLaunch, disabled = false, reason, noted,
     return () => window.removeEventListener("keydown", onKey);
   }, [shortcut]);
 
-  // Its size springs from the old face's to the new one's; at rest CSS sizes it (full width when big).
   const face = pill ? `pill:${said.current.step}` : `idle:${label}`;
   const size = useRef<{ w: number; h: number } | null>(null);
   const run = useRef<AnimationPlaybackControls | null>(null);
@@ -179,7 +163,7 @@ export function LaunchButton({ label, onLaunch, disabled = false, reason, noted,
       run.current = null;
       el.style.width = el.style.height = "";
     });
-  }, [face]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [face]);
 
   return (
     <div className={`launch-slot ${big ? "launch-slot-big" : ""} ${nudge ? (nudge % 2 ? "shake" : "shake2") : ""} ${className}`}>

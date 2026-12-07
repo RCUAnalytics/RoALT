@@ -53,27 +53,22 @@ describe("web/remote E2EE crypto", () => {
     const verifiedPcPub = await verifyHandshake(pcStatic.publicKeyRaw, pcHs, DIR_PC_TO_VIEWER, pcId, devId);
     const verifiedViewerPub = await verifyHandshake(viewerStatic.publicKeyRaw, viewerHs, DIR_VIEWER_TO_PC, pcId, devId);
 
-    // Wrong role or wrong static pubkey must throw.
     await expect(verifyHandshake(viewerStatic.publicKeyRaw, pcHs, DIR_PC_TO_VIEWER, pcId, devId)).rejects.toThrow();
     await expect(verifyHandshake(pcStatic.publicKeyRaw, pcHs, DIR_VIEWER_TO_PC, pcId, devId)).rejects.toThrow();
 
     const pcCipher = await SessionCipher.derive(pcEphem.keyPair.privateKey, verifiedViewerPub, verifiedPcPub, verifiedViewerPub, true);
     const viewerCipher = await SessionCipher.derive(viewerEphem.keyPair.privateKey, verifiedPcPub, verifiedPcPub, verifiedViewerPub, false);
 
-    // PC -> Viewer
     const ct1 = await pcCipher.seal(new TextEncoder().encode("snapshot-payload"));
     const pt1 = await viewerCipher.open(ct1);
     expect(new TextDecoder().decode(pt1)).toBe("snapshot-payload");
 
-    // Replay rejected!
     await expect(viewerCipher.open(ct1)).rejects.toThrow(/Replay/);
 
-    // Tampered ciphertext rejected!
     const ct2 = await pcCipher.seal(new TextEncoder().encode("delta"));
     ct2[ct2.length - 1] ^= 0xff;
     await expect(viewerCipher.open(ct2)).rejects.toThrow();
 
-    // Viewer -> PC
     const cmdCt = await viewerCipher.seal(new TextEncoder().encode('{"op":"panicKill"}'));
     expect(new TextDecoder().decode(await pcCipher.open(cmdCt))).toBe('{"op":"panicKill"}');
   });
@@ -203,10 +198,8 @@ describe("web/remote E2EE crypto", () => {
     const webManualBlob = "XDlLyVJvYt_mSIR6B6r8X31Lsj5CFq9lcZco-4oydVhuQg";
     const nonce = new Uint8Array(32).fill(0x55);
 
-    // 1. Verify Rust's ECDSA P-256 handshake frame.
     const pcEphemPub = await verifyHandshake(pcStaticPub, pcHs, DIR_PC_TO_VIEWER, pcId, devId);
 
-    // 2. Import viewer's deterministic P-256 ECDH private key (scalar 0x33 * 32) via JWK.
     const viewerPriv = await crypto.subtle.importKey(
       "jwk",
       {
@@ -221,7 +214,6 @@ describe("web/remote E2EE crypto", () => {
       ["deriveBits"],
     );
 
-    // 3. Derive session cipher and decrypt Rust's AES-256-GCM frame.
     const viewerCipher = await SessionCipher.derive(viewerPriv, pcEphemPub, pcEphemPub, viewerEphemPub, false);
     const decrypted = await viewerCipher.open(rustFrame);
     expect(new TextDecoder().decode(decrypted)).toBe("hello from rust");
@@ -253,7 +245,6 @@ describe("web/remote E2EE crypto", () => {
     const signerBinding = new Uint8Array([...enc.encode("roalt-remote-v2-device"), ...manualTh, ...uuidToBytes(devId), ...signer.publicKeyRaw]);
     expect(await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, signer.keyPair.publicKey, new Uint8Array(signed), signerBinding)).toBe(true);
 
-    // 4. Decrypt Rust's QR pairing blob.
     const qrKey = await deriveQrPairKey(new Uint8Array(32).fill(0x44), pairId);
     expect(dec.decode(await openPairBlob(qrKey, DIR_PC_TO_VIEWER, pairId, rustQrBlob))).toBe("qr-ok");
   });

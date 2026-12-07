@@ -1,25 +1,15 @@
-//! Home's News tab: RoALT's releases (GitHub), the DevForum's announcements and release notes, and
-//! Roblox's newsroom. Fetched when the UI asks (at start and every 30 min); the sources load side by
-//! side and one that fails is named in `failed` while the others still show. Every link is rebuilt
-//! from an id or slug on the source's own host, so a page can't hand the UI some other address.
-
 use serde::Deserialize;
 
-use crate::model::{Extras, News, NewsItem, NewsSource, Sponsor};
+use crate::model::{Extras, Feature, News, NewsItem, NewsSource, Sponsor, Stance};
 
 const RELEASES: &str = "https://api.github.com/repos/inspectsoftware/RoALT/releases?per_page=5";
 const ANNOUNCEMENTS: &str = "https://devforum.roblox.com/c/updates/announcements/36.json";
 const RELEASE_NOTES: &str = "https://devforum.roblox.com/c/updates/release-notes/62.json";
-/// No feed: the page's article cards are read (`newsroom`).
 const NEWSROOM: &str = "https://about.roblox.com/newsroom";
-/// The newsroom page is about 0.6 MB.
 const MAX_BODY: usize = 3_000_000;
-/// Items kept from each source.
 const PER_SOURCE: usize = 6;
-/// A release's notes, cut beyond this many characters.
 const MAX_NOTES: usize = 20_000;
 
-/// Fetches every source at once; never fails as a whole.
 pub async fn fetch() -> News {
     let Some(http) = crate::http::client("news") else {
         return News { items: vec![], failed: vec![NewsSource::Roalt, NewsSource::Devforum, NewsSource::Newsroom] };
@@ -36,16 +26,13 @@ pub async fn fetch() -> News {
         }
     };
     take(NewsSource::Roalt, releases.as_deref().and_then(parse_releases));
-    // One of the two DevForum categories is enough to show the DevForum.
     let forum: Vec<_> = [announcements, notes].iter().flatten().filter_map(|b| parse_devforum(b)).flatten().collect();
     take(NewsSource::Devforum, (!forum.is_empty()).then_some(forum));
     take(NewsSource::Newsroom, newsroom.as_deref().map(parse_newsroom).filter(|l| !l.is_empty()));
-    // RFC 3339 and `YYYY-MM` sort together as text; a month-only item goes before that month's days.
     items.sort_by(|a, b| b.published.cmp(&a.published));
     News { items, failed }
 }
 
-/// The sponsor and the supporters' names, kept on RoALT's site so they change without a release.
 const EXTRAS: &str = "https://roalt.dev/app.json";
 const MAX_EXTRAS: usize = 10_000;
 const MAX_SPONSOR_NAME: usize = 40;
@@ -53,21 +40,17 @@ const MAX_SPONSOR_TEXT: usize = 140;
 const MAX_SUPPORTERS: usize = 200;
 const MAX_SUPPORTER_NAME: usize = 32;
 
-/// The sponsor and supporters as roalt.dev lists them; empty when it can't be read. Only the
-/// request itself is sent (no id, nothing about this PC).
 pub async fn extras() -> Extras {
     let Some(http) = crate::http::client("extras") else { return Extras::default() };
+    crate::http::note(EXTRAS, Feature::Extras);
     crate::http::text("extras", http.get(EXTRAS).send().await, MAX_EXTRAS).await.map(|b| parse_extras(&b)).unwrap_or_default()
 }
 
-/// One line of at most `max` characters: control characters dropped, white space runs made one space.
 fn line(s: &str, max: usize) -> String {
     let plain: String = s.chars().filter(|c| !c.is_control() || c.is_whitespace()).collect();
     plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
 }
 
-/// `app.json` (pure): `{"sponsor": {"name", "text"} | null, "supporters": [names]}`. Each part that
-/// doesn't read so is left out; text is cut to its limit, never trusted as markup or as a link.
 fn parse_extras(body: &str) -> Extras {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body).inspect_err(|e| log::info!("extras: unreadable: {e}")) else {
         return Extras::default();
@@ -79,12 +62,29 @@ fn parse_extras(body: &str) -> Extras {
         .and_then(|l| l.as_array())
         .map(|l| l.iter().filter_map(|n| n.as_str()).map(|n| line(n, MAX_SUPPORTER_NAME)).filter(|n| !n.is_empty()).take(MAX_SUPPORTERS).collect())
         .unwrap_or_default();
-    Extras { sponsor, supporters }
+    let stances = v
+        .get("stances")
+        .and_then(|o| o.as_object())
+        .map(|o| o.iter().filter(|(k, _)| STANCE_KEYS.contains(&k.as_str())).filter_map(|(k, s)| Some((k.clone(), stance(s)?))).collect())
+        .unwrap_or_default();
+    Extras { sponsor, supporters, stances }
 }
 
-/// The body of a 2xx answer, at most `MAX_BODY` bytes, as UTF-8; None (logged) otherwise.
+const STANCE_KEYS: [&str; 6] = ["multi", "antiAfk", "customFlags", "bandwidth", "remoteInput", "mods"];
+const STANCE_HOSTS: [&str; 4] = ["www.roblox.com", "devforum.roblox.com", "en.help.roblox.com", "learn.microsoft.com"];
+
+fn stance(v: &serde_json::Value) -> Option<Stance> {
+    let level = serde_json::from_value(v.get("level")?.clone()).ok()?;
+    let text = |k: &str| v.get(k).and_then(|s| s.as_str());
+    let url = text("url").and_then(|u| reqwest::Url::parse(u).ok()).filter(|u| crate::self_update::allowed(u, &STANCE_HOSTS)).map(String::from);
+    let date = |d: &&str| d.len() == 10 && d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    let changed = text("changed").filter(date).map(str::to_owned);
+    Some(Stance { level, url, changed })
+}
+
 async fn get(http: &reqwest::Client, url: &str) -> Option<String> {
     let host = url.split('/').nth(2).unwrap_or(url);
+    crate::http::note(url, Feature::News);
     crate::http::text(&format!("news: {host}"), http.get(url).send().await, MAX_BODY).await
 }
 
@@ -100,13 +100,11 @@ struct Release {
     prerelease: bool,
 }
 
-/// `x.y.z`, digits and dots only.
 fn plain_version(v: &str) -> bool {
     let parts: Vec<_> = v.split('.').collect();
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Published releases with a `vX.Y.Z` tag, newest first as GitHub lists them. None when unreadable.
 fn parse_releases(body: &str) -> Option<Vec<NewsItem>> {
     let list: Vec<Release> = serde_json::from_str(body).inspect_err(|e| log::info!("news: GitHub's answer unreadable: {e}")).ok()?;
     Some(
@@ -117,7 +115,6 @@ fn parse_releases(body: &str) -> Option<Vec<NewsItem>> {
                 Some(NewsItem {
                     id: format!("roalt:{version}"),
                     source: NewsSource::Roalt,
-                    // By the tag, as the update offer names it (a release's name can differ: v0.9.2 is "RoALT 0.9.1a").
                     title: format!("RoALT {version}"),
                     summary: r.body.unwrap_or_default().chars().take(MAX_NOTES).collect(),
                     url: format!("https://github.com/inspectsoftware/RoALT/releases/tag/v{version}"),
@@ -154,11 +151,10 @@ fn plain_slug(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// A category's newest topics, without its "About the … category" post. None when unreadable.
 fn parse_devforum(body: &str) -> Option<Vec<NewsItem>> {
     let c: Category = serde_json::from_str(body).inspect_err(|e| log::info!("news: DevForum's answer unreadable: {e}")).ok()?;
     let mut topics: Vec<_> = c.topic_list.topics.into_iter().filter(|t| !t.slug.starts_with("about-the-")).collect();
-    // Listed by last reply; News goes by when each was posted.
+    // The DevForum lists topics by last reply.
     topics.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Some(
         topics
@@ -177,8 +173,6 @@ fn parse_devforum(body: &str) -> Option<Vec<NewsItem>> {
     )
 }
 
-/// The newsroom page's article cards, in page order: `<a href="/newsroom/YYYY/MM/slug" …>` holding
-/// an `<h3>` title. Cards that don't read so are skipped; an empty list means the page changed.
 fn parse_newsroom(html: &str) -> Vec<NewsItem> {
     const OPEN: &str = "<a href=\"/newsroom/";
     let mut out: Vec<NewsItem> = Vec::new();
@@ -195,7 +189,6 @@ fn parse_newsroom(html: &str) -> Vec<NewsItem> {
         }
         let title = card.find("<h3").and_then(|h| {
             let s = &card[h..];
-            // `get`: a card like `<h3</h3>` has its `>` after the `</h3>`.
             Some(text(s.get(s.find('>')? + 1..s.find("</h3>")?)?))
         });
         let Some(title) = title.filter(|t| !t.is_empty()) else { continue };
@@ -219,7 +212,6 @@ fn parse_newsroom(html: &str) -> Vec<NewsItem> {
     out
 }
 
-/// HTML to plain text: tags dropped, the common entities decoded, runs of white space made one space.
 fn text(html: &str) -> String {
     let mut plain = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -284,6 +276,7 @@ fn entity(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::StanceLevel;
 
     #[test]
     fn releases() {
@@ -369,8 +362,26 @@ mod tests {
         assert!(e.supporters.iter().all(|n| n.len() == MAX_SUPPORTER_NAME));
     }
 
-    /// Against the real sites (the newsroom is read from its page, which can change):
-    /// `cargo test news::tests::live -- --ignored --nocapture`.
+    #[test]
+    fn extras_read_stances() {
+        let e = parse_extras(
+            r#"{"stances":{
+                "multi":{"level":"yourCall","url":"https://devforum.roblox.com/t/x/1","changed":"2026-12-01"},
+                "mods":{"level":"allowed","url":"http://devforum.roblox.com/t/x/1","changed":"2026-12-1"},
+                "antiAfk":{"level":"tolerated","url":"https://evil.example/x"},
+                "bandwidth":{"level":"banned"},
+                "customFlags":{"url":"https://github.com/x"},
+                "other":{"level":"allowed"}
+            }}"#,
+        );
+        let s = |l, u: Option<&str>, c: Option<&str>| Stance { level: l, url: u.map(Into::into), changed: c.map(Into::into) };
+        assert_eq!(e.stances.get("multi"), Some(&s(StanceLevel::YourCall, Some("https://devforum.roblox.com/t/x/1"), Some("2026-12-01"))));
+        assert_eq!(e.stances.get("mods"), Some(&s(StanceLevel::Allowed, None, None)), "not https, not a full date");
+        assert_eq!(e.stances.get("antiAfk"), Some(&s(StanceLevel::Tolerated, None, None)), "a host off the list");
+        assert_eq!(e.stances.keys().collect::<Vec<_>>(), ["antiAfk", "mods", "multi"], "unknown levels and keys, and no level, are dropped");
+        assert!(parse_extras(r#"{"supporters":["nova"]}"#).stances.is_empty());
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live() {

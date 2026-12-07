@@ -1,10 +1,3 @@
-//! Performance profiles: the performance settings as a small JSON file (or the share code the UI
-//! makes of it), to pass a working setup to another PC. Only performance settings travel, never
-//! launch arguments, hotkeys, the webhook, the vault or anything per account. Bandwidth isn't one
-//! either: applying it asks for admin rights. An import is checked with the same rules as Settings
-//! (`commands::apply_performance`) and saved through `settings_set` once the user has seen what
-//! changes. `suggest` makes such profiles for this PC from a benchmark of its running clients.
-
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -13,13 +6,10 @@ use crate::model::{Adaptive, Limits, MemThrottle, Msaa, RenderFlags, Settings, S
 
 const FORMAT: &str = "roalt-performance";
 const VERSION: u32 = 1;
-/// A profile is a few hundred bytes; anything bigger isn't one.
 pub const MAX_BYTES: usize = 64 * 1024;
-/// The Dashboard's preview frame rates, 0 for Off (`src/features/dashboard/previewFps.ts`).
 const PREVIEW_FPS: [u32; 6] = [0, 1, 5, 15, 30, 60];
 
-/// The settings a profile carries; None: not in it (left as it is).
-#[derive(Serialize, Deserialize, TS, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, TS, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export)]
 pub struct Profile {
@@ -68,13 +58,11 @@ pub struct Profile {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adaptive: Option<Adaptive>,
-    /// The Dashboard's preview frame rate (this PC's UI keeps it, not the settings).
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_fps: Option<u32>,
 }
 
-/// The file.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct File {
@@ -90,7 +78,6 @@ fn not_a_profile() -> AppError {
     AppError::Invalid(tr!("This isn't a RoALT performance profile."))
 }
 
-/// The profile of `v` (pure): every performance setting, plus the preview rate.
 pub fn of(v: &Settings, preview_fps: Option<u32>, now_ms: i64) -> String {
     let settings = Profile {
         fps_cap: Some(v.fps_cap),
@@ -114,13 +101,12 @@ pub fn of(v: &Settings, preview_fps: Option<u32>, now_ms: i64) -> String {
     serde_json::to_string_pretty(&file).expect("plain data serializes")
 }
 
-/// Which cores are this PC's business: a mask from another one could pin clients to a single core.
 fn without_cores(mut a: Adaptive) -> Adaptive {
     a.background.affinity = None;
     a
 }
 
-fn patch_of(p: &Profile) -> SettingsPatch {
+pub(crate) fn patch_of(p: &Profile) -> SettingsPatch {
     SettingsPatch {
         fps_cap: p.fps_cap,
         low_graphics: p.low_graphics,
@@ -141,13 +127,10 @@ fn patch_of(p: &Profile) -> SettingsPatch {
     }
 }
 
-/// What of `p` one account can have of its own. The rest is shared by every client: a share of the
-/// cores, one memory threshold and default trim, the UI's preview rate.
 pub fn per_client(p: Profile) -> Profile {
     Profile { mem_throttle: None, trim_every_min: None, auto_spread: None, fair_cap: None, preview_fps: None, ..p }
 }
 
-/// `v` as the clients of an account with the profile `p` get it (pure): `per_client` of `p` over it.
 pub fn overlay<'a>(v: &'a Settings, p: Option<&Profile>) -> std::borrow::Cow<'a, Settings> {
     let Some(p) = p else { return std::borrow::Cow::Borrowed(v) };
     let mut v = v.clone();
@@ -158,8 +141,13 @@ pub fn overlay<'a>(v: &'a Settings, p: Option<&Profile>) -> std::borrow::Cow<'a,
     std::borrow::Cow::Owned(v)
 }
 
-/// The profile in `text`, checked against the rules Settings applies to `current` (pure; nothing is
-/// saved). Unknown keys are ignored; a preview rate the Dashboard doesn't offer is dropped.
+pub fn layered<'a>(v: &'a Settings, rule: Option<&Profile>, own: Option<&Profile>) -> std::borrow::Cow<'a, Settings> {
+    match overlay(v, rule) {
+        std::borrow::Cow::Borrowed(v) => overlay(v, own),
+        std::borrow::Cow::Owned(r) => std::borrow::Cow::Owned(overlay(&r, own).into_owned()),
+    }
+}
+
 pub fn parse(text: &str, current: &Settings) -> Result<Profile> {
     if text.len() > MAX_BYTES {
         return Err(not_a_profile());
@@ -178,7 +166,6 @@ pub fn parse(text: &str, current: &Settings) -> Result<Profile> {
     Ok(p)
 }
 
-/// `current` with `p` applied, checked as Settings checks it (pure); mute too, which `settings_set` sets.
 fn applied(p: &Profile, current: &Settings) -> Result<Settings> {
     let mut v = current.clone();
     crate::commands::apply_performance(&mut v, &patch_of(p))?;
@@ -188,44 +175,27 @@ fn applied(p: &Profile, current: &Settings) -> Result<Settings> {
     Ok(v)
 }
 
-/// `p` passes the rules Settings applies to `current` (pure).
 pub fn check(p: &Profile, current: &Settings) -> Result<()> {
     applied(p, current).map(drop)
 }
 
-// ---------- "For this PC": what the clients in a game use, and what to turn on ----------
-
-// shortcut: every threshold below is a guess, unmeasured (like `limits::BUDGET`); tune from real benchmarks.
-/// Projected share of RAM or CPU under which the PC has plenty of room, then under which it is
-/// tight (Home's verdict cut-offs); from there on it is over the limit.
 const LIGHT_BELOW: f64 = 0.60;
 const TIGHT_BELOW: f64 = 0.85;
-/// The FPS caps, lightest first: plenty of room (2 clients at most, then more), tight, over.
 const FPS_STEPS: [u32; 4] = [60, 30, 20, 10];
-/// The clients' summed GPU use (percent) from which the FPS cap goes a step lower, and from which
-/// lowest graphics is worth it even with room.
 const GPU_BUSY: f64 = 80.0;
 const GPU_LOW_GRAPHICS: f64 = 50.0;
-/// When tight, minimize clients on launch from this many, mute them from this many.
 const MINIMIZE_FROM: u32 = 4;
 const MUTE_FROM: u32 = 3;
-/// The tiny size when over the limit.
 const TINY: (u32, u32) = (240, 180);
-/// The adaptive manager's background CPU cap (percent), tight and over.
 const BG_CAP: (u8, u8) = (25, 10);
 const THROTTLE_CAP: u8 = 10;
-/// The memory throttle's and restart's limits: peak private memory times these, the restart at
-/// least `RESTART_MIN_MB`.
 const THROTTLE_X: f64 = 1.5;
 const RESTART_X: f64 = 2.0;
 const RESTART_MIN_MB: f64 = 2048.0;
-/// With a restart limit on, the throttle at most this share of it.
 const THROTTLE_UNDER_RESTART: f64 = 0.75;
-/// A crash or hang after this long counts as a long run; this many in a week suggest a memory restart.
 pub const LONG_RUN_MS: i64 = 2 * 3_600_000;
 const LONG_CRASHES: u32 = 2;
 
-/// How the projected load fits the PC.
 #[derive(Serialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -235,49 +205,37 @@ pub enum Tier {
     Over,
 }
 
-/// Whether Windows holds clients to a CPU cap here (`Limiter::uncapped`).
 #[derive(Serialize, TS, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum Caps {
     Works,
     Refused,
-    /// No cap was tried yet; taken as working.
     #[default]
     Unknown,
 }
 
-/// What the benchmark measured (`commands::performance_benchmark`).
 #[derive(Serialize, TS, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Bench {
     pub cores: u32,
     pub ram_mb: f64,
-    /// Clients in a game, and how many of them run in the background (not played, not in front).
     pub clients: u32,
     pub background: u32,
-    /// A client in a game: mean private working set and the highest private bytes, MB.
     pub per_mb: f64,
     pub peak_private_mb: f64,
-    /// A background client's mean CPU, in cores (all in-game clients' when none is in the background).
     pub per_cores: f64,
-    /// The free clients' (played, in front) summed CPU, in cores; 0 when none is in the background.
     pub free_cores: f64,
-    /// A background client had a CPU cap while measured, so `per_cores` reads low.
     pub under_limits: bool,
-    /// What everything but the clients uses: MB, cores.
     pub other_mb: f64,
     pub other_cores: f64,
-    /// The clients' summed busiest-engine GPU use at its highest, percent (rough); None: Windows didn't say.
     pub gpu_peak: Option<f64>,
     pub caps: Caps,
-    /// In the last 7 days: RoALT's memory restarts, crashes and hangs after a long run (`LONG_RUN_MS`).
     pub mem_restarts: u32,
     pub long_crashes: u32,
 }
 
-/// What a suggestion turns on; the UI words it, from `params`.
 #[derive(Serialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -297,58 +255,48 @@ pub enum SuggestionId {
     PreviewFps,
 }
 
-/// One thing to turn on, as the profile fragment that does it.
 #[derive(Serialize, TS, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Suggestion {
     pub id: SuggestionId,
-    /// The numbers its reason needs (see `suggest`).
     pub params: std::collections::BTreeMap<String, f64>,
     pub profile: Profile,
 }
 
-/// The projection for `n` clients like the measured ones, and what to turn on for it.
 #[derive(Serialize, TS, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Advice {
     pub n: u32,
     pub tier: Tier,
-    /// Projected share of the RAM and of the CPU (1: all of it).
     pub ram_ratio: f64,
     pub cpu_ratio: f64,
-    /// How many such clients stay under 85 % (`TIGHT_BELOW`) of both; None: nothing to go by.
     pub room: Option<u32>,
     pub suggestions: Vec<Suggestion>,
 }
 
-/// What `performance_benchmark` answers.
 #[derive(Serialize, TS, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Benchmark {
     pub bench: Bench,
     pub advice: Advice,
+    pub saved: Option<String>,
 }
 
-/// One round of the benchmark.
 pub struct Round {
-    /// The clients in a game; true: in the background.
     pub games: Vec<(crate::model::ClientMetrics, bool)>,
-    /// Private working set (MB) and CPU (percent of the PC) of every client, in a game or not.
     pub clients_mb: f64,
     pub clients_cpu: f64,
     pub system: crate::model::SystemUsage,
 }
 
-/// What `rounds` measured on a PC with `cores` (pure); the rest of `Bench` is the caller's.
 pub fn measured(rounds: &[Round], cores: u32) -> Bench {
     let cores = cores.max(1);
     let mean = |v: Vec<f64>| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
     let games = || rounds.iter().flat_map(|r| &r.games);
     let background: Vec<f64> = games().filter(|g| g.1).filter_map(|g| g.0.cpu_pct).collect();
-    // With no background client, per_cores already averages the free ones.
     let free = if background.is_empty() { 0.0 } else { mean(rounds.iter().map(|r| r.games.iter().filter(|g| !g.1).filter_map(|g| g.0.cpu_pct).sum()).collect()) };
     let cpu = if background.is_empty() { games().filter_map(|g| g.0.cpu_pct).collect() } else { background };
     let last = rounds.last();
@@ -372,21 +320,15 @@ pub fn measured(rounds: &[Round], cores: u32) -> Bench {
     }
 }
 
-/// How many clients of `per` each fit under 85 % (`TIGHT_BELOW`) of `all` next to `other`, plus
-/// `fixed` already counted (pure); `per` must be above 0.
 fn fit(all: f64, other: f64, per: f64, fixed: u32) -> u32 {
     (((TIGHT_BELOW * all - other) / per).floor() + f64::from(fixed)).max(0.0) as u32
 }
 
-// shortcut: guessed per-client costs, unmeasured and game-dependent; tune from real benchmarks of each preset.
-/// What one client costs under each preset, by specs alone (no client measured): MB, cores.
 const PER_CLIENT_MAX_ALTS: (f64, f64) = (600.0, 0.10);
 const PER_CLIENT_BALANCED: (f64, f64) = (900.0, 0.30);
 const PER_CLIENT_DEFAULTS: (f64, f64) = (1400.0, 0.90);
-/// Dedicated video memory under which a GPU counts as integrated (it shares the RAM).
 const INTEGRATED_BELOW_MB: f64 = 512.0;
 
-/// About how many clients fit under each preset (`presets.ts`).
 #[derive(Serialize, TS, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -396,54 +338,77 @@ pub struct PresetRooms {
     pub defaults: u32,
 }
 
-/// This PC as read without any client running (`commands::performance_specs`).
 #[derive(Serialize, TS, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Specs {
-    /// The processor's name; empty when Windows didn't say.
     pub cpu: String,
     pub threads: u32,
     pub ram_mb: f64,
-    /// The graphics card with the most video memory, and that memory; None: none found.
     pub gpu: Option<String>,
     pub vram_mb: f64,
     pub integrated: bool,
     pub rooms: PresetRooms,
+    pub measured: Vec<String>,
 }
 
-/// About how many clients fit under each preset, by the guessed costs (pure). `other_*`: what
-/// everything but the clients uses now.
-pub fn spec_rooms(ram_mb: f64, other_mb: f64, cores: u32, other_cores: f64) -> PresetRooms {
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Measured {
+    pub per_mb: f64,
+    pub per_cores: f64,
+    pub at: i64,
+    pub ram_mb: f64,
+    pub cores: u32,
+}
+
+pub type MeasuredRooms = std::collections::BTreeMap<String, Measured>;
+
+pub const PRESET_IDS: [&str; 3] = ["maxAlts", "balanced", "defaults"];
+
+pub fn worth_saving(b: &Bench) -> bool {
+    b.clients >= 2 && b.per_mb > 0.0 && b.per_cores > 0.0
+}
+
+fn fits_pc(m: &Measured, ram_mb: f64, cores: u32) -> bool {
+    m.cores == cores && (m.ram_mb - ram_mb).abs() <= 0.02 * ram_mb && m.per_mb > 0.0 && m.per_cores > 0.0
+}
+
+pub fn spec_rooms(ram_mb: f64, other_mb: f64, cores: u32, other_cores: f64, measured: &MeasuredRooms) -> (PresetRooms, Vec<String>) {
+    let threads = cores;
     let cores = f64::from(cores.max(1));
-    let room = |(mb, per_cores): (f64, f64)| fit(ram_mb, other_mb, mb, 0).min(fit(cores, other_cores, per_cores, 0));
-    PresetRooms { max_alts: room(PER_CLIENT_MAX_ALTS), balanced: room(PER_CLIENT_BALANCED), defaults: room(PER_CLIENT_DEFAULTS) }
+    let mut used = Vec::new();
+    let mut room = |id: &str, guess: (f64, f64)| {
+        let (mb, per_cores) = match measured.get(id).filter(|m| fits_pc(m, ram_mb, threads)) {
+            Some(m) => {
+                used.push(id.to_owned());
+                (m.per_mb, m.per_cores)
+            }
+            None => guess,
+        };
+        fit(ram_mb, other_mb, mb, 0).min(fit(cores, other_cores, per_cores, 0))
+    };
+    let rooms = PresetRooms {
+        max_alts: room(PRESET_IDS[0], PER_CLIENT_MAX_ALTS),
+        balanced: room(PRESET_IDS[1], PER_CLIENT_BALANCED),
+        defaults: room(PRESET_IDS[2], PER_CLIENT_DEFAULTS),
+    };
+    (rooms, used)
 }
 
-/// Whether `vram_mb` of dedicated video memory means an integrated GPU (pure).
 pub fn integrated(vram_mb: f64) -> bool {
     vram_mb < INTEGRATED_BELOW_MB
 }
 
-/// `mb` rounded up to 256 MB, within the memory limits' 512..=65 536.
 fn mem_limit(mb: f64) -> u32 {
     ((mb / 256.0).ceil() * 256.0).clamp(512.0, 65_536.0) as u32
 }
 
-/// The projection of `target` clients (default: as many as `b` measured) and what `v` could turn on
-/// for it (pure). Only adds: a suggestion is there only when it makes `v` lighter, never looser.
-/// Params: fpsCap fps (gpu: when the GPU lowered it); lowGraphics gpu (when the GPU is why);
-/// minimize/mute n; tiny width, height; autoSpread n, cores; fairCap cap (percent each), n;
-/// adaptive cap (none: efficiency mode only); trimEveryMin min; memThrottle mb, peak; memRestart mb
-/// (crashes: when long runs crashed); previewFps fps (the UI drops it when its own rate is lower).
 pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
     use crate::instances::limits::{fair_cap, spread};
     let n = target.unwrap_or(b.clients).max(1);
     let (nf, cores) = (f64::from(n), f64::from(b.cores.max(1)));
-    // The free clients stay as they are (played, full quality); the rest are like the background ones.
     let free = if b.free_cores > 0.0 { b.clients.saturating_sub(b.background) } else { 0 };
     let ram_ratio = (nf * b.per_mb + b.other_mb) / b.ram_mb.max(1.0);
-    // Fewer clients than the free ones measured: only the kept free clients' share counts.
     let kept = free.min(n);
     let free_share = if free > 0 { b.free_cores * f64::from(kept) / f64::from(free) } else { 0.0 };
     let cpu_ratio = (free_share + f64::from(n - kept) * b.per_cores + b.other_cores) / cores;
@@ -492,7 +457,6 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
     if over || (busy && n >= MINIMIZE_FROM) {
         add(SuggestionId::MinimizeOnLaunch, &[("n", nf)], Profile { minimize_on_launch: Some(true), ..Profile::default() });
     }
-    // A window layout replaces tiny on launch.
     if over && v.window_layout == WindowLayout::Off {
         let (w, h) = (v.micro_width.min(TINY.0), v.micro_height.min(TINY.1));
         let p = Profile { tiny_on_launch: Some(true), micro_width: Some(w), micro_height: Some(h), ..Profile::default() };
@@ -501,7 +465,6 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
     if busy && n >= MUTE_FROM {
         add(SuggestionId::MuteOnLaunch, &[("n", nf)], Profile { mute_on_launch: Some(true), ..Profile::default() });
     }
-    // Pinning is what a client whose cap fails has left (`limits::plan`).
     if n >= 2 && (spread(0, n, b.cores).is_some() || b.caps == Caps::Refused) {
         add(SuggestionId::AutoSpread, &[("n", nf), ("cores", cores)], Profile { auto_spread: Some(true), ..Profile::default() });
     }
@@ -512,7 +475,6 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
         let bg = v.adaptive.background;
         let cap = if over { BG_CAP.1 } else { BG_CAP.0 };
         let cpu_cap = match b.caps {
-            // A cap Windows refuses does nothing: efficiency mode only.
             Caps::Refused => bg.cpu_cap.filter(|_| v.adaptive.enabled),
             _ => Some(bg.cpu_cap.map_or(cap, |c| c.min(cap))),
         };
@@ -520,7 +482,6 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
         let params: &[(&str, f64)] = if b.caps == Caps::Refused { &[] } else { &[("cap", f64::from(cpu_cap.unwrap_or(cap)))] };
         add(SuggestionId::Adaptive, params, Profile { adaptive: Some(a), ..Profile::default() });
     }
-    // Memory restarts already firing say memory runs out: trim and throttle sooner.
     let ram_tight = ram_ratio >= TIGHT_BELOW || b.mem_restarts > 0;
     let trim = if ram_tight { Some(15) } else if ram_ratio >= LIGHT_BELOW { Some(30) } else { None };
     if let Some(t) = trim {
@@ -528,10 +489,8 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
         add(SuggestionId::TrimEveryMin, &[("min", f64::from(t))], Profile { trim_every_min: Some(t), ..Profile::default() });
     }
     let mut throttle = v.mem_throttle.mb;
-    // The throttle holds by a CPU cap, so it does nothing where caps are refused.
     if ram_tight && v.mem_throttle.mb == 0 && b.caps != Caps::Refused {
         let mut mb = mem_limit(b.peak_private_mb * THROTTLE_X);
-        // Under a restart limit that's on, or the restart fires first and the throttle never holds.
         if v.mem_restart_mb > 0 {
             mb = mb.min(((f64::from(v.mem_restart_mb) * THROTTLE_UNDER_RESTART / 256.0).floor() * 256.0) as u32);
         }
@@ -541,7 +500,6 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
             add(SuggestionId::MemThrottle, &[("mb", f64::from(mb)), ("peak", b.peak_private_mb)], Profile { mem_throttle: Some(t), ..Profile::default() });
         }
     }
-    // A restart disconnects the client: only past all the RAM, or after long runs crashed.
     let crashed = b.long_crashes >= LONG_CRASHES;
     if (ram_ratio >= 1.0 || crashed) && v.mem_restart_mb == 0 {
         let mb = mem_limit((b.peak_private_mb * RESTART_X).max(RESTART_MIN_MB).max(f64::from(throttle) + 512.0));
@@ -549,16 +507,156 @@ pub fn suggest(b: &Bench, v: &Settings, target: Option<u32>) -> Advice {
         add(SuggestionId::MemRestart, &[&[("mb", f64::from(mb))], why].concat(), Profile { mem_restart_mb: Some(mb), ..Profile::default() });
     }
     if busy {
-        // Over its limits: Off (a still picture now and then), live pictures cost the GPU a copy of each window.
         let fps = if over { 0 } else { 5 };
         add(SuggestionId::PreviewFps, &[("fps", f64::from(fps))], Profile { preview_fps: Some(fps), ..Profile::default() });
     }
     Advice { n, tier, ram_ratio, cpu_ratio, room, suggestions: out }
 }
 
+const ADMIT_BELOW: f64 = 0.90;
+const FALLBACK_CLIENT_MB: f64 = 1500.0;
+
+pub fn client_cost(private_mb: &[f64]) -> f64 {
+    if private_mb.is_empty() { FALLBACK_CLIENT_MB } else { private_mb.iter().sum::<f64>() / private_mb.len() as f64 }
+}
+
+pub fn room_for_one(p: &crate::instances::metrics::Pressure, cost_mb: f64) -> bool {
+    let (commit, limit, avail) = (p.commit_mb as f64, p.limit_mb as f64, p.avail_mb as f64);
+    !(limit > 0.0 && commit + cost_mb > ADMIT_BELOW * limit && avail < cost_mb)
+}
+
+const INSIGHT_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
+const GAME_KICK: u32 = 267;
+const KICKS_FOR_INSIGHT: usize = 2;
+const MEM_RESTARTS_FOR_INSIGHT: usize = 3;
+
+#[derive(Serialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum InsightId {
+    IdleKick,
+    GroupMemory,
+}
+
+#[derive(Serialize, TS, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Insight {
+    pub id: InsightId,
+    pub key: String,
+    pub params: std::collections::BTreeMap<String, f64>,
+    pub place_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub anti_afk: Option<crate::model::AntiAfk>,
+    pub profile: Option<Profile>,
+    pub account_ids: Vec<i64>,
+}
+
+fn lighter_fix(v: &Settings) -> Profile {
+    let render_flags = RenderFlags { texture: TextureQuality::Lowest, ..v.render_flags };
+    Profile { low_graphics: Some(true), lighter_rendering: Some(true), render_flags: Some(render_flags), ..Profile::default() }
+}
+
+fn has_fix(own: Option<&Profile>, v: &Settings) -> bool {
+    own.and_then(|p| p.low_graphics).unwrap_or(v.low_graphics)
+        && own.and_then(|p| p.lighter_rendering).unwrap_or(v.lighter_rendering)
+        && own.and_then(|p| p.render_flags).unwrap_or(v.render_flags).texture == TextureQuality::Lowest
+}
+
+pub fn insights(crashes: &[crate::model::Crash], accounts: &[(i64, Vec<i64>, Option<Profile>)], v: &Settings, now: i64, dismissed: &[String]) -> Vec<Insight> {
+    use std::collections::BTreeMap;
+    let recent: Vec<_> = crashes.iter().filter(|c| c.at >= now - INSIGHT_WINDOW_MS).collect();
+    let mut out = Vec::new();
+
+    let mut kicks: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for c in &recent {
+        if let Some(place) = c.place_id
+            && c.reason.as_deref().and_then(crate::instances::reasons::code_of) == Some(GAME_KICK)
+        {
+            kicks.entry(place).or_default().push(c.uptime_ms);
+        }
+    }
+    for (place, mut ups) in kicks.into_iter().filter(|(_, u)| u.len() >= KICKS_FOR_INSIGHT) {
+        ups.sort_unstable();
+        let mid = ups.len() / 2;
+        let median_ms = if ups.len() % 2 == 0 { (ups[mid - 1] + ups[mid]) as f64 / 2.0 } else { ups[mid] as f64 };
+        let minutes = median_ms / 60_000.0;
+        let a = v.anti_afk;
+        if a.enabled && f64::from(a.interval_min) < minutes {
+            continue;
+        }
+        let interval_min = (minutes - 2.0).round().clamp(1.0, 19.0) as u32;
+        let fix = crate::model::AntiAfk { enabled: true, interval_min };
+        if fix == a {
+            continue;
+        }
+        out.push(Insight {
+            id: InsightId::IdleKick,
+            key: format!("idleKick:{place}"),
+            params: BTreeMap::from([("n".to_owned(), ups.len() as f64), ("minutes".to_owned(), minutes)]),
+            place_id: Some(place),
+            group_id: None,
+            anti_afk: Some(fix),
+            profile: None,
+            account_ids: Vec::new(),
+        });
+    }
+
+    let fix = lighter_fix(v);
+    let mut groups: BTreeMap<i64, usize> = BTreeMap::new();
+    for c in recent.iter().filter(|c| c.kind == crate::model::CrashKind::Mem) {
+        for (_, ids, _) in accounts.iter().filter(|(id, _, _)| *id == c.account_id) {
+            for g in ids {
+                *groups.entry(*g).or_default() += 1;
+            }
+        }
+    }
+    for (group, n) in groups.into_iter().filter(|&(_, n)| n >= MEM_RESTARTS_FOR_INSIGHT) {
+        let members: Vec<_> = accounts.iter().filter(|(_, ids, _)| ids.contains(&group)).collect();
+        if members.iter().all(|(_, _, own)| has_fix(own.as_ref(), v)) {
+            continue;
+        }
+        out.push(Insight {
+            id: InsightId::GroupMemory,
+            key: format!("groupMem:{group}"),
+            params: BTreeMap::from([("n".to_owned(), n as f64)]),
+            place_id: None,
+            group_id: Some(group),
+            anti_afk: None,
+            profile: Some(fix.clone()),
+            account_ids: members.iter().map(|(id, _, _)| *id).collect(),
+        });
+    }
+
+    out.retain(|i| !dismissed.contains(&i.key));
+    out
+}
+
+const MAX_DISMISSED: usize = 100;
+
+pub fn dismiss(mut dismissed: Vec<String>, key: String) -> Vec<String> {
+    dismissed.retain(|k| *k != key);
+    dismissed.push(key);
+    let extra = dismissed.len().saturating_sub(MAX_DISMISSED);
+    dismissed.drain(..extra);
+    dismissed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launch_waits_only_when_commit_is_nearly_full_and_ram_is_short() {
+        use crate::instances::metrics::Pressure;
+        let p = |commit_mb, limit_mb, avail_mb| Pressure { commit_mb, limit_mb, avail_mb };
+        assert!(!room_for_one(&p(15_000, 16_000, 800), 1_500.0), "over 90% and little RAM");
+        assert!(room_for_one(&p(15_000, 16_000, 4_000), 1_500.0), "a managed page file grows into free RAM");
+        assert!(room_for_one(&p(10_000, 16_000, 800), 1_500.0), "plenty of commit");
+        assert!(room_for_one(&p(0, 0, 0), 1_500.0), "unreadable");
+        assert_eq!(client_cost(&[]), FALLBACK_CLIENT_MB);
+        assert_eq!(client_cost(&[1_000.0, 2_000.0]), 1_500.0);
+    }
 
     #[test]
     fn an_accounts_profile_goes_over_settings_except_what_clients_share() {
@@ -571,6 +669,19 @@ mod tests {
         assert_eq!(own.low_graphics, v.low_graphics, "not in the profile: as it is");
         let kept = per_client(p);
         assert_eq!((kept.fps_cap, kept.fair_cap, kept.trim_every_min), (Some(10), None, None));
+    }
+
+    #[test]
+    fn an_accounts_profile_beats_a_game_rule_which_beats_settings() {
+        let v = Settings { fps_cap: 60, fair_cap: false, trim_every_min: 30, ..Settings::default() };
+        assert!(matches!(layered(&v, None, None), std::borrow::Cow::Borrowed(_)));
+        let rule = Profile { fps_cap: Some(10), tiny_on_launch: Some(true), fair_cap: Some(true), trim_every_min: Some(5), ..Profile::default() };
+        let own = Profile { fps_cap: Some(30), ..Profile::default() };
+        let both = layered(&v, Some(&rule), Some(&own));
+        assert_eq!((both.fps_cap, both.tiny_on_launch), (30, true));
+        assert_eq!(layered(&v, Some(&rule), None).fps_cap, 10);
+        assert_eq!(layered(&v, None, Some(&own)).fps_cap, 30);
+        assert_eq!((both.fair_cap, both.trim_every_min), (false, 30), "shared by every client: the ones in Settings");
     }
 
     #[test]
@@ -626,22 +737,56 @@ mod tests {
 
     #[test]
     fn specs_fit_fewer_clients_as_presets_get_heavier() {
-        // 16 GB, 12 threads, 3 GB and 0.5 cores used by the rest.
-        let r = spec_rooms(16_384.0, 3_072.0, 12, 0.5);
-        // RAM: (0.85 * 16384 - 3072) / 600 = 18; CPU: (10.2 - 0.5) / 0.1, about 97.
+        let (r, measured) = spec_rooms(16_384.0, 3_072.0, 12, 0.5, &MeasuredRooms::new());
+        assert!(measured.is_empty());
         assert_eq!(r.max_alts, 18);
-        // RAM: 12 / CPU: 32.
         assert_eq!(r.balanced, 12);
-        // RAM: 7 / CPU: (10.2 - 0.5) / 0.9 = 10.
         assert_eq!(r.defaults, 7);
         assert!(r.max_alts >= r.balanced && r.balanced >= r.defaults);
     }
 
     #[test]
     fn specs_of_a_full_pc_fit_none() {
-        assert_eq!(spec_rooms(8_192.0, 8_000.0, 4, 0.0), PresetRooms::default());
-        assert_eq!(spec_rooms(16_384.0, 0.0, 4, 4.0), PresetRooms::default(), "the CPU is full");
-        assert_eq!(spec_rooms(0.0, 0.0, 0, 0.0), PresetRooms::default(), "nothing read");
+        let none = MeasuredRooms::new();
+        assert_eq!(spec_rooms(8_192.0, 8_000.0, 4, 0.0, &none).0, PresetRooms::default());
+        assert_eq!(spec_rooms(16_384.0, 0.0, 4, 4.0, &none).0, PresetRooms::default(), "the CPU is full");
+        assert_eq!(spec_rooms(0.0, 0.0, 0, 0.0, &none).0, PresetRooms::default(), "nothing read");
+    }
+
+    #[test]
+    fn a_measured_preset_replaces_only_its_guess_on_the_same_pc() {
+        let m = Measured { per_mb: 1_000.0, per_cores: 0.5, at: 1, ram_mb: 16_384.0, cores: 12 };
+        let rooms = MeasuredRooms::from([("maxAlts".to_owned(), m)]);
+        let (guessed, _) = spec_rooms(16_384.0, 3_072.0, 12, 0.5, &MeasuredRooms::new());
+        let (r, measured) = spec_rooms(16_384.0, 3_072.0, 12, 0.5, &rooms);
+        assert_eq!(measured, ["maxAlts"]);
+        assert_eq!(r.max_alts, 10, "RAM: (0.85 * 16384 - 3072) / 1000");
+        assert_eq!((r.balanced, r.defaults), (guessed.balanced, guessed.defaults));
+        let close = spec_rooms(16_100.0, 3_072.0, 12, 0.5, &rooms);
+        assert_eq!(close.1, ["maxAlts"], "within 2 % of the RAM");
+        for (ram, cores) in [(32_768.0, 12), (16_384.0, 16)] {
+            let (other, measured) = spec_rooms(ram, 3_072.0, cores, 0.5, &rooms);
+            assert!(measured.is_empty(), "{ram} MB, {cores} threads: another PC");
+            assert_eq!(other, spec_rooms(ram, 3_072.0, cores, 0.5, &MeasuredRooms::new()).0);
+        }
+        let zero = MeasuredRooms::from([("maxAlts".to_owned(), Measured { per_mb: 0.0, ..m })]);
+        assert!(spec_rooms(16_384.0, 3_072.0, 12, 0.5, &zero).1.is_empty());
+    }
+
+    #[test]
+    fn only_two_clients_with_costs_are_worth_saving() {
+        let b = pc(8, 16.0, 2, 1_200.0, 0.4);
+        assert!(worth_saving(&b));
+        assert!(!worth_saving(&Bench { clients: 1, ..b.clone() }));
+        assert!(!worth_saving(&Bench { per_mb: 0.0, ..b.clone() }));
+        assert!(!worth_saving(&Bench { per_cores: 0.0, ..b }));
+    }
+
+    #[test]
+    fn measured_rooms_round_trip() {
+        let rooms = MeasuredRooms::from([("balanced".to_owned(), Measured { per_mb: 900.5, per_cores: 0.25, at: 1_700_000_000_000, ram_mb: 16_302.4, cores: 8 })]);
+        let back: MeasuredRooms = serde_json::from_str(&serde_json::to_string(&rooms).unwrap()).unwrap();
+        assert_eq!(back, rooms);
     }
 
     #[test]
@@ -810,7 +955,6 @@ mod tests {
             instance_id: String::new(), pid: 1, cpu_pct: Some(cpu), memory_mb: 500.0, private_mb: 600.0,
             read_bps: None, write_bps: None, gpu_pct: None, gpu_mem_mb: None,
         };
-        // 4 cores: the played client at 50 %, 5 background at 5 %, other apps at 10 %.
         let mut games = vec![(m(50.0), false)];
         games.extend((0..5).map(|_| (m(5.0), true)));
         let round = Round { games, clients_mb: 3000.0, clients_cpu: 75.0, system: SystemUsage { cpu_pct: Some(85.0), mem_used_mb: 8000.0, mem_total_mb: 65_536.0 } };
@@ -822,11 +966,81 @@ mod tests {
 
     #[test]
     fn fewer_clients_than_played_count_only_the_kept_ones() {
-        // 2 played at 1 core each, 2 background at 0.5; projecting 1 keeps one played client.
         let b = Bench { free_cores: 2.0, background: 2, ..pc(4, 64.0, 4, 500.0, 0.5) };
         let a = suggest(&b, &Settings::default(), Some(1));
         assert!((a.cpu_ratio - (1.0 + 0.5) / 4.0).abs() < 1e-9, "{}", a.cpu_ratio);
         let a = suggest(&b, &Settings::default(), Some(3));
         assert!((a.cpu_ratio - (2.0 + 0.5 + 0.5) / 4.0).abs() < 1e-9, "{}", a.cpu_ratio);
+    }
+
+    fn crash(account_id: i64, kind: crate::model::CrashKind, at: i64, minutes: i64, reason: Option<&str>, place_id: Option<i64>) -> crate::model::Crash {
+        crate::model::Crash {
+            id: 0, instance_id: String::new(), account_id, kind, at, uptime_ms: minutes * 60_000, reason: reason.map(str::to_owned),
+            place_id, has_log: false, verdict: None, advice: None,
+        }
+    }
+
+    #[test]
+    fn two_idle_kicks_in_one_game_offer_anti_afk_under_their_median() {
+        use crate::model::{AntiAfk, CrashKind::Disconnect};
+        let now = 10 * INSIGHT_WINDOW_MS;
+        let kick = |minutes, reason| crash(1, Disconnect, now - 1000, minutes, Some(reason), Some(42));
+        let two = [kick(10, "Sending disconnect with reason: 267"), kick(12, "Disconnection Notification. Reason: 267")];
+        let v = Settings::default();
+        let got = insights(&two, &[], &v, now, &[]);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].id, got[0].key.as_str(), got[0].place_id), (InsightId::IdleKick, "idleKick:42", Some(42)));
+        assert_eq!(got[0].anti_afk, Some(AntiAfk { enabled: true, interval_min: 9 }));
+        assert_eq!((got[0].params["n"], got[0].params["minutes"]), (2.0, 11.0));
+
+        let on = Settings { anti_afk: AntiAfk { enabled: true, interval_min: 5 }, ..Settings::default() };
+        assert!(insights(&two, &[], &on, now, &[]).is_empty(), "anti-AFK already presses in time");
+        let slow = Settings { anti_afk: AntiAfk { enabled: true, interval_min: 15 }, ..Settings::default() };
+        assert_eq!(insights(&two, &[], &slow, now, &[])[0].anti_afk, Some(AntiAfk { enabled: true, interval_min: 9 }));
+        assert!(insights(&two[..1], &[], &v, now, &[]).is_empty(), "one kick");
+        let other = [kick(10, "Sending disconnect with reason: 279"), kick(12, "Sending disconnect with reason: 279")];
+        assert!(insights(&other, &[], &v, now, &[]).is_empty(), "not a game kick");
+        let old = two.clone().map(|c| crate::model::Crash { at: now - INSIGHT_WINDOW_MS - 1, ..c });
+        assert!(insights(&old, &[], &v, now, &[]).is_empty(), "older than a week");
+        assert!(insights(&two, &[], &v, now, &["idleKick:42".into()]).is_empty(), "dismissed");
+        let quick = [kick(1, "Sending disconnect with reason: 267"), kick(2, "Sending disconnect with reason: 267")];
+        assert_eq!(insights(&quick, &[], &v, now, &[])[0].anti_afk, Some(AntiAfk { enabled: true, interval_min: 1 }));
+        for c in insights(&quick, &[], &v, now, &[]).iter().chain(&got).filter_map(|i| i.anti_afk) {
+            assert!((1..=19).contains(&c.interval_min));
+        }
+    }
+
+    #[test]
+    fn three_memory_restarts_in_a_group_offer_its_accounts_the_lighter_profile() {
+        use crate::model::CrashKind::{Crash, Mem};
+        let now = 10 * INSIGHT_WINDOW_MS;
+        let v = Settings { low_graphics: false, ..Settings::default() };
+        let accounts = vec![(1, vec![7]), (2, vec![7, 8]), (3, vec![8]), (4, vec![])].into_iter().map(|(id, g)| (id, g, None)).collect::<Vec<_>>();
+        let three = [crash(1, Mem, now, 300, None, None), crash(2, Mem, now, 300, None, None), crash(1, Mem, now, 300, None, None)];
+        let got = insights(&three, &accounts, &v, now, &[]);
+        assert_eq!(got.len(), 1);
+        let i = &got[0];
+        assert_eq!((i.id, i.key.as_str(), i.group_id, i.account_ids.as_slice()), (InsightId::GroupMemory, "groupMem:7", Some(7), &[1, 2][..]));
+        assert_eq!(i.params["n"], 3.0);
+        let p = i.profile.as_ref().unwrap();
+        check(p, &v).unwrap();
+        assert_eq!((p.low_graphics, p.lighter_rendering, p.render_flags.map(|f| f.texture)), (Some(true), Some(true), Some(TextureQuality::Lowest)));
+
+        assert!(insights(&three[..2], &accounts, &v, now, &[]).is_empty(), "two");
+        let crashes = three.clone().map(|c| crate::model::Crash { kind: Crash, ..c });
+        assert!(insights(&crashes, &accounts, &v, now, &[]).is_empty(), "not memory restarts");
+        assert!(insights(&three, &accounts, &v, now, &["groupMem:7".into()]).is_empty(), "dismissed");
+        let fixed: Vec<_> = accounts.iter().map(|(id, g, _)| (*id, g.clone(), Some(p.clone()))).collect();
+        assert!(insights(&three, &fixed, &v, now, &[]).is_empty(), "already lighter");
+        assert!(insights(&three, &accounts, &Settings::default(), now, &[]).is_empty(), "Settings already lighter");
+    }
+
+    #[test]
+    fn dismissing_keeps_the_newest_hundred_once_each() {
+        let many: Vec<String> = (0..MAX_DISMISSED).map(|i| i.to_string()).collect();
+        let kept = dismiss(many, "5".into());
+        assert_eq!((kept.len(), kept.last().map(String::as_str)), (MAX_DISMISSED, Some("5")));
+        let kept = dismiss(kept, "new".into());
+        assert_eq!((kept.len(), kept[0].as_str(), kept.last().map(String::as_str)), (MAX_DISMISSED, "1", Some("new")));
     }
 }

@@ -4,7 +4,6 @@ import { Icon, type IconName } from "./Icon";
 import { Kbd } from "./Bits";
 import { menuKeys } from "./menu";
 
-/** A CSS anchor name for a trigger, and the style that names it. */
 export function useAnchor() {
   const name = `--a${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   return { name, style: { anchorName: name } as CSSProperties };
@@ -17,17 +16,13 @@ const AREA: Record<Placement, string> = {
   "above-start": "block-start span-inline-end",
 };
 
-/** A popover (menu, picker, small form) anchored to its trigger; it opens from the trigger's side.
- * The trigger: `<button popoverTarget={id} style={anchor.style}>`. In the title bar it must not be a
- * drag region, so it opts out. */
-export function Popover({ id, anchor, placement = "below-start", role, label, className = "", style, onToggle, children }: {
+export function Popover({ id, anchor, placement = "below-start", role, label, className = "", onToggle, children }: {
   id: string;
   anchor: string;
   placement?: Placement;
   role?: "menu" | "dialog" | "listbox";
   label?: string;
   className?: string;
-  style?: CSSProperties;
   onToggle?: (open: boolean) => void;
   children: ReactNode;
 }) {
@@ -38,21 +33,18 @@ export function Popover({ id, anchor, placement = "below-start", role, label, cl
       role={role}
       aria-label={label}
       className={`menu ${className}`}
-      // The title bar is left to right; what opens from it reads in the app's language.
       dir={isRtl() ? "rtl" : "ltr"}
       data-up={placement.startsWith("above") || undefined}
       data-tauri-drag-region="false"
-      style={{ positionAnchor: anchor, positionArea: AREA[placement], ...style } as CSSProperties}
+      style={{ positionAnchor: anchor, positionArea: AREA[placement] } as CSSProperties}
       onKeyDown={role === "menu" ? menuKeys : undefined}
       onToggle={(e) => {
         const open = (e as unknown as ToggleEvent).newState === "open";
-        // A menu opens on its checked item, else its first: the arrows start from there.
         const menu = e.currentTarget;
         if (open && role === "menu")
           requestAnimationFrame(() => {
             const item = menu.querySelector<HTMLElement>("[role^=menuitem][aria-checked=true]:not(:disabled)") ?? menu.querySelector<HTMLElement>(".menu-item:not(:disabled), [role^=menuitem]:not(:disabled)");
             item?.focus({ preventScroll: true });
-            // In a long menu the checked item may sit below its fold; the page itself must not scroll.
             item?.scrollIntoView({ block: "nearest" });
           });
         onToggle?.(open);
@@ -65,7 +57,6 @@ export function Popover({ id, anchor, placement = "below-start", role, label, cl
 
 const closeMenu = (e: MouseEvent<HTMLElement>) => e.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover();
 
-/** A menu item; choosing it closes its menu. */
 export function MenuItem({ icon, danger, kbd, disabled, onSelect, children }: {
   icon?: IconName;
   danger?: boolean;
@@ -93,7 +84,6 @@ export function MenuItem({ icon, danger, kbd, disabled, onSelect, children }: {
   );
 }
 
-/** An on/off item; the menu stays open so several can be set. */
 export function MenuCheckItem({ checked, disabled, onChange, children }: { checked: boolean; disabled?: boolean; onChange: (v: boolean) => void; children: ReactNode }) {
   return (
     <button type="button" role="menuitemcheckbox" aria-checked={checked} className="menu-item" disabled={disabled} onClick={() => onChange(!checked)}>
@@ -103,7 +93,6 @@ export function MenuCheckItem({ checked, disabled, onChange, children }: { check
   );
 }
 
-/** One of several (a CPU cap); picking it keeps the menu open. */
 export function MenuRadioItem({ checked, disabled, onSelect, children }: { checked: boolean; disabled?: boolean; onSelect: () => void; children: ReactNode }) {
   return (
     <button type="button" role="menuitemradio" aria-checked={checked} className="menu-item" disabled={disabled} onClick={() => !checked && onSelect()}>
@@ -116,10 +105,6 @@ export function MenuRadioItem({ checked, disabled, onSelect, children }: { check
 export const MenuSeparator = () => <div role="separator" className="menu-sep" />;
 export const MenuLabel = ({ children }: { children: ReactNode }) => <div className="menu-label">{children}</div>;
 
-/** A menu at the pointer (right-click) or at an element's corner (the Menu key). Stays inside the
- * window, focuses its first item, and gives the focus back to `at.from` when it closes, unless a click
- * took it somewhere else. With `at.beside` (the left edge of the key that opened it, `at.x` its right
- * edge) it opens beside that key, not over it. */
 export function ContextMenu({ at, label, className = "", style, ref, onClose, children }: {
   at: { x: number; y: number; from: HTMLElement; beside?: number } | null;
   label: string;
@@ -142,12 +127,11 @@ export function ContextMenu({ at, label, className = "", style, ref, onClose, ch
       el.style.left = `${Math.max(8, Math.min(at.x, innerWidth - r.width - 8))}px`;
       el.style.top = `${Math.max(8, at.y + r.height > innerHeight - 8 ? at.y - r.height : at.y)}px`;
     } else {
-      // On the side the text starts from: left of the key, or right of it right to left.
       el.style.left = `${isRtl() ? Math.min(at.x + 6, innerWidth - r.width - 4) : Math.max(4, at.beside - r.width - 6)}px`;
       el.style.top = `${Math.max(4, Math.min(at.y, innerHeight - r.height - 4))}px`;
     }
     el.querySelector<HTMLElement>("[role^=menuitem]:not(:disabled)")?.focus();
-  }, [at]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [at]);
   return (
     <div
       ref={box}

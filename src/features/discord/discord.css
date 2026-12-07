@@ -1,4 +1,3 @@
-/* Discord: one column, as wide as Settings'. */
 @layer views {
   .dc-page {
     max-width: 840px;
@@ -7,7 +6,6 @@
   .dc-head {
     margin-bottom: 24px;
   }
-  /* The lead is the summary of the page's "More about": body text, not a label. */
   .dc-lead {
     margin-top: 4px;
   }
@@ -20,7 +18,6 @@
     max-width: 64ch;
   }
 
-  /* The webhook's state, in a hint's colour; the field for a new URL under the row. */
   .dc-line {
     color: var(--fg-2);
   }
@@ -37,12 +34,10 @@
     min-height: var(--h-md);
   }
 
-  /* One event a row: two to a row, most hints wrapped onto a second line. */
   .dc-events {
     margin-top: 32px;
   }
 
-  /* The rich presence preview, shaped like Discord's activity card. */
   .dc-card {
     display: flex;
     flex-direction: column;

@@ -1,10 +1,9 @@
 import { useSyncExternalStore } from "react";
-// No relative imports (signal.ts, stored.ts): scripts/test-sounds.mjs loads this file in plain Node.
+// No relative imports: scripts/test-sounds.mjs loads this file in plain Node.
 
 export type Sound = "click" | "on" | "off" | "notification" | "success" | "error";
 type Preferences = { enabled: boolean; volume: number };
 const KEY = "roalt.sounds";
-// Off until the user opts in, so upgrades don't suddenly start clicking.
 const DEFAULT: Preferences = { enabled: false, volume: 0.35 };
 function read(): Preferences {
   try {
@@ -21,8 +20,8 @@ export function useSoundPreferences() {
 }
 export function setSoundPreferences(patch: Partial<Preferences>) {
   preferences = { ...preferences, ...patch };
-  try { localStorage.setItem(KEY, JSON.stringify(preferences)); } catch { /* Session-only if storage is unavailable. */ }
-  if (!preferences.enabled || !preferences.volume) active.forEach((node) => { try { node.stop(); } catch { /* Already ended. */ } });
+  try { localStorage.setItem(KEY, JSON.stringify(preferences)); } catch {}
+  if (!preferences.enabled || !preferences.volume) active.forEach((node) => { try { node.stop(); } catch {} });
   subscribers.forEach((f) => f());
 }
 let context: AudioContext | null = null;
@@ -31,7 +30,7 @@ let installed = false;
 let lastControl = -Infinity;
 let lastNotice = -Infinity;
 let idle: ReturnType<typeof setTimeout> | undefined;
-// A running context renders silence all session: suspend it 30 s after the last input or sound.
+// A running AudioContext renders silence all session: suspend it 30 s after the last input or sound.
 // Not sooner: suspending closes the output stream, and reopening it delays or clips the next sound.
 function rest() {
   clearTimeout(idle);
@@ -44,10 +43,9 @@ function unlock() {
   try {
     context ??= new AudioContext();
     if (context.state === "suspended") void context.resume().catch(() => {});
-  } catch { /* Audio must never interrupt an action. */ }
+  } catch {}
   rest();
 }
-/** Short locally synthesized sounds; no network or audio assets. */
 export function playSound(sound: Sound) {
   if (!preferences.enabled || preferences.volume === 0 || document.hidden || !context) return;
   if (context.state === "suspended") {
@@ -59,8 +57,7 @@ export function playSound(sound: Sound) {
   const stamp = performance.now();
   if (stamp - (notice ? lastNotice : lastControl) < (notice ? 1000 : 35)) return;
   if (notice) lastNotice = stamp; else lastControl = stamp;
-  // Let a notification replace the click that immediately preceded it.
-  if (notice && stamp - lastControl < 120) active.forEach((node) => { try { node.stop(); } catch { /* Already ended. */ } });
+  if (notice && stamp - lastControl < 120) active.forEach((node) => { try { node.stop(); } catch {} });
   const ctx = context;
   const note = (from: number, to: number, duration: number, delay = 0) => {
     const oscillator = ctx.createOscillator();
@@ -86,7 +83,7 @@ export function playSound(sound: Sound) {
     else if (sound === "notification") { note(740, 740, 0.08); note(620, 620, 0.12, 0.09); }
     else if (sound === "success") { note(660, 660, 0.07); note(880, 880, 0.10, 0.08); }
     else { note(240, 210, 0.09); note(190, 170, 0.12, 0.10); }
-  } catch { /* An unavailable audio device doesn't affect the UI. */ }
+  } catch {}
   rest();
 }
 export function previewSound() {
@@ -94,10 +91,8 @@ export function previewSound() {
   if (context?.state === "suspended") void context.resume().then(() => playSound("success")).catch(() => {});
   else playSound("success");
 }
-/** Controls that pick one of several: a click, or nothing when it is already the one. */
 const CHOICE = '[data-choice], .seg, .swatch, .preset, .island-item, .island-child, .rail-item, [role="tab"], [role="option"], [role="radio"], [role="menuitemradio"]';
 
-/** Read ARIA state before React starts a possibly asynchronous settings update. */
 export function interactionSound(target: HTMLElement): Sound | null {
   if (target instanceof HTMLInputElement && ["checkbox", "radio"].includes(target.type)) {
     return target.type === "radio" ? "click" : target.checked ? "on" : "off";
@@ -106,7 +101,6 @@ export function interactionSound(target: HTMLElement): Sound | null {
   const pressed = target.getAttribute("aria-pressed");
   const selected = target.getAttribute("aria-selected");
   const current = target.getAttribute("aria-current") === "page" ? "true" : null;
-  // Picking a preset, tab, place or option is selection, not switching a feature off.
   if (target.matches(CHOICE)) {
     return [checked, pressed, selected, current].includes("true") ? null : "click";
   }

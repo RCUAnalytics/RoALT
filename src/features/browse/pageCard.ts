@@ -1,5 +1,3 @@
-// The card on a player's profile in Browse's page (src-tauri/src/browse_card.js): the same numbers
-// as Player details, sent as text in the UI's language.
 import { useEffect } from "react";
 import { api, type PlayerStats, type PlayerValue } from "../../api";
 import type { PageCard } from "../../bindings/PageCard";
@@ -26,8 +24,6 @@ function cardOf(p: PlayerStats, v: PlayerValue | null, rolimons: boolean): PageC
   };
 }
 
-/** Fills the card while Browse shows profile `userId` as `accountId`; `seq` changes with each page
- *  Browse reports (a reload starts the card afresh). The limiteds are counted as the drawer counts. */
 export function usePageCard(accountId: number | null, userId: number | null, seq: number, rolimons: boolean) {
   useEffect(() => {
     if (accountId === null || userId === null) {

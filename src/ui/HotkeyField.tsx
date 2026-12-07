@@ -33,8 +33,7 @@ const SPECIAL_CODES: Record<string, string> = {
   Backquote: "Backquote",
 };
 
-/** Maps a KeyboardEvent to the shortcut string `tauri_plugin_global_shortcut` parses (e.g. `Ctrl+Shift+F12`). */
-export function keyEventToCombo(e: KeyboardEvent): string | null {
+function keyEventToCombo(e: KeyboardEvent): string | null {
   if (MODIFIERS.has(e.key)) return null;
   let main: string | null = null;
   if (/^Key[A-Z]$/.test(e.code)) main = e.code.slice(3);
@@ -52,8 +51,6 @@ export function keyEventToCombo(e: KeyboardEvent): string | null {
   return [...mods, main].join("+");
 }
 
-/** Press-to-record global hotkey control: click to listen, press a key combination to save,
- * Esc to cancel, or press the clear button to turn the hotkey off. */
 export function HotkeyField({
   label,
   value,

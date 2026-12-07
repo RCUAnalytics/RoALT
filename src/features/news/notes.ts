@@ -1,6 +1,3 @@
-/** A release's Markdown notes as sections of plain lines: a `#`–`####` heading starts one, `- `/`* `
- * lines are its items (bold, code marks and link targets dropped); other text is left out.
- * Pure, for scripts/test-news.mjs. */
 export function releaseNotes(md: string): { title: string; lines: string[] }[] {
   const out: { title: string; lines: string[] }[] = [];
   const plain = (s: string) => s.replace(/\*\*|__|`/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").trim();

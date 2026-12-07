@@ -10,12 +10,6 @@ import { Step } from "./AddAccountDialog";
 
 type Stage = "confirm" | "password" | "done";
 
-/**
- * "Export cookies" in one dialog that changes step: the warning, then the master password (or Windows
- * Hello, asked by the backend), then the file's path with Copy path, Show in folder and Delete now.
- * `ids`: the accounts to export, null for all; the dialog shows while it is set. Closing drops the
- * password and the path.
- */
 export function ExportCookies({ ids, accounts, vaultMode, onClose }: {
   ids: number[] | null | undefined;
   accounts: AccountSummary[];
@@ -39,8 +33,7 @@ export function ExportCookies({ ids, accounts, vaultMode, onClose }: {
   }
   const descId = useId();
   const title = stage === "done" && result ? t("accounts.exportDone", { count: result.count }) : t("accounts.exportTitle");
-  // Said as the result step arrives (the focus jumps to Done), and on Copy path. A live region in the
-  // dialog: the app's announcer sits behind the modal, where nothing is read.
+  // A live region in the dialog: screen readers skip the app's announcer behind a modal.
   const said =
     stage === "done" && result
       ? [title, result.skipped > 0 && t("accounts.exportSkipped", { count: result.skipped }), copied && t("accounts.exportPathCopied")].filter(Boolean).join(". ")
@@ -56,7 +49,6 @@ export function ExportCookies({ ids, accounts, vaultMode, onClose }: {
   const exportNow = async (password?: string) => setResult(await api.accountsExportCookies(ids ?? undefined, password));
   const confirm = () => {
     if (vaultMode === "master") return go("password");
-    // Windows Hello: the backend asks. A dismissed prompt stays quiet.
     setBusy(true);
     setError(null);
     exportNow()
@@ -82,7 +74,6 @@ export function ExportCookies({ ids, accounts, vaultMode, onClose }: {
   );
 
   return (
-    // Closing mid-request would not cancel it, so it waits.
     <Dialog open={open} onClose={() => !busy && onClose()} title={title} width={480} describedBy={stage === "confirm" ? `${descId}-text ${descId}-warn ${descId}-main` : undefined}>
       <DialogSteps step={stage} direction={direction}>
         {stage === "confirm" ? (
@@ -119,7 +110,6 @@ export function ExportCookies({ ids, accounts, vaultMode, onClose }: {
               {result.skipped > 0 && <p className="alert">{t("accounts.exportSkipped", { count: result.skipped })}</p>}
               <div className="flex items-center gap-2">
                 <input className="field mono flex-1 min-w-0" readOnly value={result.path} onFocus={(e) => e.currentTarget.select()} aria-label={t("accounts.exportPath")} />
-                {/* Its outcome shows here: a toast would sit under the dialog's backdrop. */}
                 <Button
                   icon={copied ? "check" : "copy"}
                   onClick={() =>

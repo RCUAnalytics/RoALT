@@ -1,11 +1,12 @@
-//! Finding and starting the Roblox client (Windows).
-
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::error::{AppError, Result};
@@ -16,31 +17,16 @@ const PLAYER: &str = "RobloxPlayerBeta.exe";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientExe {
     pub path: PathBuf,
-    /// The protocol handler is a bootstrapper (Bloxstrap, Fishstrap, ...), not RobloxPlayerBeta.exe.
     pub bootstrapper: bool,
 }
 
-/// Where Roblox records its install: per user (HKCU) or for all users (HKLM, 64- and 32-bit views).
 const ENVIRONMENTS: [(HKEY, &str); 3] = [
     (HKEY_CURRENT_USER, r"Software\ROBLOX Corporation\Environments\roblox-player"),
     (HKEY_LOCAL_MACHINE, r"SOFTWARE\ROBLOX Corporation\Environments\roblox-player"),
     (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\ROBLOX Corporation\Environments\roblox-player"),
 ];
 
-/// The first that exists of:
-/// 1. a bootstrapper holding the `roblox-player` links (`HKCU\Software\Classes\roblox-player\shell\open\command`,
-///    then HKCR): the default launcher the user picked (`links`). It sets `clientExe` to its own
-///    copy of Roblox, which would skip it;
-/// 2. Roblox's own client (`roblox_own`), then `clientExe` (`ENVIRONMENTS`, quotes trimmed), which a
-///    bootstrapper points at its own copy;
-/// 3. the `roblox-player` protocol handler, parsed out of its command line;
-/// 4. `Versions\<version>\RobloxPlayerBeta.exe` from the registry's `version`;
-/// 5. the newest `RobloxPlayerBeta.exe` under a `Roblox\Versions` folder (`%LOCALAPPDATA%`,
-///    Program Files (x86), Program Files): the registry can still name a version folder Roblox
-///    deleted when it updated itself.
-///
-/// RoALT holding the links is never one of them. `bootstrapper` = its file name isn't
-/// RobloxPlayerBeta.exe. Nothing found → `AppError::Invalid`.
+// Roblox's registry can still name a version folder its updater deleted.
 pub fn find() -> Result<ClientExe> {
     let own = ENVIRONMENTS.into_iter().filter_map(|(root, key)| reg_string(root, key, Some("clientExe")).map(unquote));
     let named = ENVIRONMENTS
@@ -49,12 +35,12 @@ pub fn find() -> Result<ClientExe> {
         .flat_map(|v| versions_dirs().into_iter().map(move |d| d.join(&v).join(PLAYER)));
     let path = handlers()
         .filter(|p| !is_roblox(p))
-        // Roblox's own before `clientExe`: a bootstrapper points that at its copy.
+        // Bootstrappers point clientExe at their own copy.
         .chain(roblox_own())
         .chain(own)
         .chain(handlers())
         .chain(named)
-        // RoALT's own modded copy is never the install: Roblox may record the path a client ran from.
+        // Roblox may record the path a client ran from, which can be our modded copy.
         .find(|p| p.is_file() && !in_store(p) && !crate::mods::is_ours(p))
         .or_else(|| newest(versions_dirs().iter().flat_map(|d| players_in(d)).filter(|(p, _)| !in_store(p))));
     let path = path.ok_or_else(|| {
@@ -66,7 +52,6 @@ pub fn find() -> Result<ClientExe> {
     Ok(ClientExe { bootstrapper: !is_player(&path), path })
 }
 
-/// The `roblox-player` protocol handler's command lines as registered (HKCU, then HKCR).
 fn handler_commands() -> impl Iterator<Item = String> {
     [
         (HKEY_CURRENT_USER, r"Software\Classes\roblox-player\shell\open\command"),
@@ -76,9 +61,6 @@ fn handler_commands() -> impl Iterator<Item = String> {
     .filter_map(|(root, key)| reg_string(root, key, None))
 }
 
-/// The `roblox-player` protocol handlers' programs (HKCU, then HKCR), RoALT's own included.
-/// Roblox's own launcher or installer there (older installs) stands for the RobloxPlayerBeta.exe
-/// beside it, so it is never taken for a bootstrapper.
 fn all_handlers() -> impl Iterator<Item = PathBuf> {
     handler_commands().filter_map(|c| Some(split_command(&c)?.0)).map(|h| {
         let player = h.with_file_name(PLAYER);
@@ -86,18 +68,14 @@ fn all_handlers() -> impl Iterator<Item = PathBuf> {
     })
 }
 
-/// The handlers RoALT could start a client with: never itself (a launch loop).
 fn handlers() -> impl Iterator<Item = PathBuf> {
     all_handlers().filter(|p| !is_roalt(p))
 }
 
-/// The program opening `roblox-player:` links now, RoALT included.
 pub fn handler() -> Option<PathBuf> {
     all_handlers().find(|p| p.is_file())
 }
 
-/// The arguments a bootstrapper's registered command puts before the link (`-player` for
-/// Bloxstrap and its forks), so RoALT starts it the way Windows would.
 fn handler_args(exe: &Path) -> Vec<String> {
     handler_commands()
         .filter_map(|c| split_command(&c).filter(|(e, _)| same_path(e, exe)).map(|(_, rest)| args_before_link(&rest)))
@@ -105,7 +83,6 @@ fn handler_args(exe: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The words of a command's arguments before its `%1` (pure); none when it has no `%1`.
 fn args_before_link(args: &str) -> Vec<String> {
     let words: Vec<&str> = args.split_whitespace().collect();
     match words.iter().position(|w| w.contains("%1")) {
@@ -114,18 +91,15 @@ fn args_before_link(args: &str) -> Vec<String> {
     }
 }
 
-/// RobloxPlayerLauncher.exe or RobloxPlayerInstaller.exe: Roblox's, not a bootstrapper (pure).
 fn is_roblox_launcher(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| ["RobloxPlayerLauncher.exe", "RobloxPlayerInstaller.exe"].iter().any(|r| n.eq_ignore_ascii_case(r)))
 }
 
-/// Roblox's own client, launcher or installer (pure).
 pub fn is_roblox(path: &Path) -> bool {
     is_player(path) || is_roblox_launcher(path)
 }
 
-/// RoALT itself, any install of it (pure): `RoALT.exe`, or `roalt.exe` as Cargo builds it.
 pub fn is_roalt(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("roalt.exe"))
 }
@@ -134,8 +108,6 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 
-/// Roblox's own client, never a bootstrapper's copy of it: what "Roblox" opens links with.
-/// `clientExe` first, else the newest in Roblox's own `Versions` folders.
 pub fn roblox_own() -> Option<PathBuf> {
     let own = |p: &Path| p.is_file() && is_player(p) && !in_store(p) && !in_bootstrapper_folder(p) && !crate::mods::is_ours(p);
     ENVIRONMENTS
@@ -145,8 +117,6 @@ pub fn roblox_own() -> Option<PathBuf> {
         .or_else(|| newest(versions_dirs().iter().flat_map(|d| players_in(d)).filter(|(p, _)| own(p))))
 }
 
-/// The bootstrappers installed for this user: `<name>.exe` in the folder their uninstall entry
-/// names, else in `%LOCALAPPDATA%\<name>`.
 pub fn bootstrappers() -> Vec<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     BOOTSTRAPPERS
@@ -158,32 +128,25 @@ pub fn bootstrappers() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The Microsoft Store build (under `WindowsApps`), which can't be started with a launch URI (pure).
+// The Microsoft Store build can't be started with a launch URI.
 fn in_store(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
-/// Bootstrappers that keep their own copy of Roblox in `%LOCALAPPDATA%\<name>\Versions`
-/// (Froststrap and Voidstrap are forks of the first two and keep the same layout).
 const BOOTSTRAPPERS: [&str; 4] = ["Bloxstrap", "Fishstrap", "Froststrap", "Voidstrap"];
 
-/// The `Versions` folders clients live in: Roblox's own (per user first), then the
-/// bootstrappers' copies.
 pub(super) fn versions_dirs() -> Vec<PathBuf> {
     let roblox = ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(std::env::var_os).map(|d| PathBuf::from(d).join("Roblox"));
     let strap = std::env::var_os("LOCALAPPDATA").into_iter().flat_map(|d| BOOTSTRAPPERS.map(|b| PathBuf::from(&d).join(b)));
     roblox.chain(strap).map(|d| d.join("Versions")).collect()
 }
 
-/// The installed client of Roblox version `version` (`version-…`), whatever `find` picks: in the
-/// usual `Versions` folders or beside the client `find` names (Roblox installed somewhere else).
 pub fn installed_build(version: &str) -> Option<PathBuf> {
     let mut dirs = versions_dirs();
     dirs.extend(find().ok().and_then(|e| versions_dir_of(&e.path)));
     build_in(&dirs, version)
 }
 
-/// The `Versions` folder a `Versions\<version>\RobloxPlayerBeta.exe` sits in (pure).
 pub(crate) fn versions_dir_of(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?.parent()?;
     dir.file_name()?.eq_ignore_ascii_case("Versions").then(|| dir.to_path_buf())
@@ -193,7 +156,6 @@ fn build_in(dirs: &[PathBuf], version: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(version).join(PLAYER)).find(|p| p.is_file())
 }
 
-/// Every `<dir>\<version>\RobloxPlayerBeta.exe` with its last-write time.
 fn players_in(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries
@@ -205,22 +167,15 @@ fn players_in(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
         .collect()
 }
 
-/// The most recently written (pure).
 fn newest(found: impl IntoIterator<Item = (PathBuf, SystemTime)>) -> Option<PathBuf> {
     found.into_iter().max_by_key(|(_, t)| *t).map(|(p, _)| p)
 }
 
-/// A registry path without the quotes some installs keep around it (pure).
 fn unquote(s: String) -> PathBuf {
     PathBuf::from(s.trim().trim_matches('"'))
 }
 
-/// Starts the client with the URI as its first argument (after a bootstrapper's own, e.g.
-/// `-player`: `handler_args`), then `extra` (`launcher::launch_args`), all raw: no quoting,
-/// none contains spaces or quotes. In its own folder; the process handle
-/// is closed at once (Roblox's anti-cheat has flagged long-held handles). Returns the PID and
-/// its start time, read while our handle still reserves the PID (0: already gone). The URI
-/// and the arguments are never logged.
+// Roblox's anti-cheat has flagged long-held process handles.
 pub fn start(exe: &ClientExe, uri: &Secret, extra: &[String]) -> Result<(u32, u64)> {
     let dir = exe.path.parent().ok_or_else(|| AppError::Internal(tr!("Roblox's folder is unknown.")))?;
     let mut cmd = Command::new(&exe.path);
@@ -242,14 +197,11 @@ pub fn start(exe: &ClientExe, uri: &Secret, extra: &[String]) -> Result<(u32, u6
         .map_err(|e| AppError::Internal(tr!("Could not start Roblox: {why}", why = e)))?;
     let started = crate::instances::process::start_time(child.id()).unwrap_or_else(|| {
         log::warn!("Roblox client pid {} start time unreadable; tracking it without one", child.id());
-        0
+        crate::instances::process::UNREAD_START
     });
-    // Dropping the Child closes its process and thread handles; the process keeps running.
     Ok((child.id(), started))
 }
 
-/// The program of a `shell\open\command` line and the arguments after it:
-/// `"C:\...\RobloxPlayerBeta.exe" %1`, `"C:\...\Bloxstrap.exe" -player "%1"`, or unquoted up to `.exe`.
 pub(crate) fn split_command(command: &str) -> Option<(PathBuf, String)> {
     let command = command.trim();
     let (exe, rest) = match command.strip_prefix('"') {
@@ -262,32 +214,24 @@ pub(crate) fn split_command(command: &str) -> Option<(PathBuf, String)> {
     (!exe.is_empty()).then(|| (PathBuf::from(exe), rest.trim().to_owned()))
 }
 
-/// A bootstrapper owns this install, so Roblox's installer must not run over it: `exe` is a
-/// bootstrapper, sits under a `BOOTSTRAPPERS` folder (they set `clientExe` to their own
-/// `Versions` copy), or the `roblox-player` protocol handler isn't RobloxPlayerBeta.exe.
 pub fn managed_by_bootstrapper(exe: &ClientExe) -> bool {
     let handler = handlers().find(|p| p.is_file());
     exe.bootstrapper || in_bootstrapper_folder(&exe.path) || handler.is_some_and(|h| !is_player(&h))
 }
 
-/// The Roblox release channel this PC is on; None for the normal one (or a name that can't be
-/// one, it goes into a URL).
 pub fn channel() -> Option<String> {
     let c = reg_string(HKEY_CURRENT_USER, r"SOFTWARE\ROBLOX Corporation\Environments\RobloxPlayer\Channel", Some("www.roblox.com"))?;
     let usable = !c.is_empty() && !c.eq_ignore_ascii_case("production") && !c.eq_ignore_ascii_case("live");
     (usable && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')).then_some(c)
 }
 
-/// The Roblox version in a bootstrapper's state file (pure): Bloxstrap's `PlayerState.json` has it
-/// at the top, Fishstrap's `RobloxState.json` under `Player`.
+// Bloxstrap's PlayerState.json has the version at the top, Fishstrap's RobloxState.json under Player.
 fn state_version(json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
     let version = v.get("VersionGuid").or_else(|| v.get("Player")?.get("VersionGuid"))?;
     version.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// The Roblox version the bootstrapper at `exe` has installed; None when `exe` isn't one or its
-/// state can't be read.
 pub fn bootstrapper_version(exe: &ClientExe) -> Option<String> {
     if !exe.bootstrapper {
         return None;
@@ -304,21 +248,52 @@ fn is_player(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(PLAYER))
 }
 
-/// A `REG_SZ` (or expanded `REG_EXPAND_SZ`) value; `None` names the key's default value.
 pub(crate) fn reg_string(root: HKEY, key: &str, value: Option<&str>) -> Option<String> {
+    let s = reg_text(root, key, value, RRF_RT_REG_SZ)?;
+    Some(s.trim_end_matches('\0').to_owned()).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn reg_multi(root: HKEY, key: &str, value: &str) -> Option<Vec<String>> {
+    Some(reg_text(root, key, Some(value), RRF_RT_REG_MULTI_SZ)?.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+}
+
+fn reg_text(root: HKEY, key: &str, value: Option<&str>, kind: REG_ROUTINE_FLAGS) -> Option<String> {
     let (key, value) = (HSTRING::from(key), value.map(HSTRING::from));
     let name = value.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
     let mut len = 0u32;
     // SAFETY: `key` and `name` are live NUL-terminated strings; this call only writes `len`.
-    unsafe { RegGetValueW(root, &key, name, RRF_RT_REG_SZ, None, None, Some(&mut len)) }.ok().ok()?;
-    let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+    unsafe { RegGetValueW(root, &key, name, kind, None, None, Some(&mut len)) }.ok().ok()?;
+    let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+    let mut len = (buf.len() * 2) as u32;
     // SAFETY: `buf` holds at least `len` bytes, the most the call writes.
-    unsafe { RegGetValueW(root, &key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) }
+    unsafe { RegGetValueW(root, &key, name, kind, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) }
         .ok()
         .ok()?;
     buf.truncate(len as usize / 2);
-    let s = String::from_utf16_lossy(&buf);
-    Some(s.trim_end_matches('\0').to_owned()).filter(|s| !s.is_empty())
+    Some(String::from_utf16_lossy(&buf))
+}
+
+pub(crate) fn reg_dword(root: HKEY, key: &str, value: &str) -> Option<u32> {
+    let (mut data, mut len) = (0u32, 4u32);
+    unsafe { RegGetValueW(root, &HSTRING::from(key), &HSTRING::from(value), RRF_RT_REG_DWORD, None, Some((&raw mut data).cast()), Some(&mut len)) }
+        .ok()
+        .ok()?;
+    Some(data)
+}
+
+pub(crate) fn set_dword(key: &str, value: &str, data: u32) -> windows::core::Result<()> {
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(value), REG_DWORD.0, Some((&raw const data).cast()), 4) }.ok()
+}
+
+pub(crate) fn reg_key_exists(root: HKEY, key: &str) -> bool {
+    let mut h = HKEY::default();
+    // SAFETY: `key` is a live NUL-terminated string; the call only writes `h`.
+    if unsafe { RegOpenKeyExW(root, &HSTRING::from(key), None, KEY_READ, &mut h) }.is_err() {
+        return false;
+    }
+    // SAFETY: `h` was just opened above and is closed once.
+    let _ = unsafe { RegCloseKey(h) };
+    true
 }
 
 #[cfg(test)]
@@ -413,18 +388,16 @@ mod tests {
     #[test]
     fn missing_registry_values_are_none() {
         assert_eq!(reg_string(HKEY_CURRENT_USER, r"Software\RoALT-test-no-such-key", None), None);
+        assert!(reg_key_exists(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion"));
+        assert!(!reg_key_exists(HKEY_LOCAL_MACHINE, r"SOFTWARE\RoALT-test-no-such-key"));
         assert_eq!(reg_string(HKEY_CURRENT_USER, r"Software\Classes", Some("RoALT-test-no-such-value")), None);
     }
 
-    /// `start` on a harmless system program (never the Roblox client): the raw argument
-    /// reaches it untouched, quotes and all, it runs in its own folder, and a PID comes back.
     #[test]
     fn start_passes_the_raw_argument_in_the_exe_folder() {
         let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let exe = ClientExe { path: system.join(r"System32\cmd.exe"), bootstrapper: true };
         let out = std::env::temp_dir().join(format!("roalt-test-{}.txt", uuid::Uuid::new_v4()));
-        // Kept alive a second so its start time is read before it exits. The extra arguments
-        // follow the first one, space-separated.
         let arg = Secret::new(format!("/c cd > \"{}\" & ping -n", out.display()));
 
         let (pid, started) = start(&exe, &arg, &["2".into(), "127.0.0.1".into(), ">nul".into()]).unwrap();

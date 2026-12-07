@@ -1,10 +1,6 @@
-/* Monitor's own styles: the summary and the clients table. Cells never animate; rows only rise in
-   and glide to a new place (MonitorView: useRowMotion). */
 @layer views {
   .mon {
     container-type: inline-size;
-    /* The sticky cells' fill and a row's hover, opaque even over a background image (where --ground
-       turns see-through; --on-fg is the same colour, never see-through): they cover what scrolls under. */
     --mon-cell: var(--on-fg);
     --mon-hover: color-mix(in srgb, var(--fg) 7%, var(--mon-cell));
   }
@@ -13,9 +9,6 @@
     animation: fade-in var(--dur-base) var(--ease-out) 300ms backwards;
   }
 
-  /* The summary: one panel of six figures split by hairlines, two, three or six to a row. A figure's
-     label, value and chart share rows with its neighbours (subgrid), so values line up however a
-     label wraps. Each figure draws its top and start lines; the panel's edge clips the outer ones. */
   .mon-strip {
     overflow: clip;
   }
@@ -34,6 +27,10 @@
     .mon-grid {
       grid-template-columns: repeat(6, minmax(0, 1fr));
     }
+    .mon-value {
+      contain: size layout;
+      block-size: 1lh;
+    }
   }
   .mon-cell {
     grid-row: span 3;
@@ -45,7 +42,9 @@
     border-block-start: 1px solid var(--line);
     border-inline-start: 1px solid var(--line);
   }
-  /* Two rows of figures: each chart goes beside its value, so the table keeps its rows. */
+  .mon-cell:last-child {
+    grid-column: 1 / -1;
+  }
   @container (max-width: 859px) {
     .mon-cell {
       grid-template-columns: auto minmax(0, 96px);
@@ -94,7 +93,6 @@
     stroke-linejoin: round;
   }
 
-  /* The table scrolls in its own box, so its header and its Account and Limits columns stay put. */
   .mon-scroll {
     flex: 1;
     min-height: 200px;
@@ -117,7 +115,6 @@
     background: var(--ground);
     transition: background-color var(--dur-fast) var(--ease-out);
   }
-  /* The hovered row reads as one band: no rule through or under it. */
   .mon-table tbody tr:first-child > td,
   .mon-table tbody tr:hover > td,
   .mon-table tbody tr:hover + tr > td {
@@ -148,8 +145,7 @@
   thead :is(.mon-acc, .mon-act) {
     z-index: 4;
   }
-  /* Their edges show only while columns pass under them (the timeline is inactive when nothing
-     scrolls sideways, which leaves the edges clear). */
+  /* An inactive scroll timeline (nothing scrolls sideways) leaves the edges clear. */
   @supports (animation-timeline: scroll()) {
     .mon-acc {
       border-inline-end-color: transparent;
@@ -199,14 +195,12 @@
     width: 88px;
     height: 20px;
   }
-  /* From where the table holds them beside a name at its longest (180 px) without scrolling. */
   @container (min-width: 1280px) {
     .mon-trend {
       display: table-cell;
     }
   }
 
-  /* Sortable headers: the chevron shows the direction and turns over between them. */
   .mon-sort {
     display: inline-flex;
     align-items: center;

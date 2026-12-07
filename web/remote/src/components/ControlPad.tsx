@@ -4,8 +4,7 @@ import { LivePreview } from "./LivePreview";
 
 const HELD_REFRESH_MS = 250;
 
-/** Calls `leave` when the page loses focus or is hidden: the release of a finger or button
- * may then never arrive, and held input must not be refreshed after it. */
+// The release of a finger or button may never arrive once the page loses focus or is hidden.
 export function onPageLeave(leave: () => void): () => void {
   const hidden = () => {
     if (document.visibilityState === "hidden") leave();
@@ -20,11 +19,7 @@ export function onPageLeave(leave: () => void): () => void {
   };
 }
 
-/** Live view you play by touch, as on a phone: a tap on the picture is a real touch on the PC
- * (`inputTouch`, Windows makes it a click), a drag turns the camera (`inputCamera`, the right mouse
- * button held, as Roblox on a PC turns it), and since Roblox on a PC never shows its own thumbstick
- * this draws one: the stick holds W/A/S/D and the jump button Space (`inputKey`). The PC lets go of
- * anything still down when this closes or the connection drops. */
+// Roblox on a PC shows no thumbstick, so this draws one; a drag holds the right mouse button, as Roblox turns the camera.
 export function ControlPad({
   manager,
   pcId,
@@ -42,9 +37,7 @@ export function ControlPad({
   onError: (msg: string) => void;
   onFps?: (fps: number) => void;
 }) {
-  /** Fingers on the picture not yet known to be a tap or a drag: where they landed. */
   const pending = useRef(new Map<number, { x: number; y: number; cx: number; cy: number }>());
-  /** The finger turning the camera, if any (one at a time). */
   const cameraFinger = useRef<number | null>(null);
   const cameraAt = useRef({ x: 0, y: 0 });
   const lastMove = useRef(0);
@@ -55,7 +48,6 @@ export function ControlPad({
   const [knob, setKnob] = useState<{ x: number; y: number } | null>(null);
 
   const fail = (e: unknown) => {
-    // One message at a time: a drag or a held key would otherwise repeat the same error.
     if (Date.now() - lastError.current > 3000) {
       lastError.current = Date.now();
       onError(e instanceof Error ? e.message : String(e));
@@ -70,7 +62,6 @@ export function ControlPad({
     void rpc({ op: "inputKey", code, down: isDown });
   };
 
-  /** The stick at (dx, dy), each -1..1 from its centre: past a third of the way a direction's key is held. */
   const steer = (dx: number, dy: number) => {
     const want = new Set<string>();
     if (dy < -0.35) want.add("KeyW");
@@ -124,7 +115,6 @@ export function ControlPad({
     setKnob(null);
   };
 
-  // A camera drag and keys still down when the view closes, or the controls go away with the live picture, are let go.
   useEffect(() => {
     const stopWatching = onPageLeave(letGo);
     return () => {
@@ -140,7 +130,6 @@ export function ControlPad({
     const r = e.currentTarget.getBoundingClientRect();
     return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
   };
-  /** A finger leaves the picture: the end of its drag, or, if it barely moved, a tap where it landed. */
   const lift = (e: React.PointerEvent<HTMLCanvasElement>, cancelled: boolean) => {
     if (cameraFinger.current === e.pointerId) {
       cameraFinger.current = null;
@@ -174,7 +163,6 @@ export function ControlPad({
         }}
         onPointerMove={(e) => {
           const p = pending.current.get(e.pointerId);
-          // Past 10 px a finger is a drag: it turns the camera, unless another finger already does.
           if (p && cameraFinger.current === null && Math.hypot(e.clientX - p.cx, e.clientY - p.cy) > 10) {
             pending.current.delete(e.pointerId);
             cameraFinger.current = e.pointerId;
@@ -184,7 +172,6 @@ export function ControlPad({
             void rpc({ op: "inputCamera", what: "move", ...cameraAt.current });
             return;
           }
-          // ~20 moves a second is plenty over the relay.
           if (cameraFinger.current !== e.pointerId || Date.now() - lastMove.current < 50) return;
           lastMove.current = Date.now();
           cameraAt.current = at(e);
@@ -194,7 +181,6 @@ export function ControlPad({
         onPointerCancel={(e) => lift(e, true)}
         onLostPointerCapture={(e) => lift(e, true)}
       />
-      {/* Roblox-style thumbstick, bottom left over the picture. */}
       <div
         className="absolute bottom-3 left-3 h-24 w-24 touch-none select-none rounded-full border-2 border-white/40 bg-black/25"
         onContextMenu={(e) => e.preventDefault()}
@@ -217,7 +203,6 @@ export function ControlPad({
           style={{ transform: `translate(calc(-50% + ${(knob?.x ?? 0) * 28}px), calc(-50% + ${(knob?.y ?? 0) * 28}px))` }}
         />
       </div>
-      {/* Jump, bottom right. */}
       <button
         type="button"
         aria-label="Jump"

@@ -1,20 +1,20 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "../../../api";
-import { qk, useNetwork } from "../../../data";
-import { t } from "../../../i18n";
+import { api, type SecurityEvent, type SecurityEventKind } from "../../../api";
+import { qk, useAccounts, useNetwork, useSecurityEvents } from "../../../data";
+import { fmtDate, t } from "../../../i18n";
 import { Skeleton } from "../../../ui/Bits";
 import { Button } from "../../../ui/Button";
 import { Segmented, Switch } from "../../../ui/controls";
-import { ConfirmDialog } from "../../../ui/Dialog";
+import { ConfirmDialog, Dialog } from "../../../ui/Dialog";
 import { Swap } from "../../../ui/motion";
+import { StatusDot, type Tone } from "../../../ui/Status";
+import { accountName, ago } from "../../accounts/shared";
 import { PasswordDialog } from "../../vault/PasswordDialog";
 import { VaultFlowDialog, type VaultFlow } from "../../vault/VaultFlowDialog";
 import { useRow } from "../kit/rowError";
 import { SettingRow } from "../kit/SettingRow";
 
-/** Windows protection or a master password. Setting one is a flow of its own (password, then the
- * recovery code offer); removing it asks for it. The segment moves only once the vault has changed. */
 function EncryptionControl() {
   const row = useRow();
   const qc = useQueryClient();
@@ -27,7 +27,6 @@ function EncryptionControl() {
         value={row.ctx.vault.mode}
         options={[{ value: "dpapi", label: t("settings.encryptionDpapi") }, { value: "master", label: t("settings.masterPassword") }]}
         onChange={(m) => {
-          // What the last flow did is old news once the next one starts.
           row.setResult(null);
           if (m === "master") setFlow("setMaster");
           else setRemoving(true);
@@ -92,7 +91,6 @@ export function MasterPasswordRow() {
   );
 }
 
-/** Create or replace the code: the current password, then the code, in one dialog. */
 function RecoveryButton() {
   const row = useRow();
   const [flow, setFlow] = useState<VaultFlow | null>(null);
@@ -114,8 +112,6 @@ export function RecoveryCodeRow() {
   );
 }
 
-/** Off refuses launching on a Public network (and a master vault locks there). Turning it back on is
- * the risky way, so that one asks first. */
 function PublicSwitch() {
   const { ctx, write, describedBy } = useRow();
   const [asking, setAsking] = useState(false);
@@ -142,7 +138,6 @@ function PublicSwitch() {
   );
 }
 
-/** Which network this PC is on now. */
 function NetworkLine() {
   const network = useNetwork();
   if (network.isError) return null;
@@ -162,6 +157,83 @@ export function PublicNetworkRow() {
   return (
     <SettingRow id="publicNetworks" detail={<NetworkLine />}>
       <PublicSwitch />
+    </SettingRow>
+  );
+}
+
+const TONE: Partial<Record<SecurityEventKind, Tone>> = {
+  unlockFailed: "err",
+  unlockedAfterFailures: "attention",
+  cookieRevealed: "attention",
+  cookieCopied: "attention",
+  cookiesExported: "attention",
+  backupExported: "attention",
+};
+
+function useWho() {
+  const accounts = useAccounts().data ?? [];
+  return (e: SecurityEvent) => {
+    const a = e.accountId === null ? undefined : accounts.find((x) => x.id === e.accountId);
+    return a ? accountName(a) : e.kind === "deviceApproved" || e.kind === "deviceRemoved" ? e.detail : null;
+  };
+}
+
+function VaultActivityList({ events }: { events: SecurityEvent[] }) {
+  const who = useWho();
+  if (!events.length) return <p className="dlg-body text-fg-2">{t("news.empty")}</p>;
+  return (
+    <ul className="dlg-body scroll flex flex-col gap-2 max-h-[60vh]">
+      {events.map((e) => {
+        const what = t(`security.event.${e.kind}`);
+        return (
+          <li key={e.id} className="flex items-center gap-2.5 min-w-0">
+            <StatusDot tone={TONE[e.kind] ?? "neutral"} label={what} />
+            <span className="font-medium">{what}</span>
+            {who(e) && <span className="truncate text-fg-2 selectable">{who(e)}</span>}
+            <span className="meta tabular-nums ms-auto shrink-0" data-tip={fmtDate(e.at, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })} tabIndex={0}>
+              {ago(e.at)}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function VaultActivityButton() {
+  const row = useRow();
+  const [open, setOpen] = useState(false);
+  const events = useSecurityEvents();
+  return (
+    <>
+      <Button
+        size="md"
+        aria-describedby={row.describedBy}
+        onClick={() => setOpen(true)}
+      >
+        {t("settings.vaultActivityShow")}
+      </Button>
+      <Dialog open={open} onClose={() => setOpen(false)} title={t("settings.vaultActivity")} width={520}>
+        {events.data ? <VaultActivityList events={events.data} /> : <div className="dlg-body"><Skeleton width="100%" height={120} /></div>}
+        <div className="dlg-foot">
+          <Button onClick={() => setOpen(false)} data-autofocus>{t("common.close")}</Button>
+        </div>
+      </Dialog>
+    </>
+  );
+}
+
+function LastEvent() {
+  const who = useWho();
+  const last = useSecurityEvents().data?.[0];
+  if (!last) return null;
+  return <span>{[t("settings.vaultActivityLast", { what: t(`security.event.${last.kind}`) }), who(last), ago(last.at)].filter(Boolean).join(" · ")}</span>;
+}
+
+export function VaultActivityRow() {
+  return (
+    <SettingRow id="vaultActivity" detail={<LastEvent />}>
+      <VaultActivityButton />
     </SettingRow>
   );
 }

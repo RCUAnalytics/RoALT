@@ -4,8 +4,6 @@ import { rovingKeys } from "./a11y";
 import { Morph, SPRING, TWEEN, useReducedMotionFlag } from "./motion";
 
 const ITEMS = "button:not(:disabled), [role=switch], input";
-/** What shares the one Tab stop: not a text field (it keeps its own stop and its caret), nor what
- * sits in a menu or dialog opened from the toolbar. */
 const ROVES = "button, [role=switch], input:is([type=checkbox], [type=radio])";
 const stops = (bar: HTMLElement): Element[] =>
   [...bar.querySelectorAll<HTMLElement>(ROVES)].filter((el) => {
@@ -29,20 +27,14 @@ function repairStop(bar: HTMLElement) {
   if (to) stopOn(bar, to);
 }
 
-/** A contextual toolbar in the island's material (the Accounts selection, Home's window tools,
- * Debug's controls). Its width springs as its contents change; arrows move between its controls.
- * `open` false: it folds away (sticky-bottom ones drop out of sight). */
-export function PillToolbar({ label, open = true, placement = "inline", className = "", children }: {
+export function PillToolbar({ label, open = true, className = "", children }: {
   label: string;
   open?: boolean;
-  placement?: "inline" | "sticky-bottom";
   className?: string;
   children: ReactNode;
 }) {
   const reduced = useReducedMotionFlag();
   const bar = useRef<HTMLDivElement>(null);
-  // One Tab stop (the control last focused), as the island has: arrows move inside. Kept as the
-  // controls change (a selection swapping its set, a control disabling).
   useEffect(() => {
     const el = bar.current;
     if (!open || !el) return;
@@ -59,7 +51,6 @@ export function PillToolbar({ label, open = true, placement = "inline", classNam
           role="toolbar"
           aria-label={label}
           className={`pill-toolbar ${className}`}
-          data-placement={placement}
           data-open
           initial={{ opacity: 0, y: reduced ? 0 : 12, scale: reduced ? 1 : 0.96 }}
           animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING.smooth }}

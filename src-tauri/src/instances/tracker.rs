@@ -1,5 +1,3 @@
-//! Following the clients RoALT starts: one entry per launch, polled once a second.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -10,93 +8,67 @@ use tauri::{AppHandle, Manager};
 
 use super::logwatch::{self, LogFacts};
 use super::metrics::{MEM_STRIKES, mem_strikes, mem_throttled};
-use super::process::{self, ProcInfo};
-use crate::model::{CrashKind, Instance, InstanceState, LaunchInfo, LaunchTarget, Limits, WindowLayout};
+use super::process::{self, ProcInfo, UNREAD_START};
+use super::reasons::Policy;
+use crate::model::{AccountSummary, CrashKind, Instance, InstanceState, LaunchInfo, LaunchTarget, Limits, NextAction, NextKind, PresenceKind, WindowLayout, WindowTitles};
 
-/// A client that vanishes this soon after launch without reaching a game may come back under
-/// a new PID (Roblox's updater relaunches it, research M8/M9), or, behind a bootstrapper, may
-/// not have started yet.
+// Roblox's updater can relaunch a client under a new PID.
 const REBIND_MS: i64 = 120_000;
 const MAX_ENDED: usize = 30;
-/// How long a teleport may take to reach its next game; then it failed (`LogFacts::teleporting`).
 const TELEPORT_MS: i64 = 60_000;
-/// How far a client's start may be ahead of its log file's creation (clock/FS slack), in seconds.
+const MIN_TIMED_GAP_MS: i64 = 180_000;
+const STUCK_IN_GAME_MS: i64 = 300_000;
+const STUCK_QUIET_MS: i64 = 180_000;
+const STUCK_GAP_MS: i64 = 120_000;
+const STUCK_STRIKES: u32 = 2;
 pub const LOG_SKEW_SECS: u64 = 3;
-/// How long after process creation a client may take to create its log file (Hyperion, AV, disk load).
 const LOG_STARTUP_SECS: u64 = 15;
-// Notes are made in the current language and compared against these (a note made before a
-// language switch stops matching until the next poll remakes it).
-/// The note of a client whose log signed in as a different user than its account.
 pub fn wrong_account() -> String {
     tr!("Signed in as another account")
 }
 pub fn challenged() -> String {
     tr!("Roblox wants a human check")
 }
-/// The note of a client Roblox refused at sign-in (its error 403 dialog).
 pub fn auth_failed() -> String {
     tr!("Roblox refused the sign-in (error 403)")
 }
-/// The note of a client that ended without RoALT closing it and with nothing else to blame.
 pub fn unexpected() -> String {
     tr!("Closed unexpectedly")
 }
-/// The note of a running client whose window stopped responding.
 pub fn hung() -> String {
     tr!("Not responding")
 }
-/// The note of a client the user (or RoALT) closed.
 pub fn closed() -> String {
     tr!("Closed")
 }
-/// Polls (about seconds) a client's window must be not responding in a row to count as hung.
+pub fn replaced() -> String {
+    tr!("Replaced by another Roblox client")
+}
 const HANG_POLLS: u32 = 30;
-/// Polls a client's window must be not responding in a row for its limits to come off.
 const HANG_FREE_POLLS: u32 = 5;
-/// A log growing this long after its process went wasn't that process's last words ...
 const WRITER_AFTER_MS: i64 = 2_000;
-/// ... and proves a running client for this long: an idle client logs every 2 minutes (measured).
+// An idle Roblox client logs every 2 minutes (measured).
 const WRITER_PROOF_MS: i64 = 150_000;
-/// How long `window_pid` trusts a check that a PID still is its client.
 const CLIENT_CHECK_TTL: Duration = Duration::from_millis(500);
 
 pub struct Tracker {
     inner: Mutex<Vec<Entry>>,
-    /// Accounts being launched (`claim`); locked before `inner`.
     claimed: Mutex<Vec<i64>>,
-    /// Clients that ended badly since the last `take_crashes`; locked after `inner`.
     crashes: Mutex<Vec<Ended>>,
-    /// Playtime of entries cleared before `take_playtime` handed it out; locked after `inner`.
     unsaved_play: Mutex<Vec<(i64, i64, i64)>>,
-    /// What `persist` last wrote to the database; locked after `inner`.
     persisted: Mutex<Vec<Saved>>,
-    /// The window layout's slots: account id by slot (`reserve`). In memory only; never locked
-    /// together with `inner`.
     slots: Mutex<Vec<i64>>,
-    /// A running batch's accounts: their slots are kept while they start (`reserve_slots`).
     slots_pending: Mutex<Vec<i64>>,
-    /// `Settings::keep_spots`: a slot stays its account's for good, so nothing frees or trims it.
     keep_spots: AtomicBool,
-    /// The slots last written to the database (`persist`), while `keep_spots` is on.
     spots_saved: Mutex<Vec<i64>>,
-    /// How many slots the Fit grid was last laid out for; 0 after anything else placed windows.
     fit_n: AtomicUsize,
-    /// Bumped by each re-layout (and Tile): an older one still placing stops (the newer has every window).
     pub(crate) layout_gen: AtomicUsize,
-    /// Recent `same_client` answers by (pid, start time) for `window_pid`, which previews and remote
-    /// input ask many times a second; never locked together with `inner`.
     client_checks: Mutex<Vec<(u32, Option<u64>, Instant)>>,
+    last_timed: Mutex<Option<i64>>,
 }
 
-/// One window for the layout: (instance id, pid, window rect, client size the tiny sweep keeps).
 type Place = (String, u32, super::window::Rect, Option<(u32, u32)>);
 
-/// The window-layout placements, on the layout's monitor (`layout_area`): for `arrived` (instance id, pid, account; its
-/// slot reserved now if need be) first, then, when the Fit grid's size changed, every other client
-/// already placed and not minimized. With the re-layout generation they belong to.
-/// The frame size to lay windows out with (Roblox windows share a style): measured on the first of
-/// `pids` that isn't minimized; with none to measure, the last one measured, at first a titled
-/// window's at the system DPI (`window::default_frame`).
 pub fn frame_size(pids: impl IntoIterator<Item = u32>) -> (i32, i32) {
     static LAST_FRAME: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     let mut last = LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,8 +78,6 @@ pub fn frame_size(pids: impl IntoIterator<Item = u32>) -> (i32, i32) {
     *last.get_or_insert_with(super::window::default_frame)
 }
 
-/// The work area (taskbar left free) the window layout uses, as (x, y, w, h): the monitor picked
-/// in Settings (`layout_monitor`, its device name), else the one RoALT's window is on.
 pub fn layout_area(app: &AppHandle, monitor: &str) -> Option<super::window::Rect> {
     let picked = (!monitor.is_empty())
         .then(|| app.available_monitors().ok())
@@ -120,7 +90,6 @@ pub fn layout_area(app: &AppHandle, monitor: &str) -> Option<super::window::Rect
 
 fn plan_layout(app: &AppHandle, s: &crate::App, v: &crate::model::Settings, arrived: Option<(&str, u32, i64)>) -> (Vec<Place>, usize) {
     let layout = v.window_layout;
-    // Anything else placed windows since: the next Fit arrival lays the whole grid out again.
     if layout != WindowLayout::Fit {
         s.tracker.fit_n.store(0, Ordering::Relaxed);
     }
@@ -128,8 +97,6 @@ fn plan_layout(app: &AppHandle, s: &crate::App, v: &crate::model::Settings, arri
     let Some(area) = (layout != WindowLayout::Off).then(|| layout_area(app, &v.layout_monitor)).flatten() else {
         return (Vec::new(), round);
     };
-    // Minimized ones stay so (the user may have minimized it as it came up): placing would bring them
-    // back on screen. They keep their slot.
     let visible = |pid| matches!(process::main_window(pid), Some((_, false)));
     let mut list: Vec<(String, u32, usize)> = arrived
         .map(|(id, pid, account)| (id.to_owned(), pid, s.tracker.slot_of(account).0))
@@ -141,7 +108,6 @@ fn plan_layout(app: &AppHandle, s: &crate::App, v: &crate::model::Settings, arri
     if layout == WindowLayout::Fit && s.tracker.fit_n.swap(n, Ordering::Relaxed) != n {
         round = s.tracker.layout_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let first = arrived.map(|a| a.0.to_owned());
-        // The accounts the user plays keep their window (a slot can come from readopt or Tile).
         let played = super::limits::played(s);
         list.extend(
             s.tracker
@@ -157,9 +123,6 @@ fn plan_layout(app: &AppHandle, s: &crate::App, v: &crate::model::Settings, arri
     (places, round)
 }
 
-/// Puts `places` in place, in order, then marks each `micro` as its placement made it (after, so a
-/// failed one isn't left marked small). Once a newer re-layout started, this one stops after the
-/// first `keep` (that newer one has the rest). Waits for the clients: not on the poll's thread.
 fn do_places(app: &AppHandle, places: Vec<Place>, keep: usize, round: usize) {
     let s = app.state::<crate::App>();
     for (i, (id, pid, rect, small)) in places.into_iter().enumerate() {
@@ -175,8 +138,6 @@ fn do_places(app: &AppHandle, places: Vec<Place>, keep: usize, round: usize) {
     }
 }
 
-/// A batch is over: its accounts that never started give their slots up, and a Fit grid that
-/// shrank because of that is laid out again.
 pub fn layout_batch_done(app: &AppHandle) {
     let s = app.state::<crate::App>();
     s.tracker.end_batch_slots();
@@ -188,9 +149,6 @@ pub fn layout_batch_done(app: &AppHandle) {
     }
 }
 
-/// Gives each of `accounts` a layout slot in `slots` (account ids by slot), in order: a slot it has
-/// it keeps; else the lowest one whose account isn't `live` and isn't asked for now; else a new
-/// one at the end. Then free slots at the end are dropped, so the count follows what runs (pure).
 pub fn reserve(slots: &mut Vec<i64>, accounts: &[i64], live: &dyn Fn(i64) -> bool) {
     let free = |a: i64| !live(a) && !accounts.contains(&a);
     for &a in accounts {
@@ -207,13 +165,10 @@ pub fn reserve(slots: &mut Vec<i64>, accounts: &[i64], live: &dyn Fn(i64) -> boo
     }
 }
 
-/// What a restarted RoALT needs to follow a running client again (`readopt`), kept in the
-/// database while the client runs (`persist`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Saved {
     inst: Instance,
     btid: i64,
-    /// Start time of `inst.pid`, the client itself.
     start_time: u64,
     log: Option<PathBuf>,
     offset: u64,
@@ -221,29 +176,29 @@ pub struct Saved {
     in_game_at: Option<i64>,
 }
 
-/// A client that ended badly (`crash_kind`), for the crash history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ended {
     pub instance_id: String,
     pub account_id: i64,
     pub kind: CrashKind,
-    /// Unix ms.
     pub at: i64,
     pub uptime_ms: i64,
     pub reason: Option<String>,
     pub place_id: Option<i64>,
     pub log: Option<PathBuf>,
     pub pid: u32,
-    /// Unix ms.
     pub started_at: i64,
-    /// From the launch to the client first being seen gone; `uptime_ms` can be up to `REBIND_MS`
-    /// later, when it is given up on.
     pub died_after_ms: Option<i64>,
-    /// What was known of it at the end, for `autopsy`.
     pub clues: String,
 }
 
-/// An account being launched; released on drop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StatusCounts {
+    pub in_game_or_joining: usize,
+    pub disconnected: usize,
+    pub given_up: usize,
+}
+
 pub struct Claim<'a> {
     tracker: &'a Tracker,
     account_id: i64,
@@ -255,90 +210,60 @@ impl Drop for Claim<'_> {
     }
 }
 
-/// One launch: what the UI sees plus what following it needs.
 #[derive(Clone)]
 struct Entry {
     inst: Instance,
     btid: i64,
-    /// Start time of `inst.pid` when first seen (0: already gone), so a reused PID is not it.
     start_time: Option<u64>,
-    /// `inst.pid` is the client, not a bootstrapper standing in for it.
     adopted: bool,
     alive: bool,
     log: Option<PathBuf>,
     offset: u64,
     facts: LogFacts,
-    /// The account's Roblox user id, looked up on the first poll.
     expected_user: Option<i64>,
     user_checked: bool,
     closing: bool,
-    /// Unix ms the client first reached a server.
     in_game_at: Option<i64>,
-    /// Polls in a row its window was not responding (`process::hung`).
     hung_polls: u32,
-    /// RoALT gave up restarting it (the crash breaker): its note from then on.
     gave_up: Option<String>,
-    /// Unix ms `rejoin` started working on relaunching it, which can take an hour: the one task for
-    /// it, it isn't pruned, and Close all ends it (`cancel_relaunches`).
     relaunching: Option<i64>,
-    /// Unix ms the bootstrapper of a not yet adopted entry was first seen gone.
+    relaunch_at: Option<i64>,
     gone_at: Option<i64>,
-    /// Unix ms the process it follows was first seen gone (`gone_at` is only for a bootstrapper's).
     died_at: Option<i64>,
-    /// Unix ms its log last grew after that (`WRITER_AFTER_MS`): another process is writing it.
     writer_at: Option<i64>,
-    /// "Can't be read but still running" was logged.
     unreadable_said: bool,
-    /// Handed out by `take_rejoins` (or ended): not again until it is back in a game.
     rejoin_seen: bool,
-    /// Unix ms a teleport was first seen under way.
     teleport_at: Option<i64>,
-    /// Unix ms it last entered Starting or Joining; None once it is in a game.
+    teleport_failed: bool,
     loading_since: Option<i64>,
-    /// The server last handed out by `take_servers`.
     server_seen: Option<String>,
-    /// Memory samples in a row over `Settings.mem_restart_mb` (`check_memory`).
+    server_private: bool,
     mem_strikes: u32,
-    /// Its private memory at the last sample, MB.
     mem_mb: u64,
-    /// RoALT is closing it for its memory (`mark_restart`): its exit is recorded as `Mem`.
     mem_restart: bool,
-    /// It has run for `Settings.restart_every_h` and may be restarted now (`check_uptime`).
     timed: bool,
-    /// RoALT is closing it for that (`mark_restart`): its exit is recorded as `Timed`.
+    restart_at: Option<i64>,
     timed_restart: bool,
-    /// Unix ms the user started this run of the account: a rejoin or restart keeps it
-    /// (`carry_session`), so "close after" counts the whole run.
     session_at: i64,
-    /// Handed out by `first_in_game`, so "Minimize on launch" is done with it.
     window_seen: bool,
-    /// A failure to read its log was already logged at warn (later ones go to debug).
     log_warned: bool,
-    /// Its time in a game not yet handed out (`take_playtime`).
     played: Played,
-    /// It ended with the "Closed unexpectedly" note: kept as a flag, since a language switch
-    /// changes what that note reads while the relaunch waits.
     by_itself: bool,
+    log_grew_at: i64,
+    stuck_strikes: u32,
+    stuck_checked_at: i64,
 }
 
-/// Time in a game, counted at each poll and handed out in pieces (`Tracker::take_playtime`).
 #[derive(Clone, Default, Debug)]
 struct Played {
-    /// The place it is counted toward; None while not in a game.
     place: Option<i64>,
     ms: i64,
-    /// Unix ms of the last poll that counted.
     tick: Option<i64>,
 }
 
-/// The longest gap between two polls that counts: a PC asleep or hibernating with a client open
-/// adds nothing.
 const PLAY_GAP_MAX_MS: i64 = 5_000;
 
 impl Played {
-    /// Counts the time since the last poll toward `place` (Some while in a game). Hands out what
-    /// was counted for a place it left (out of a game, another place, ended), and all of it when
-    /// `flush` (pure).
     fn step(&mut self, place: Option<i64>, now: i64, flush: bool) -> Option<(i64, i64)> {
         let mut out = None;
         if self.place != place {
@@ -360,9 +285,14 @@ impl Played {
 }
 
 impl Entry {
+    fn live(&self) -> bool {
+        self.inst.state != InstanceState::Exited || self.relaunching.is_some()
+    }
+
     fn new(inst: Instance, btid: i64, start_time: Option<u64>, adopted: bool) -> Entry {
         Entry {
             session_at: inst.started_at,
+            log_grew_at: inst.started_at,
             inst,
             btid,
             start_time,
@@ -378,46 +308,56 @@ impl Entry {
             hung_polls: 0,
             gave_up: None,
             relaunching: None,
+            relaunch_at: None,
             gone_at: None,
             died_at: None,
             writer_at: None,
             unreadable_said: false,
             rejoin_seen: false,
             teleport_at: None,
+            teleport_failed: false,
             loading_since: None,
             server_seen: None,
+            server_private: false,
             mem_strikes: 0,
             mem_mb: 0,
             mem_restart: false,
             timed: false,
+            restart_at: None,
             timed_restart: false,
             window_seen: false,
             log_warned: false,
             played: Played::default(),
             by_itself: false,
+            stuck_strikes: 0,
+            stuck_checked_at: 0,
         }
+    }
+
+    fn stuck_quiet(&self, now: i64) -> bool {
+        self.inst.state == InstanceState::InGame
+            && !self.facts.teleporting
+            && !self.inst.held
+            && !self.closing
+            && self.in_game_at.is_some_and(|t| now - t >= STUCK_IN_GAME_MS)
+            && now - self.log_grew_at >= STUCK_QUIET_MS
     }
 
     fn hung(&self) -> bool {
         self.hung_polls >= HANG_POLLS
     }
 
-    /// Loading (for as long as a first load or a teleport may take: one stuck there is limited
-    /// again) or not responding: limits would only slow that down (`limits::plan`).
     fn runs_free(&self, now: i64) -> bool {
         let may_take = if self.in_game_at.is_none() { REBIND_MS } else { TELEPORT_MS };
         self.hung_polls >= HANG_FREE_POLLS || self.loading_since.is_some_and(|t| now - t < may_take)
     }
 
-    /// Over the memory limit long enough to be restarted.
     fn mem_high(&self) -> bool {
         self.mem_strikes >= MEM_STRIKES
     }
 
-    /// Why it is worth launching again (`wants_rejoin`), or its memory (`Mem`) while it still
-    /// runs with no problem note.
     fn stop_relaunch(&mut self) {
-        self.relaunching = None;
+        (self.relaunching, self.relaunch_at) = (None, None);
         self.inst.relaunching = false;
         self.inst.relaunch_problem = None;
     }
@@ -452,6 +392,7 @@ impl Tracker {
             fit_n: AtomicUsize::new(0),
             layout_gen: AtomicUsize::new(0),
             client_checks: Mutex::new(Vec::new()),
+            last_timed: Mutex::new(None),
         }
     }
 
@@ -459,13 +400,10 @@ impl Tracker {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts following a launch (state Starting).
     pub fn register(&self, info: &LaunchInfo, target: LaunchTarget) -> Instance {
         self.add(info, target, false)
     }
 
-    /// `register` for a client the user started to play (Play on roblox.com): "Minimize on
-    /// launch", tiny, mute and the window layout leave its window alone.
     pub fn register_played(&self, info: &LaunchInfo, target: LaunchTarget) -> Instance {
         self.add(info, target, true)
     }
@@ -496,9 +434,11 @@ impl Tracker {
             micro_size: None,
             applied_limits: Limits::default(),
             held: false,
+            advice: None,
+            next: Vec::new(),
+            universe_id: info.universe_id,
         };
         let mut entries = self.entries();
-        // The account has a new client: nothing is waiting to bring back an older one any more.
         for e in entries.iter_mut().filter(|e| e.inst.account_id == info.account_id) {
             e.inst.relaunch_problem = None;
         }
@@ -508,8 +448,6 @@ impl Tracker {
         inst
     }
 
-    /// The running clients a restarted RoALT can follow again: those known to be the client
-    /// itself (not a bootstrapper standing in for it).
     pub fn saved(&self) -> Vec<Saved> {
         self.entries()
             .iter()
@@ -522,9 +460,6 @@ impl Tracker {
             .collect()
     }
 
-    /// Writes `saved` to the database when a client started, changed or ended; when only how
-    /// far their logs were read changed, only if `due` (re-reading a few lines after a restart
-    /// gives the same facts).
     pub fn persist(&self, db: &crate::storage::Db, due: bool) {
         self.persist_spots(db);
         let now = self.saved();
@@ -549,7 +484,6 @@ impl Tracker {
         }
     }
 
-    /// Writes the layout slots to the database when they changed, while `keep_spots` is on.
     fn persist_spots(&self, db: &crate::storage::Db) {
         if !self.keep_spots.load(Ordering::Relaxed) {
             return;
@@ -566,10 +500,6 @@ impl Tracker {
         }
     }
 
-    /// Follows clients from before RoALT restarted again (before the first poll): each one
-    /// `readoptable` among the running Roblox clients `roblox`, its log read on from where it
-    /// was. Returns the (pid, start time) of each one followed again.
-    /// `played`: accounts the window layout leaves alone (full quality), given no slot.
     pub fn readopt(&self, saved: Vec<Saved>, roblox: &[ProcInfo], played: &[i64]) -> Vec<(u32, u64)> {
         let mut entries = self.entries();
         let mut out = Vec::new();
@@ -580,11 +510,9 @@ impl Tracker {
             out.push((s.inst.pid, s.start_time));
             let mut e = Entry::new(s.inst, s.btid, Some(s.start_time), true);
             (e.log, e.offset, e.facts, e.in_game_at) = (s.log, s.offset, s.facts, s.in_game_at);
-            // "Minimize on launch" was done with it before.
             e.window_seen = true;
             entries.push(e);
         }
-        // Layout slots in launch order, so new clients go after them, not over them.
         let mut back: Vec<(i64, i64)> = entries
             .iter()
             .filter(|e| e.inst.state != InstanceState::Exited && !played.contains(&e.inst.account_id))
@@ -596,10 +524,8 @@ impl Tracker {
         out
     }
 
-    /// Running ones first, then ended ones (newest first, at most 30 kept).
     pub fn list(&self) -> Vec<Instance> {
         let mut v: Vec<Instance> = self.entries().iter().map(|e| e.inst.clone()).collect();
-        // Running ones in launch order.
         v.sort_by_key(|i| match i.state {
             InstanceState::Exited => (1, -i.ended_at.unwrap_or(0)),
             _ => (0, i.started_at),
@@ -611,16 +537,10 @@ impl Tracker {
         self.entries().iter().find(|e| e.inst.id == id).map(|e| e.inst.clone())
     }
 
-    /// The user asked to close it: its exit is not unexpected (no auto-rejoin, note "Closed").
-    /// Returns the process to close, under the same lock: its pid and the start time it was
-    /// first seen with (None before that). None once it ended or its process is gone, so a
-    /// reused pid is never closed; the next poll ends the entry.
     pub fn mark_closing(&self, id: &str) -> Option<(u32, Option<u64>)> {
         self.mark_restart(id, None)
     }
 
-    /// `mark_closing` for an auto-rejoin or restart of `cause`; a `Mem` one ends as `Mem`, a `Timed`
-    /// one as `Timed`.
     pub fn mark_restart(&self, id: &str, cause: Option<CrashKind>) -> Option<(u32, Option<u64>)> {
         let mut entries = self.entries();
         let e = entries.iter_mut().find(|e| e.inst.id == id && e.inst.state != InstanceState::Exited)?;
@@ -630,19 +550,14 @@ impl Tracker {
         e.alive.then_some((e.inst.pid, e.start_time))
     }
 
-    /// Launches still in a bootstrapper's hands, whose client hasn't appeared: for the panic button.
     pub fn bootstrappers(&self) -> Vec<(u32, Option<u64>)> {
         self.entries().iter().filter(|e| !e.adopted && e.alive && e.inst.state != InstanceState::Exited).map(|e| (e.inst.pid, e.start_time)).collect()
     }
 
-    /// Panic button: every entry, ended ones too, counts as closed by the user, so no rejoin or
-    /// restart waiting for its turn goes ahead (`still_wants_rejoin`).
     pub fn mark_all_closing(&self) {
         self.entries().iter_mut().for_each(|e| e.closing = true);
     }
 
-    /// The crash breaker tripped for this client: `note` ("Gave up after ...") stays its note,
-    /// unless the user closes it.
     pub fn give_up(&self, id: &str, note: String) {
         if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id) {
             if !e.closing {
@@ -653,27 +568,22 @@ impl Tracker {
         }
     }
 
-    /// Clients that ended badly since the last call, oldest first.
-    /// The servers clients reached since the last call: (account id, what to record). A teleport
-    /// counts as a new one; a client followed again after a restart is sorted out by `add_server`.
     pub fn take_servers(&self) -> Vec<(i64, crate::model::ServerVisit)> {
         let mut out = Vec::new();
         for e in self.entries().iter_mut().filter(|e| e.facts.in_game && !e.facts.teleporting) {
             if let (Some(job), Some(place)) = (&e.facts.job_id, e.facts.place_id)
                 && e.server_seen.as_ref() != Some(job)
             {
-                // Where a teleport leads may need a code too, and its log doesn't say.
+                // Roblox's log doesn't say whether a teleport's destination needs an access code.
                 let private = e.server_seen.is_some() || matches!(e.inst.target, LaunchTarget::PrivateLink { .. } | LaunchTarget::PrivateAccess { .. });
                 out.push((e.inst.account_id, crate::model::ServerVisit { place_id: place, job_id: job.clone(), private, joined_at: crate::commands::now_ms() }));
                 e.server_seen = Some(job.clone());
+                e.server_private = private;
             }
         }
         out
     }
 
-    /// Time clients spent in a game since it was last handed out, as (account id, place id, ms):
-    /// counted at each poll (`Played::step`), handed out when a client leaves a game or its place
-    /// or ends, and all of it when `flush` (once a minute, and at exit). Only RoALT's own clients.
     pub fn take_playtime(&self, now: i64, flush: bool) -> Vec<(i64, i64, i64)> {
         let mut out = std::mem::take(&mut *self.unsaved_play.lock().unwrap_or_else(|e| e.into_inner()));
         for e in self.entries().iter_mut() {
@@ -689,7 +599,6 @@ impl Tracker {
         std::mem::take(&mut *self.crashes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// A close that didn't land: its exit counts as unexpected again.
     pub fn clear_closing(&self, id: &str) {
         if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id) {
             e.closing = false;
@@ -698,8 +607,6 @@ impl Tracker {
         }
     }
 
-    /// The account has a client starting, joining or in a game (a disconnected one doesn't
-    /// count: it is waiting to be closed or rejoined).
     pub fn has_live_client(&self, account_id: i64) -> bool {
         self.entries().iter().any(|e| {
             e.inst.account_id == account_id
@@ -707,8 +614,6 @@ impl Tracker {
         })
     }
 
-    /// Reserves the account for one launch: None while it has a live client or another launch
-    /// holds it. Hold the claim until the new client is registered.
     pub fn claim(&self, account_id: i64) -> Option<Claim<'_>> {
         let mut claimed = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
         if claimed.contains(&account_id) || self.has_live_client(account_id) {
@@ -718,39 +623,35 @@ impl Tracker {
         Some(Claim { tracker: self, account_id })
     }
 
-    /// The logs of clients that haven't ended (`logwatch::clean` leaves them).
     pub fn live_logs(&self) -> Vec<PathBuf> {
         self.entries().iter().filter(|e| e.inst.state != InstanceState::Exited).filter_map(|e| e.log.clone()).collect()
     }
 
-    /// A client not ended yet runs as process `pid`.
     pub fn follows(&self, pid: u32) -> bool {
         self.entries().iter().any(|e| e.inst.pid == pid && e.inst.state != InstanceState::Exited)
     }
 
-    /// Binds instance `id` to its client's `log`, read up to `offset` into `facts` (a client RoALT
-    /// didn't launch: `commands::follow_outside`).
     pub fn bind_log(&self, id: &str, log: PathBuf, offset: u64, facts: LogFacts) {
         if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id) {
             (e.log, e.offset, e.facts) = (Some(log), offset, facts);
         }
     }
 
-    /// True while a client RoALT started hasn't ended.
     pub fn any_running(&self) -> bool {
         self.entries().iter().any(|e| e.inst.state != InstanceState::Exited)
     }
 
-    /// How many auto-rejoins in a row led to the client `id` (shown in the UI).
-    pub fn set_rejoins(&self, id: &str, rejoins: u32) {
+    pub fn any_live(&self) -> bool {
+        self.entries().iter().any(|e| e.live())
+    }
+
+    pub fn set_rejoins(&self, id: &str, rejoins: u32, target: &LaunchTarget) {
         if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id) {
             e.inst.rejoins = rejoins;
+            e.inst.target = target.clone();
         }
     }
 
-    /// Sets the client's limits; returns the previous ones and its process (pid, start time)
-    /// once it is known to be the client itself (None while only a bootstrapper is seen).
-    /// None when there is no such running client.
     pub fn set_limits(&self, id: &str, limits: Limits) -> Option<(Limits, Option<(u32, u64)>)> {
         let mut entries = self.entries();
         let e = entries.iter_mut().find(|e| e.inst.id == id && e.inst.state != InstanceState::Exited)?;
@@ -758,14 +659,11 @@ impl Tracker {
         Some((prev, client_of(e)))
     }
 
-    /// The user takes control of a running client or gives it back (`Instance::held`); false when
-    /// there is no such client.
     pub fn set_held(&self, id: &str, on: bool) -> bool {
         let mut entries = self.entries();
         let Some(e) = entries.iter_mut().find(|e| e.inst.id == id && e.inst.state != InstanceState::Exited) else { return false };
         e.inst.held = on;
         if on {
-            // Taken while loading: the launch steps (tiny, minimize, mute, layout) skip it.
             e.window_seen = true;
             e.stop_relaunch();
             (e.timed, e.mem_strikes) = (false, 0);
@@ -773,7 +671,6 @@ impl Tracker {
         true
     }
 
-    /// Opts a running client in or out of anti-AFK; false when there is no such client.
     pub fn set_anti_afk(&self, id: &str, on: bool) -> bool {
         let mut entries = self.entries();
         let Some(e) = entries.iter_mut().find(|e| e.inst.id == id && e.inst.state != InstanceState::Exited) else { return false };
@@ -781,8 +678,6 @@ impl Tracker {
         true
     }
 
-    /// Clients anti-AFK may press keys in: in a game, opted in, not being closed, the client itself
-    /// known. `since`: its last anti-AFK press, else when it reached the game.
     pub fn afk_clients(&self) -> Vec<super::afk::AfkClient> {
         self.entries()
             .iter()
@@ -798,9 +693,6 @@ impl Tracker {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Layout slots for `accounts`, in their order (`reserve`). `batch`: a batch takes its slots up
-    /// front, so they follow the list, not which client loads first; until `end_batch_slots` its
-    /// accounts count as running, so nothing launched meanwhile takes or trims their slots.
     pub fn reserve_slots(&self, accounts: &[i64], batch: bool) {
         let pending = {
             let mut p = self.slots_pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -814,21 +706,17 @@ impl Tracker {
         reserve(&mut self.slots(), accounts, &|a| keep || live.contains(&a));
     }
 
-    /// Accounts whose slot stays theirs: running ones, ones with a rejoin or restart on its way
-    /// (it keeps the slot for the new client), and `pending` (a batch's, still starting).
     fn slot_holders(&self, pending: Vec<i64>) -> Vec<i64> {
         let mut live: Vec<i64> = self
             .entries()
             .iter()
-            .filter(|e| e.inst.state != InstanceState::Exited || e.relaunching.is_some())
+            .filter(|e| e.live())
             .map(|e| e.inst.account_id)
             .collect();
         live.extend(pending);
         live
     }
 
-    /// What a batch of `accounts` would make the slots (account id by slot), without changing
-    /// them, and which accounts have a client (not a running batch's still to start): for the layout preview.
     pub fn preview_slots(&self, accounts: &[i64]) -> (Vec<i64>, Vec<i64>) {
         let live = self.slot_holders(self.pending_slots());
         let keep = self.keep_spots.load(Ordering::Relaxed);
@@ -837,20 +725,15 @@ impl Tracker {
         (slots, self.slot_holders(Vec::new()))
     }
 
-    /// A running batch's accounts, whose slots are kept while they start.
     pub fn pending_slots(&self) -> Vec<i64> {
         self.slots_pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The batch is over: its accounts that didn't start give their slots up (trimmed at the end).
     pub fn end_batch_slots(&self) {
         self.slots_pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.reserve_slots(&[], false);
     }
 
-    /// The slots in this order from now on (the Dashboard's Tile laid them out so). `fit`: as the
-    /// Fit grid; else the next Fit arrival lays every window out again. With `keep_spots`, the other
-    /// remembered accounts keep a slot, after these.
     pub fn set_slots(&self, mut accounts: Vec<i64>, fit: bool) {
         if self.keep_spots.load(Ordering::Relaxed) {
             let rest: Vec<i64> = self.slots().iter().copied().filter(|a| !accounts.contains(a)).collect();
@@ -860,8 +743,6 @@ impl Tracker {
         *self.slots() = accounts;
     }
 
-    /// `Settings::keep_spots` turned on (`saved`: the spots kept from before, of accounts that still
-    /// exist) or off (the spots are forgotten: the next reserve frees those not running).
     pub fn keep_spots(&self, on: bool, saved: Option<Vec<i64>>) {
         self.keep_spots.store(on, Ordering::Relaxed);
         *self.spots_saved.lock().unwrap_or_else(|e| e.into_inner()) = saved.clone().unwrap_or_default();
@@ -870,7 +751,6 @@ impl Tracker {
         }
     }
 
-    /// `account`'s layout slot (reserved now if it has none) and how many slots there are.
     pub fn slot_of(&self, account: i64) -> (usize, usize) {
         if !self.slots().contains(&account) {
             self.reserve_slots(&[account], false);
@@ -879,9 +759,6 @@ impl Tracker {
         (s.iter().position(|&a| a == account).unwrap_or(s.len()), s.len())
     }
 
-    /// Running clients already in a game (or disconnected from one: they keep their slot), past their
-    /// launch steps, that hold a layout slot: (instance id, pid, slot, account id). Loading ones get
-    /// placed when they arrive.
     pub fn slotted(&self) -> Vec<(String, u32, usize, i64)> {
         let slots = self.slots().clone();
         self.entries()
@@ -891,8 +768,6 @@ impl Tracker {
             .collect()
     }
 
-    /// Marks a running client's window as made small at that client size (or back to normal,
-    /// None); false when there is no such client. The tiny sweep keeps it at that size.
     pub fn set_micro(&self, id: &str, small: Option<(u32, u32)>) -> bool {
         let mut entries = self.entries();
         let Some(e) = entries.iter_mut().find(|e| e.inst.id == id && e.inst.state != InstanceState::Exited) else { return false };
@@ -900,10 +775,6 @@ impl Tracker {
         true
     }
 
-    /// Pids of clients that reached a game and whose main window `has_window` sees, for the tiny and
-    /// hide on launch: not while they load, when changing a window waits for a client that is busy
-    /// and may trouble it. Each returned once per instance, also while "Minimize on launch" is off,
-    /// so turning it on later leaves clients already up alone. Windows are looked for outside the lock.
     pub fn first_in_game(&self, has_window: &dyn Fn(u32) -> bool) -> Vec<u32> {
         let waiting: Vec<(String, u32)> = self
             .entries()
@@ -923,14 +794,12 @@ impl Tracker {
             .collect()
     }
 
-    /// Anti-AFK pressed a key in the client at `at` (unix ms).
     pub fn mark_afk(&self, id: &str, at: i64) {
         if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id) {
             e.inst.afk_at = Some(at);
         }
     }
 
-    /// Running clients by (id, pid, start time, limits), for `Limiter::sync`.
     pub fn clients(&self) -> Vec<(String, u32, u64, Limits)> {
         self.entries()
             .iter()
@@ -939,11 +808,6 @@ impl Tracker {
             .collect()
     }
 
-    /// The client's PID for window-only queries (previews, remote input): works even when the
-    /// process's start time couldn't be read (e.g. elevated client), as long as it is adopted, alive
-    /// and the process holding the PID right now is still that client (`same_client`).
-    /// A positive check is reused for `CLIENT_CHECK_TTL`: it opens the process, and lists every
-    /// process for an elevated client.
     pub fn window_pid(&self, id: &str) -> Option<u32> {
         let (pid, t0) = self.window_candidate(id)?;
         let now = Instant::now();
@@ -961,7 +825,6 @@ impl Tracker {
         Some(pid)
     }
 
-    /// As `window_pid`, with the start time the client was checked against.
     pub fn window_client(&self, id: &str) -> Option<super::remote_input::Client> {
         let pid = self.window_pid(id)?;
         let started = self.window_candidate(id).filter(|(p, _)| *p == pid)?.1;
@@ -981,24 +844,20 @@ impl Tracker {
         same_client(procs, pid, t0).then_some(pid)
     }
 
-    /// Running (non-Exited) clients broken down into (in_game_or_joining, disconnected, given_up)
-    /// for Discord's status summary.
-    pub fn status_counts(&self) -> (usize, usize, usize) {
-        let (mut active, mut disconnected, mut given_up) = (0, 0, 0);
+    pub fn status_counts(&self) -> StatusCounts {
+        let mut counts = StatusCounts::default();
         for e in self.entries().iter().filter(|e| e.inst.state != InstanceState::Exited) {
             if e.gave_up.is_some() {
-                given_up += 1;
+                counts.given_up += 1;
             } else if e.inst.state == InstanceState::Disconnected {
-                disconnected += 1;
+                counts.disconnected += 1;
             } else {
-                active += 1;
+                counts.in_game_or_joining += 1;
             }
         }
-        (active, disconnected, given_up)
+        counts
     }
 
-    /// The running clients `limits::plan` lifts, besides the one in front: `runs_free` ones, held
-    /// ones and those of the `full_quality` accounts. The restart and close timers skip them too.
     pub fn free(&self, full_quality: &[i64], now: i64) -> Vec<String> {
         self.entries()
             .iter()
@@ -1007,15 +866,12 @@ impl Tracker {
             .collect()
     }
 
-    /// Still a rejoin case (`wants_rejoin`), checked again after the launch delay: false once
-    /// the user closed it, it reconnected, responds again or was cleared.
-    pub fn still_wants_rejoin(&self, id: &str) -> bool {
-        self.entries().iter().any(|e| e.inst.id == id && !e.closing && e.cause().is_some())
+    pub fn first_loading(&self, now: i64) -> bool {
+        self.entries().iter().any(|e| {
+            e.inst.state != InstanceState::Exited && !e.inst.held && e.in_game_at.is_none() && e.loading_since.is_some_and(|t| now - t < REBIND_MS)
+        })
     }
 
-    /// Still to be relaunched, after a check that took a while: `still_wants_rejoin` (`closed`: RoALT
-    /// closed it for this, so only that it isn't cleared), unless Close all stopped the relaunch or
-    /// the account was launched since it began.
     pub fn relaunch_wanted(&self, id: &str, closed: bool) -> bool {
         let entries = self.entries();
         let Some(me) = entries.iter().find(|e| e.inst.id == id) else { return false };
@@ -1024,7 +880,6 @@ impl Tracker {
             && !entries.iter().any(|e| e.inst.id != id && e.inst.account_id == me.inst.account_id && e.inst.started_at > began)
     }
 
-    /// A relaunch of this client starts (`now`: Unix ms); false if one is at work already.
     pub fn begin_relaunch(&self, id: &str, now: i64) -> bool {
         self.entries().iter_mut().find(|e| e.inst.id == id).is_some_and(|e| {
             e.inst.relaunching = true;
@@ -1032,14 +887,28 @@ impl Tracker {
         })
     }
 
-    /// Why this client's relaunch has to wait (None: it no longer does); the UI shows it.
     pub fn set_relaunch_problem(&self, id: &str, why: Option<String>) {
         if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id && e.relaunching.is_some()) {
             e.inst.relaunch_problem = why;
         }
     }
 
-    /// Not stopped by Close all or a clear (it is over when its task ends).
+    pub fn set_relaunch_at(&self, id: &str, at: Option<i64>) {
+        if let Some(e) = self.entries().iter_mut().find(|e| e.inst.id == id && e.relaunching.is_some()) {
+            e.relaunch_at = at;
+        }
+    }
+
+    pub fn set_next(&self, v: &crate::model::Settings, full_quality: &[i64]) -> bool {
+        let mut changed = false;
+        for e in self.entries().iter_mut() {
+            let next = next_actions(e, v, full_quality.contains(&e.inst.account_id));
+            changed |= next != e.inst.next;
+            e.inst.next = next;
+        }
+        changed
+    }
+
     pub fn is_relaunching(&self, id: &str) -> bool {
         self.entries().iter().any(|e| e.inst.id == id && e.relaunching.is_some())
     }
@@ -1050,13 +919,10 @@ impl Tracker {
         }
     }
 
-    /// What is wrong with the client now, if it is still a rejoin case.
     pub fn cause_of(&self, id: &str) -> Option<CrashKind> {
         self.entries().iter().find(|e| e.inst.id == id).and_then(Entry::cause)
     }
 
-    /// Close all: no relaunch still waiting goes ahead, and an ended client handed out but not yet
-    /// picked up counts as closed by the user.
     pub fn cancel_relaunches(&self) {
         for e in self.entries().iter_mut() {
             e.stop_relaunch();
@@ -1064,39 +930,77 @@ impl Tracker {
         }
     }
 
-    /// Clients still open that are only waiting to be closed and relaunched.
+    pub fn any_returning(&self) -> bool {
+        self.entries().iter().any(|e| e.relaunching.is_some() || matches!(e.inst.state, InstanceState::Starting | InstanceState::Joining))
+    }
+
     pub fn relaunches_open(&self) -> usize {
         self.entries().iter().filter(|e| e.relaunching.is_some() && !e.closing && e.inst.state != InstanceState::Exited && e.cause().is_some()).count()
     }
 
-    /// Clients that got disconnected, crashed or hung since the last call and may be relaunched
-    /// (`wants_rejoin`), each returned once per trouble (again after it got back into a game or
-    /// responds again). Drained whether or not auto-rejoin or auto-restart is on, so turning
-    /// one on later doesn't relaunch old troubles.
+    pub fn stuck_candidates(&self, now: i64) -> Vec<(String, i64)> {
+        self.entries()
+            .iter()
+            .filter(|e| e.stuck_quiet(now) && now - e.stuck_checked_at >= STUCK_GAP_MS)
+            .map(|e| (e.inst.id.clone(), e.inst.account_id))
+            .collect()
+    }
+
+    pub fn stuck_seen(&self, id: &str, kind: PresenceKind, now: i64) {
+        let mut entries = self.entries();
+        let Some(e) = entries.iter_mut().find(|e| e.inst.id == id && e.stuck_quiet(now)) else { return };
+        e.stuck_checked_at = now;
+        match kind {
+            PresenceKind::InGame => e.stuck_strikes = 0,
+            PresenceKind::Online | PresenceKind::Offline => {
+                e.stuck_strikes += 1;
+                log::info!("instance {id}: stuck candidate, its log is quiet and Roblox says {kind:?} (strike {})", e.stuck_strikes);
+                if e.stuck_strikes == STUCK_STRIKES {
+                    log::warn!("instance {id}: {}", super::reasons::STUCK);
+                }
+            }
+            PresenceKind::Studio | PresenceKind::Unknown => {}
+        }
+    }
+
     pub fn take_rejoins(&self) -> Vec<Rejoin> {
         let mut out = Vec::new();
-        for e in self.entries().iter_mut() {
+        let mut entries = self.entries();
+        let live: Vec<Sibling> = entries
+            .iter()
+            .filter(|e| e.inst.state == InstanceState::InGame)
+            .filter_map(|e| Some(Sibling { target: e.inst.target.clone(), place_id: e.facts.place_id?, job_id: e.facts.job_id.clone()? }))
+            .collect();
+        for e in entries.iter_mut() {
             let trouble = e.hung() || e.mem_high() || e.timed || matches!(e.inst.state, InstanceState::Disconnected | InstanceState::Exited);
             if !trouble {
-                // Reconnected, teleported or responding again: later trouble counts again, and
-                // an earlier "Gave up" no longer says anything about it.
                 e.rejoin_seen = false;
                 e.gave_up = None;
                 e.inst.relaunch_problem = None;
             } else if !e.rejoin_seen && !e.inst.held {
-                // A held one's trouble isn't marked seen: given back while disconnected, it is rejoined.
                 e.rejoin_seen = true;
                 if let Some(cause) = e.cause() {
                     let i = &e.inst;
-                    // Kicked for idling: says whether anti-AFK's presses counted in this game.
-                    if e.facts.reason.as_deref().is_some_and(|r| r.ends_with(" 278")) {
+                    // 278: Roblox's idle kick.
+                    if e.facts.reason.as_deref().and_then(super::reasons::code_of) == Some(278) {
                         let last = i.afk_at.map_or_else(|| "never".into(), |t| format!("{} min ago", (crate::commands::now_ms() - t) / 60_000));
                         log::warn!("instance {} kicked for idling (278); anti-AFK on for it: {}, its last press: {last}", i.id, i.anti_afk);
                     }
-                    // A server shutdown (288), a failed join (never reached InGame), or a repeated
-                    // rejoin to a fixed job id falls back to the place instead of looping on a dead server.
-                    let shutdown = e.facts.reason.as_deref().is_some_and(|r| r.ends_with(" 288"));
-                    let fallback_place = shutdown || e.in_game_at.is_none() || i.rejoins > 0;
+                    let policy = super::reasons::policy(e.facts.reason.as_deref());
+                    let fallback_place = policy == Policy::ToPlace || e.in_game_at.is_none() || i.rejoins > 0;
+                    let public = matches!(i.target, LaunchTarget::Place { .. } | LaunchTarget::Server { .. } | LaunchTarget::Universe { .. } | LaunchTarget::FollowUser { .. });
+                    let last_server = (cause == CrashKind::Disconnect
+                        && e.in_game_at.is_some()
+                        && !e.server_private
+                        && e.server_seen == e.facts.job_id
+                        && public
+                        && super::reasons::same_server_ok(e.facts.reason.as_deref()))
+                    .then(|| e.facts.place_id.zip(e.facts.job_id.clone()))
+                    .flatten()
+                    .map(|(place_id, job_id)| LaunchTarget::Server { place_id, job_id });
+                    let rescue = (e.teleport_failed && matches!(cause, CrashKind::Disconnect | CrashKind::Crash))
+                        .then(|| rescue_target(&i.target, e.facts.job_id.as_deref(), &live))
+                        .flatten();
                     out.push(Rejoin {
                         from: i.id.clone(),
                         account_id: i.account_id,
@@ -1104,6 +1008,10 @@ impl Tracker {
                         rejoins: i.rejoins + 1,
                         cause,
                         fallback_place,
+                        policy,
+                        last_server,
+                        rescue,
+                        outage: cause == CrashKind::Disconnect && super::reasons::outage(e.facts.reason.as_deref()),
                     });
                 }
             }
@@ -1111,7 +1019,6 @@ impl Tracker {
         out
     }
 
-    /// What `limits` really applied to each client (`Limiter::in_force`); whether any changed.
     pub fn set_in_force(&self, in_force: &[(String, Limits)]) -> bool {
         let mut changed = false;
         for e in self.entries().iter_mut() {
@@ -1122,22 +1029,17 @@ impl Tracker {
         changed
     }
 
-    /// One memory sample of every running client (`private_mb` reads it, MB), counted against
-    /// its account's `limit_mb` (`metrics::mem_strikes`; 0: off) unless `count` is off: then it is
-    /// only remembered, for the throttle, and the strikes stay. A client over it for `MEM_STRIKES`
-    /// samples in a row is handed out by `take_rejoins` as `Mem`.
-    pub fn check_memory(&self, limit_mb: &dyn Fn(i64) -> u32, count: bool, private_mb: &dyn Fn(u32, u64) -> Option<u64>) {
+    pub fn check_memory(&self, limit_mb: &dyn Fn(&Instance) -> u32, count: bool, private_mb: &dyn Fn(u32, u64) -> Option<u64>) {
         let read: Vec<(String, u32, u64)> = self
             .clients()
             .into_iter()
             .filter_map(|(id, pid, t0, _)| Some((id, pid, private_mb(pid, t0)?)))
             .collect();
-        // One being closed keeps its count (and the memory it is recorded with).
         for e in self.entries().iter_mut().filter(|e| !e.closing) {
             match read.iter().find(|(id, pid, _)| *id == e.inst.id && *pid == e.inst.pid) {
                 Some(&(_, _, mb)) => {
                     if count {
-                        e.mem_strikes = mem_strikes(e.mem_strikes, mb, limit_mb(e.inst.account_id));
+                        e.mem_strikes = mem_strikes(e.mem_strikes, mb, limit_mb(&e.inst));
                     }
                     e.mem_mb = mb;
                 }
@@ -1147,22 +1049,38 @@ impl Tracker {
         }
     }
 
-    /// Marks the clients in a game that have run for `restart_h` hours (0: off) as due for a timed
-    /// restart; `take_rejoins` hands them out as `Timed`. Not the `skip` ids (the ones the user
-    /// plays or has in front), and none while `hold` (a launch, batch or rejoin runs): those wait.
     pub fn check_uptime(&self, restart_h: u32, now: i64, skip: &[String], hold: bool) {
-        // Held, not reset: a restart under way (which is such a launch itself) stays wanted.
-        if hold && restart_h > 0 {
+        let mut entries = self.entries();
+        let eligible = |e: &Entry| restart_h > 0 && !e.closing && e.inst.state == InstanceState::InGame && !e.inst.held && e.inst.note.is_none() && !skip.contains(&e.inst.id);
+        for e in entries.iter_mut() {
+            e.restart_at = None;
+            if !e.closing && !eligible(e) && !(hold && restart_h > 0) {
+                e.timed = false;
+            }
+        }
+        let busy = entries.iter().any(|e| {
+            matches!(e.inst.state, InstanceState::Starting | InstanceState::Joining)
+                || (e.inst.state != InstanceState::Exited && ((e.timed && (!e.rejoin_seen || e.relaunching.is_some())) || e.timed_restart))
+        });
+        let in_game = entries.iter().filter(|e| eligible(e)).count() as i64;
+        let mut due: Vec<&mut Entry> = entries.iter_mut().filter(|e| eligible(e) && !e.timed).collect();
+        if due.is_empty() {
             return;
         }
+        due.sort_by_key(|e| e.inst.started_at);
         let after = i64::from(restart_h) * 3_600_000;
-        for e in self.entries().iter_mut().filter(|e| !e.closing) {
-            e.timed = restart_h > 0 && e.inst.state == InstanceState::InGame && now - e.inst.started_at >= after && !skip.contains(&e.inst.id);
+        let gap = (after / in_game).max(MIN_TIMED_GAP_MS);
+        let starts: Vec<i64> = due.iter().map(|e| e.inst.started_at).collect();
+        let mut last = self.last_timed.lock().unwrap_or_else(|e| e.into_inner());
+        for (e, t) in due.iter_mut().zip(schedule(&starts, after, gap, *last)) {
+            e.restart_at = Some(t);
+        }
+        if !hold && !busy && due[0].restart_at.is_some_and(|t| t <= now) {
+            due[0].timed = true;
+            *last = Some(now);
         }
     }
 
-    /// The running clients whose account's run began `close_h` hours ago (0: off): to be closed,
-    /// and not launched again. Not the `skip` ids, nor one already closing.
     pub fn close_due(&self, close_h: u32, now: i64, skip: &[String]) -> Vec<String> {
         let after = i64::from(close_h) * 3_600_000;
         self.entries()
@@ -1172,7 +1090,14 @@ impl Tracker {
             .collect()
     }
 
-    /// A relaunch (`to`) goes on with the run its old client (`from`) was of.
+    pub fn newest_closable(&self, skip: &[String], keep_accounts: &[i64]) -> Option<String> {
+        self.entries()
+            .iter()
+            .filter(|e| !e.closing && e.inst.state != InstanceState::Exited && !skip.contains(&e.inst.id) && !keep_accounts.contains(&e.inst.account_id))
+            .max_by_key(|e| e.inst.started_at)
+            .map(|e| e.inst.id.clone())
+    }
+
     pub fn carry_session(&self, to: &str, from: &str) {
         let mut entries = self.entries();
         let Some(at) = entries.iter().find(|e| e.inst.id == from).map(|e| e.session_at) else { return };
@@ -1181,8 +1106,6 @@ impl Tracker {
         }
     }
 
-    /// Brings each running client's `throttled` to its last memory sample against `limit_mb`
-    /// (`metrics::mem_throttled`; 0: off). The ids held, and whether any changed.
     pub fn throttle(&self, limit_mb: u32) -> (Vec<String>, bool) {
         let (mut held, mut changed) = (Vec::new(), false);
         for e in self.entries().iter_mut().filter(|e| e.inst.state != InstanceState::Exited) {
@@ -1196,10 +1119,8 @@ impl Tracker {
         (held, changed)
     }
 
-    /// Forgets ended entries.
     pub fn clear_ended(&self) {
         let mut entries = self.entries();
-        // Playtime not handed out yet goes to the next `take_playtime` with them gone.
         let mut unsaved = self.unsaved_play.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| {
             let keep = e.inst.state != InstanceState::Exited;
@@ -1212,26 +1133,10 @@ impl Tracker {
         });
     }
 
-    /// Runs for the app's lifetime (started in setup). Once a second: process liveness by
-    /// (pid, start time); binds each entry to its log (`logwatch::find_log` by browser tracker
-    /// id) and reads new lines; maps facts to states (Joining / InGame / Disconnected; note
-    /// "Signed in as another account" when the log's userid differs from the account's,
-    /// "Roblox wants a human check", "Replaced by another Roblox client"); when a process ends
-    /// before reaching the game within 120 s, looks for a new client whose log names the same
-    /// browser tracker id (Roblox's updater relaunches with a new PID) and rebinds to it;
-    /// otherwise marks it Exited (note "Closed" if mark_closing was called, else "Closed
-    /// unexpectedly"). A client whose window doesn't respond for 30 polls is hung (note "Not
-    /// responding"). Clients that ended badly go to the crash history. Emits
-    /// `instances://changed` whenever an entry changes. The bootstrapper case
-    /// (`via_bootstrapper`): the started PID is the bootstrapper; bind to the client by log.
-    /// Each poll also brings the clients to their limits (`limits::plan`: the adaptive manager
-    /// by the window in front, fair cap, default trim, auto-spread), and every 10 s samples their memory
-    /// for the memory restart (not while a launch or batch runs). With `clean_logs`, Roblox's old
-    /// logs go hourly (`logwatch::clean`).
     pub fn spawn(app: AppHandle) {
         restore(&app);
         super::resize::start();
-        // Not on this thread: changing a window waits for its client.
+        // Window calls block while the client is busy.
         std::thread::spawn(super::window::recover);
         tauri::async_runtime::spawn(async move {
             let mut tick: u64 = 0;
@@ -1241,25 +1146,11 @@ impl Tracker {
                 let handle = app.clone();
                 let (moved, rejoins, throttle_moved) = tauri::async_runtime::spawn_blocking(move || {
                     let s = handle.state::<crate::App>();
-                    // Polled every second: a settings error is said once, until it reads again.
-                    static SETTINGS_BAD: AtomicBool = AtomicBool::new(false);
-                    let v = match s.db.settings() {
-                        Ok(v) => {
-                            SETTINGS_BAD.store(false, Ordering::Relaxed);
-                            v
-                        }
-                        Err(e) => {
-                            if !SETTINGS_BAD.swap(true, Ordering::Relaxed) {
-                                log::warn!("tracker: could not read settings, using defaults: {e}");
-                            }
-                            crate::model::Settings::default()
-                        }
-                    };
+                    let v = settings_or_default(&s);
                     let user_of = |account_id| {
                         s.db.account(account_id)
                             .inspect_err(|e| {
                                 if !matches!(e, crate::error::AppError::NotFound) {
-                                    // Polled every second: debug, not warn.
                                     log::debug!("tracker: could not read account {account_id}, wrong-account check off: {e}");
                                 }
                             })
@@ -1272,107 +1163,118 @@ impl Tracker {
                         ONCE.call_once(|| log::warn!("LOCALAPPDATA not set: Roblox client logs can't be followed"));
                     }
                     let moved = s.tracker.poll(dir.as_deref(), &Live, &user_of, crate::commands::now_ms());
-                    // The shared login files are held only while RoALT's clients run (or launch).
                     s.multi.release_if(|| !s.tracker.any_running());
-                    // Also gives a client re-adopted under a new pid its limits again.
                     let clients = s.tracker.clients();
                     super::resize::set_clients(clients.iter().map(|c| c.1).collect());
                     let was_held: Vec<String> = if v.mem_throttle.mb > 0 { s.tracker.list().into_iter().filter(|i| i.throttled).map(|i| i.id).collect() } else { Vec::new() };
                     let (held, throttle_moved) = s.tracker.throttle(v.mem_throttle.mb);
                     for i in held.iter().filter(|id| !was_held.contains(id)).filter_map(|id| s.tracker.get(id)) {
+                        crate::activity::record(&handle, Some(i.account_id), Some(&i.id), crate::model::ActivityKind::Throttled, None);
                         crate::discord::throttled(&handle, i.account_id);
                     }
-                    // With no client too: the last one's limits and job handle are forgotten.
                     let plan = if clients.is_empty() { Vec::new() } else { super::limits::plan_now(&s, &v, &clients, &held) };
                     s.limiter.sync(&plan);
                     let throttle_moved = s.tracker.set_in_force(&s.limiter.in_force()) || throttle_moved;
-                    // Once per client, without taking the focus.
+                    let played = if clients.is_empty() || v.close_after_h == 0 { Vec::new() } else { super::limits::played(&s) };
+                    let throttle_moved = s.tracker.set_next(&v, &played) || throttle_moved;
                     for pid in s.tracker.first_in_game(&|pid| process::main_window(pid).is_some()) {
-                        let id = clients.iter().find(|c| c.1 == pid).map(|c| c.0.clone());
-                        let inst = id.as_deref().and_then(|id| s.tracker.get(id));
-                        // Its account's own performance profile over Settings: tiny, minimize, mute.
-                        let own = inst.as_ref().and_then(|i| s.db.account(i.account_id).ok()?.profile);
-                        // Only this client's: the layout below places the others too, at Settings' size.
-                        let mine = crate::performance::overlay(&v, own.as_ref());
-                        // Full quality: it mustn't be tiny, minimized or muted.
-                        let full_quality = inst.as_ref().is_some_and(|i| super::limits::played(&s).contains(&i.account_id));
-                        let size = (mine.micro_width, mine.micro_height);
-                        // In the window layout: this client's slot, and every other one's again when a Fit
-                        // grid changed size. The accounts the user plays keep their window, as with tiny and minimize.
-                        let (places, round) = match (full_quality, id.as_deref(), inst.as_ref()) {
-                            (false, Some(id), Some(inst)) => plan_layout(&handle, &s, &v, Some((id, pid, inst.account_id))),
-                            _ => (Vec::new(), 0),
-                        };
-                        let layout_app = handle.clone();
-                        // A layout replaces "Tiny on launch" (also for a minimized arrival it leaves alone),
-                        // and a minimized client stays so either way.
-                        let in_layout = !full_quality && v.window_layout != WindowLayout::Off;
-                        let visible = matches!(process::main_window(pid), Some((_, false)));
-                        let tiny = id.filter(|id| !in_layout && visible && mine.tiny_on_launch && !full_quality && s.tracker.set_micro(id, Some(size)));
-                        let minimize = mine.minimize_on_launch && !full_quality;
-                        // The accounts the user plays keep their sound, as they keep their window.
-                        let mute = mine.mute_on_launch && !full_quality;
-                        log::info!("client {pid}: in a game; placing {} window(s), making it tiny: {}, minimizing it: {minimize}, muting it: {mute}", places.len(), tiny.is_some());
-                        // Not on this thread: a busy client's ShowWindow would stop every poll.
-                        tauri::async_runtime::spawn_blocking(move || {
-                            // This client's own place always runs: its minimize follows.
-                            do_places(&layout_app, places, 1, round);
-                            if let Some(id) = tiny
-                                && let Err(e) = super::window::micro(&id, pid, true, size)
-                            {
-                                log::debug!("instance {id}: not made tiny at launch: {e}");
-                            }
-                            if minimize {
-                                super::window::hide_on_launch(pid);
-                            }
-                            // Last: it may wait seconds for the client's audio. Always set, unmuted when
-                            // the setting is off or the client is full quality: Windows can carry one
-                            // client's mute over to the next one.
-                            if !super::audio::set_mute(pid, mute) {
-                                log::info!("client {pid}: no audio session found to set muted: {mute}");
-                            }
-                        });
+                        apply_launch_steps(&handle, &s, &v, &clients, pid);
                     }
-                    // Tiny clients stay at their size. One round at a time, off this thread.
                     static SWEEPING: AtomicBool = AtomicBool::new(false);
                     if !clients.is_empty() && !SWEEPING.swap(true, Ordering::Relaxed) {
                         let size = (v.micro_width, v.micro_height);
-                        // Each at the size it was made small at (a layout cell can differ from Settings').
                         let list: Vec<_> = clients.iter().map(|c| (c.1, s.tracker.get(&c.0).filter(|i| i.micro).map(|i| i.micro_size.unwrap_or(size)))).collect();
                         tauri::async_runtime::spawn_blocking(move || {
                             super::window::sweep(&list);
                             SWEEPING.store(false, Ordering::Relaxed);
                         });
                     }
-                    // Restarts wait (not reset) while a launch, batch or rejoin runs; the throttle doesn't.
+                    static RETITLING: AtomicBool = AtomicBool::new(false);
+                    if tick.is_multiple_of(2) && !RETITLING.load(Ordering::Relaxed) && ((v.window_titles != WindowTitles::Off && !clients.is_empty()) || super::window::retitled()) {
+                        RETITLING.store(true, Ordering::Relaxed);
+                        let accounts = if v.window_titles == WindowTitles::Off { Vec::new() } else { s.db.accounts().unwrap_or_default() };
+                        let insts = s.tracker.list();
+                        let want: Vec<_> = clients
+                            .iter()
+                            .map(|c| {
+                                let title = insts.iter().find(|i| i.id == c.0).and_then(|i| {
+                                    let a = accounts.iter().find(|a| a.id == i.account_id)?;
+                                    window_title(v.window_titles, a, i.place_id.and_then(|p| crate::commands::cached_game_name(&s, p)).as_deref(), v.streamer_mode)
+                                });
+                                (c.1, title)
+                            })
+                            .collect();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            super::window::retitle(&want);
+                            RETITLING.store(false, Ordering::Relaxed);
+                        });
+                    }
+                    static STUCK_CHECKING: AtomicBool = AtomicBool::new(false);
+                    if v.stuck_detect && tick.is_multiple_of(60) && !STUCK_CHECKING.load(Ordering::Relaxed) {
+                        let candidates = s.tracker.stuck_candidates(crate::commands::now_ms());
+                        if !candidates.is_empty() {
+                            STUCK_CHECKING.store(true, Ordering::Relaxed);
+                            let app = handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let s = app.state::<crate::App>();
+                                for (id, account_id) in candidates {
+                                    let Ok(a) = s.db.account(account_id) else { continue };
+                                    if let Some(p) = crate::commands::own_presence(&s, &a).await {
+                                        s.tracker.stuck_seen(&id, p.kind, crate::commands::now_ms());
+                                    }
+                                }
+                                STUCK_CHECKING.store(false, Ordering::Relaxed);
+                            });
+                        }
+                    }
                     if tick.is_multiple_of(10) && !clients.is_empty() {
                         let mb = |pid, t0| super::metrics::read(pid, t0).map(|r| r.private >> 20);
-                        // An account's own profile can set its limit.
-                        let profiles = s.db.account_profiles().unwrap_or_default();
-                        let limit = |account| profiles.get(&account).and_then(|p| p.mem_restart_mb).unwrap_or(v.mem_restart_mb);
+                        let (profiles, rules) = (s.db.account_profiles().unwrap_or_default(), s.db.game_rules().unwrap_or_default());
+                        let rule = |i: &Instance| rules.get(&i.universe_id?)?.profile.mem_restart_mb;
+                        let limit = |i: &Instance| profiles.get(&i.account_id).and_then(|p| p.mem_restart_mb).or_else(|| rule(i)).unwrap_or(v.mem_restart_mb);
                         s.tracker.check_memory(&limit, !s.bulk.any_busy(), &mb);
-                        // The timers: never the clients the user plays or has in front.
-                        if v.restart_every_h > 0 || v.close_after_h > 0 {
-                            let now = crate::commands::now_ms();
+                        let protected = |now| {
                             let mut skip = s.tracker.free(&super::limits::played(&s), now);
                             let front = process::foreground_pid();
                             skip.extend(clients.iter().filter(|c| Some(c.1) == front).map(|c| c.0.clone()));
+                            skip
+                        };
+                        if v.restart_every_h > 0 || v.close_after_h > 0 {
+                            let now = crate::commands::now_ms();
+                            let skip = protected(now);
                             s.tracker.check_uptime(v.restart_every_h, now, &skip, s.bulk.any_busy());
                             for id in s.tracker.close_due(v.close_after_h, now, &skip) {
                                 log::info!("instance {id} closed: its run reached {} h", v.close_after_h);
                                 let handle = handle.clone();
                                 tauri::async_runtime::spawn(async move {
-                                    if let Err(e) = crate::commands::close_timed(&handle, &id).await {
+                                    if let Err(e) = crate::commands::close_timed(&handle, &id, |name| tr!("{name} was closed: its run reached the time set in Settings.", name = name), "timer").await {
                                         log::warn!("instance {id} not closed on its timer: {e}");
                                     }
                                 });
                             }
                         } else {
-                            // Switched off since: nothing stays due.
                             s.tracker.check_uptime(0, 0, &[], false);
                         }
+                        static PRESSURE: std::sync::LazyLock<Mutex<crate::discord::Sustained>> = std::sync::LazyLock::new(Default::default);
+                        let mut pressure = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+                        let limit = f64::from(v.mem_pressure_close_pct);
+                        let over = limit > 0.0 && !s.bulk.any_busy() && s.metrics.system().is_some_and(|u| u.mem_total_mb > 0.0 && u.mem_used_mb / u.mem_total_mb * 100.0 >= limit);
+                        if pressure.step(over, Instant::now(), Duration::from_secs(60)) {
+                            *pressure = Default::default();
+                            let skip = protected(crate::commands::now_ms());
+                            let keep: Vec<i64> = s.db.accounts().unwrap_or_default().iter().filter(|a| a.main).map(|a| a.id).collect();
+                            if let Some(id) = s.tracker.newest_closable(&skip, &keep) {
+                                let pct = v.mem_pressure_close_pct;
+                                log::info!("instance {id} closed: the PC's memory stayed over {pct}% for a minute");
+                                let handle = handle.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(e) = crate::commands::close_timed(&handle, &id, |name| tr!("{name} was closed: this PC's memory stayed over {pct}%.", name = name, pct = pct), "memory").await {
+                                        log::warn!("instance {id} not closed under memory pressure: {e}");
+                                    }
+                                });
+                            }
+                        }
                     }
-                    // Roblox's own logs: 30 s after start, then hourly.
                     if v.clean_logs
                         && tick % 3600 == 30
                         && let Some(dir) = logwatch::logs_dir()
@@ -1393,7 +1295,6 @@ impl Tracker {
                         log::warn!("could not record playtime: {e}");
                     }
                     for mut c in s.tracker.take_crashes() {
-                        // Asked now: the limiter forgets a gone client at its next sync.
                         c.clues.push_str(&format!("; RoALT's limits at the end: {}", s.limiter.at_end(&c.instance_id, c.pid)));
                         log::warn!(
                             "instance {} of account {} ended: {:?}, given up on after {} s (gone after {:?} ms), place {:?}, reason {:?}",
@@ -1418,14 +1319,11 @@ impl Tracker {
                         if let Err(e) = s.db.add_crash(&row) {
                             log::warn!("could not record the end of instance {}: {e}", c.instance_id);
                         }
-                        // RoALT closed that one itself, for its memory or its timer.
                         if !matches!(c.kind, CrashKind::Mem | CrashKind::Timed) {
                             let handle = handle.clone();
                             std::thread::spawn(move || {
-                                // Kept with the recorded end: the crash history words it.
                                 let verdict = super::autopsy::report(&c);
                                 match handle.state::<crate::App>().db.set_crash_verdict(&c.instance_id, verdict.code()) {
-                                    // The lists of ends were read before it was known.
                                     Ok(()) => crate::commands::instances_changed(&handle),
                                     Err(e) => log::warn!("could not record the autopsy's verdict for instance {}: {e}", c.instance_id),
                                 }
@@ -1443,34 +1341,34 @@ impl Tracker {
                 for t in &moved {
                     let (b, a) = (&t.before, &t.after);
                     if b.state != a.state || b.note != a.note {
-                        // Ordinary progress (and the user's own close) at info; problems at warn.
                         let problem = a.state == InstanceState::Disconnected || a.note.as_ref().is_some_and(|n| *n != closed());
                         let level = if problem { log::Level::Warn } else { log::Level::Info };
                         let note = a.note.as_deref().unwrap_or("");
                         log::log!(level, "instance {} of account {}: {:?} -> {:?} {note}", a.id, a.account_id, b.state, a.state);
-                        // Launches from any path slow down for this, until one gets through.
                         let bulk = &app.state::<crate::App>().bulk;
                         if a.note != b.note && a.note.as_ref().is_some_and(|n| *n == auth_failed()) {
                             bulk.refused();
                         } else if a.state == InstanceState::InGame && b.state != InstanceState::InGame {
                             bulk.got_through();
+                            super::rejoin::got_through(&app);
                         }
                     }
                 }
+                super::multi::note(&app, &moved);
                 if moved.iter().any(|t| t.after.state == InstanceState::Exited && t.before.state != InstanceState::Exited) {
                     crate::commands::sweep_tray_copies(&app);
                 }
+                super::rejoin::handle(&app, rejoins);
                 if !moved.is_empty() || throttle_moved {
                     crate::commands::instances_changed(&app);
+                    crate::activity::transitions(&app, &moved);
                     crate::discord::transitions(&app, &moved);
                 }
-                super::rejoin::handle(&app, rejoins);
+                super::rejoin::end_outage_if_idle(&app);
             }
         });
     }
 
-    /// One round over the running entries; what the UI sees of each one that changed (none:
-    /// nothing changed). The files and processes are looked at on copies, outside the lock.
     fn poll(&self, dir: Option<&Path>, procs: &dyn Procs, user_of: &dyn Fn(i64) -> Option<i64>, now: i64) -> Vec<Transition> {
         let mut work: Vec<Entry> = self.entries().iter().filter(|e| e.inst.state != InstanceState::Exited).cloned().collect();
         if work.is_empty() {
@@ -1480,36 +1378,34 @@ impl Tracker {
         let mut taken_logs: Vec<PathBuf> = work.iter().filter_map(|e| e.log.clone()).collect();
         let all_btids: Vec<(String, i64)> = work.iter().filter(|e| e.btid != 0).map(|e| (e.inst.id.clone(), e.btid)).collect();
         let mut roblox = None;
+        let mut logs = None;
         for e in &mut work {
             if !e.user_checked {
                 e.expected_user = user_of(e.inst.account_id);
                 e.user_checked = true;
             }
             let other_btids: Vec<i64> = all_btids.iter().filter(|(id, _)| *id != e.inst.id).map(|(_, b)| *b).collect();
-            observe(e, dir, procs, &mut roblox, &mut taken, &mut taken_logs, &other_btids, now);
+            observe(e, dir, procs, &mut roblox, &mut logs, &mut taken, &mut taken_logs, &other_btids, now);
         }
         let mut entries = self.entries();
         let mut moved = Vec::new();
         for w in work {
-            // Only this loop ends entries, so a running one is still there.
             let Some(e) = entries.iter_mut().find(|e| e.inst.id == w.inst.id) else { continue };
-            // A close that reached only the bootstrapper doesn't cover the client it started.
             let closing = e.closing && (e.adopted || !w.adopted);
             let old = std::mem::replace(e, w);
             e.closing = closing;
-            // set_rejoins / set_limits / give_up / set_anti_afk / mark_afk may have run since the
-            // copy was taken.
             e.inst.rejoins = old.inst.rejoins;
             (e.inst.limits, e.inst.applied_limits) = (old.inst.limits, old.inst.applied_limits);
             (e.inst.anti_afk, e.inst.afk_at) = (old.inst.anti_afk, old.inst.afk_at);
             (e.inst.throttled, e.inst.micro, e.inst.micro_size, e.window_seen) = (old.inst.throttled, old.inst.micro, old.inst.micro_size, old.window_seen);
-            (e.gave_up, e.relaunching) = (old.gave_up, old.relaunching);
+            (e.gave_up, e.relaunching, e.relaunch_at) = (old.gave_up, old.relaunching, old.relaunch_at);
             (e.inst.relaunching, e.inst.relaunch_problem) = (old.inst.relaunching, old.inst.relaunch_problem.clone());
             let had_game = old.in_game_at.is_some();
             (e.mem_strikes, e.mem_mb, e.mem_restart) = (old.mem_strikes, old.mem_mb, old.mem_restart);
             (e.timed, e.timed_restart, e.session_at) = (old.timed, old.timed_restart, old.session_at);
-            // take_playtime may have handed its time out since (the exit flush): not counted twice.
             e.played = old.played.clone();
+            e.stuck_checked_at = old.stuck_checked_at;
+            e.stuck_strikes = if e.log_grew_at == old.log_grew_at { old.stuck_strikes } else { 0 };
             if let Some(kind) = settle(e, now) {
                 self.crashes.lock().unwrap_or_else(|e| e.into_inner()).push(ended(e, kind, now));
             }
@@ -1522,18 +1418,81 @@ impl Tracker {
     }
 }
 
-/// Where `Settings::keep_spots` keeps the layout slots (account ids by slot), beside the settings.
 pub const SPOTS_KEY: &str = "layout_spots";
 
-/// The layout slots kept in the database, without accounts removed since.
+pub(crate) fn window_title(mode: WindowTitles, a: &AccountSummary, game: Option<&str>, streamer: bool) -> Option<String> {
+    let name = match mode {
+        WindowTitles::Off => return None,
+        _ if streamer => crate::launcher::bulk::shown_name(a, true),
+        WindowTitles::Alias => crate::launcher::bulk::name_of(a),
+        WindowTitles::Username => a.username.clone(),
+    };
+    let cap = |t: &str| t.chars().take(60).collect::<String>();
+    Some(match game {
+        Some(g) => format!("{} · {} - Roblox", cap(&name), cap(g)),
+        None => format!("{} - Roblox", cap(&name)),
+    })
+}
+
 pub fn saved_spots(db: &crate::storage::Db) -> Vec<i64> {
     let spots: Vec<i64> = db.setting_value(SPOTS_KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
     let accounts = db.accounts().unwrap_or_default();
     spots.into_iter().filter(|id| accounts.iter().any(|a| a.id == *id)).collect()
 }
 
-/// Follows the clients saved before RoALT closed again (`readopt`), as its own (not multi-
-/// instance survivors); the saved ones no longer running go from the database.
+fn settings_or_default(s: &crate::App) -> crate::model::Settings {
+    static SETTINGS_BAD: AtomicBool = AtomicBool::new(false);
+    match s.db.settings() {
+        Ok(v) => {
+            SETTINGS_BAD.store(false, Ordering::Relaxed);
+            v
+        }
+        Err(e) => {
+            if !SETTINGS_BAD.swap(true, Ordering::Relaxed) {
+                log::warn!("tracker: could not read settings, using defaults: {e}");
+            }
+            crate::model::Settings::default()
+        }
+    }
+}
+
+fn apply_launch_steps(handle: &AppHandle, s: &crate::App, v: &crate::model::Settings, clients: &[(String, u32, u64, Limits)], pid: u32) {
+    let id = clients.iter().find(|(_, client_pid, ..)| *client_pid == pid).map(|(id, ..)| id.clone());
+    let inst = id.as_deref().and_then(|id| s.tracker.get(id));
+    let own = inst.as_ref().and_then(|i| s.db.account(i.account_id).ok()?.profile);
+    let rule = inst.as_ref().and_then(|i| s.db.game_rule_for(i));
+    let mine = crate::performance::layered(v, rule.as_ref(), own.as_ref());
+    let full_quality = inst.as_ref().is_some_and(|i| super::limits::played(s).contains(&i.account_id));
+    let size = (mine.micro_width, mine.micro_height);
+    let (places, round) = match (full_quality, id.as_deref(), inst.as_ref()) {
+        (false, Some(id), Some(inst)) => plan_layout(handle, s, v, Some((id, pid, inst.account_id))),
+        _ => (Vec::new(), 0),
+    };
+    let layout_app = handle.clone();
+    let in_layout = !full_quality && v.window_layout != WindowLayout::Off;
+    let visible = matches!(process::main_window(pid), Some((_, false)));
+    let tiny = id.filter(|id| !in_layout && visible && mine.tiny_on_launch && !full_quality && s.tracker.set_micro(id, Some(size)));
+    let minimize = mine.minimize_on_launch && !full_quality;
+    let mute = mine.mute_on_launch && !full_quality;
+    log::info!("client {pid}: in a game; placing {} window(s), making it tiny: {}, minimizing it: {minimize}, muting it: {mute}", places.len(), tiny.is_some());
+    // ShowWindow blocks while the client is busy.
+    tauri::async_runtime::spawn_blocking(move || {
+        do_places(&layout_app, places, 1, round);
+        if let Some(id) = tiny
+            && let Err(e) = super::window::micro(&id, pid, true, size)
+        {
+            log::debug!("instance {id}: not made tiny at launch: {e}");
+        }
+        if minimize {
+            super::window::hide_on_launch(pid);
+        }
+        // Windows can carry one client's mute over to the next one.
+        if !super::audio::set_mute(pid, mute) {
+            log::info!("client {pid}: no audio session found to set muted: {mute}");
+        }
+    });
+}
+
 fn restore(app: &AppHandle) {
     let s = app.state::<crate::App>();
     if s.db.settings().is_ok_and(|v| v.keep_spots) {
@@ -1555,7 +1514,6 @@ fn restore(app: &AppHandle) {
     if saved.is_empty() {
         return;
     }
-    // What the database holds, so `persist` drops the ones not followed again.
     *s.tracker.persisted.lock().unwrap_or_else(|e| e.into_inner()) = saved.clone();
     let total = saved.len();
     let roblox = with_unreadable(&saved, process::roblox_processes(), process::unreadable_client);
@@ -1573,9 +1531,6 @@ fn restore(app: &AppHandle) {
     s.tracker.persist(&s.db, true);
 }
 
-/// `roblox`, plus the saved clients Windows won't let be read but that run on (`is_unreadable`,
-/// `process::unreadable_client`), taken at their saved start time. Reading is the only way to check
-/// that, so another Roblox client that took the pid can't be told apart.
 fn with_unreadable(saved: &[Saved], mut roblox: Vec<ProcInfo>, is_unreadable: impl Fn(u32) -> bool) -> Vec<ProcInfo> {
     for s in saved {
         if !roblox.iter().any(|p| p.pid == s.inst.pid) && is_unreadable(s.inst.pid) {
@@ -1586,21 +1541,16 @@ fn with_unreadable(saved: &[Saved], mut roblox: Vec<ProcInfo>, is_unreadable: im
     roblox
 }
 
-/// A saved client to follow again (pure): its pid still runs as a Roblox client started at the
-/// same time, and no entry follows that instance or that process already.
 fn readoptable(s: &Saved, roblox: &[ProcInfo], entries: &[Entry]) -> bool {
     roblox.iter().any(|p| p.pid == s.inst.pid && p.start_time == s.start_time)
         && !entries.iter().any(|e| e.inst.id == s.inst.id || (e.inst.pid == s.inst.pid && e.inst.state != InstanceState::Exited))
 }
 
-/// One client's change in a poll: what the UI saw before and sees now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transition {
     pub before: Instance,
     pub after: Instance,
-    /// It reached a game for the first time in this poll.
     pub first_game: bool,
-    /// What its log's disconnect line said, if any (`LogFacts::reason`).
     pub reason: Option<String>,
 }
 
@@ -1613,35 +1563,68 @@ fn same_client(procs: &dyn Procs, pid: u32, t0: Option<u64>) -> bool {
 }
 
 fn client_of(e: &Entry) -> Option<(u32, u64)> {
-    (e.adopted && e.alive).then_some((e.inst.pid, e.start_time?)).filter(|&(_, t0)| t0 != 0)
+    (e.adopted && e.alive).then_some((e.inst.pid, e.start_time?)).filter(|&(_, t0)| t0 != UNREAD_START)
 }
 
-/// A client to launch again: same account, same target.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rejoin {
-    /// The instance that ended (or is to be closed).
     pub from: String,
     pub account_id: i64,
     pub target: LaunchTarget,
-    /// For the new client: the ended one's `rejoins` + 1.
     pub rejoins: u32,
-    /// Disconnect: an auto-rejoin; crash or hang: an auto-restart.
     pub cause: CrashKind,
-    /// True after a server shutdown (288), failed join, or repeat rejoin: a `Server` target falls
-    /// back to its `Place` so RoALT doesn't loop on a dead job id.
     pub fallback_place: bool,
+    pub policy: Policy,
+    pub last_server: Option<LaunchTarget>,
+    pub rescue: Option<LaunchTarget>,
+    pub outage: bool,
 }
 
-/// Why a client is worth launching again, if it is (pure; the settings and the crash breaker
-/// decide later whether it happens):
-/// - `Disconnect`: Roblox disconnected it (kicked, server shut down, connection lost) and it
-///   still shows the disconnect dialog (no problem note) or then closed by itself;
-/// - `Crash`: it ended by itself ("Closed unexpectedly") with no disconnect in its log. Closing
-///   Roblox's window by hand leaves no trace in its log, so that looks the same;
-/// - `Hang`: its window has not responded for `HANG_POLLS` polls (no other problem note).
-///
-/// Never when the player left (reason 285 / 273) or another client replaced it. `by_itself`: it
-/// ended with the "Closed unexpectedly" note (`Entry::by_itself`).
+struct Sibling {
+    target: LaunchTarget,
+    place_id: i64,
+    job_id: String,
+}
+
+fn rescue_target(target: &LaunchTarget, failed_job: Option<&str>, live: &[Sibling]) -> Option<LaunchTarget> {
+    let same: Vec<_> = live.iter().filter(|s| s.target == *target && Some(s.job_id.as_str()) != failed_job).collect();
+    let on = |s: &Sibling| same.iter().filter(|o| o.place_id == s.place_id && o.job_id == s.job_id).count();
+    let (_, newest_of_most) = same.iter().enumerate().max_by_key(|(n, s)| (on(s), *n))?;
+    Some(LaunchTarget::Server { place_id: newest_of_most.place_id, job_id: newest_of_most.job_id.clone() })
+}
+
+fn next_actions(e: &Entry, v: &crate::model::Settings, full_quality: bool) -> Vec<NextAction> {
+    if e.inst.held || e.closing {
+        return Vec::new();
+    }
+    let in_game = e.inst.state == InstanceState::InGame;
+    let afk = (v.anti_afk.enabled && e.inst.anti_afk && in_game)
+        .then(|| e.inst.afk_at.or(e.in_game_at))
+        .flatten()
+        .map(|since| since + i64::from(v.anti_afk.interval_min) * 60_000);
+    let restart = e.restart_at.filter(|_| in_game);
+    let close = (v.close_after_h > 0 && e.inst.state != InstanceState::Exited && !full_quality).then(|| e.session_at + i64::from(v.close_after_h) * 3_600_000);
+    let mut next: Vec<NextAction> = [(NextKind::Relaunch, e.relaunch_at), (NextKind::AntiAfk, afk), (NextKind::Restart, restart), (NextKind::Close, close)]
+        .into_iter()
+        .filter_map(|(kind, at)| Some(NextAction { kind, at: at? }))
+        .collect();
+    next.sort_by_key(|n| n.at);
+    next
+}
+
+fn schedule(starts: &[i64], after: i64, gap: i64, last: Option<i64>) -> Vec<i64> {
+    let mut prev = last;
+    starts
+        .iter()
+        .map(|&start| {
+            let t = prev.map_or(start + after, |p| (start + after).max(p + gap));
+            prev = Some(t);
+            t
+        })
+        .collect()
+}
+
+// Roblox logs nothing when its window is closed by hand, so that looks like a crash.
 pub fn wants_rejoin(inst: &Instance, facts: &LogFacts, hung: bool, by_itself: bool) -> Option<CrashKind> {
     if facts.left || facts.replaced {
         return None;
@@ -1657,9 +1640,6 @@ pub fn wants_rejoin(inst: &Instance, facts: &LogFacts, hung: bool, by_itself: bo
     }
 }
 
-/// How a client that just ended ended, when badly: hung, disconnected by Roblox, or gone by
-/// itself (`note` as `state_of` gave it). None for a close by the user, a replacement, a wrong
-/// account or a human check (pure).
 fn crash_kind(facts: &LogFacts, hung: bool, note: Option<&str>) -> Option<CrashKind> {
     if hung {
         Some(CrashKind::Hang)
@@ -1716,12 +1696,10 @@ impl Default for Tracker {
     }
 }
 
-/// The process queries a poll makes (a fixed list in tests).
 trait Procs {
     fn start_time(&self, pid: u32) -> Option<u64>;
     fn roblox(&self) -> Vec<ProcInfo>;
     fn hung(&self, pid: u32) -> bool;
-    /// `start_time` said None, but this client hasn't exited.
     fn unreadable_client(&self, pid: u32) -> bool;
 }
 
@@ -1745,29 +1723,24 @@ impl Procs for Live {
     }
 }
 
-/// The blocking part of a poll for one entry: liveness, rebinding, log binding and reading.
-/// `roblox` lists the Roblox processes at most once per poll; `taken` holds the PIDs entries follow;
-/// `taken_logs` holds the log paths already bound to live entries; `other_btids` holds other live
-/// entries' browser tracker ids.
 #[allow(clippy::too_many_arguments)]
 fn observe(
     e: &mut Entry,
     dir: Option<&Path>,
     procs: &dyn Procs,
     roblox: &mut Option<Vec<ProcInfo>>,
+    logs: &mut Option<Vec<logwatch::PlayerLog>>,
     taken: &mut Vec<u32>,
     taken_logs: &mut Vec<PathBuf>,
     other_btids: &[i64],
     now: i64,
 ) {
     let seen = procs.start_time(e.inst.pid);
-    // 0: unread so far. The first good read is its identity, else a client read late never matches.
-    if e.start_time == Some(0) {
+    if e.start_time == Some(UNREAD_START) {
         e.start_time = seen;
     }
-    let first = *e.start_time.get_or_insert(seen.unwrap_or(0));
-    // None isn't always gone: Windows can refuse the read of a client that runs on. Exited entries
-    // are never looked at again, so this one call has to be right.
+    let first = *e.start_time.get_or_insert(seen.unwrap_or(UNREAD_START));
+    // None isn't always gone: Windows can refuse to read a client that runs on.
     let unreadable = seen.is_none() && procs.unreadable_client(e.inst.pid);
     e.alive = seen == Some(first) || unreadable;
     if unreadable && !e.unreadable_said {
@@ -1782,28 +1755,21 @@ fn observe(
     if !e.adopted && !e.alive {
         e.gone_at.get_or_insert(now);
     }
-    // ponytail: one window enumeration per client per poll; batch them if clients number hundreds.
-    // Kept once it is gone, so a hung client RoALT then closed still ends as hung.
     if e.alive && e.adopted {
         e.hung_polls = if procs.hung(e.inst.pid) { e.hung_polls.saturating_add(1) } else { 0 };
     }
     let Some(dir) = dir else { return };
-    // Read back from the database: a value too large must not panic.
     let launched = UNIX_EPOCH.checked_add(Duration::from_millis(e.inst.started_at.max(0) as u64)).unwrap_or(UNIX_EPOCH);
-    // A client starts after the launch (whole seconds: one of slack) and after the process it
-    // replaces or that started it.
     let after = first.max(u64::try_from(e.inst.started_at / 1000 - 1).unwrap_or(0));
 
-    // Roblox's updater relaunched it: a log created after the dead client's own (which is
-    // created within seconds of its start) names the same tracker id (or the account's user id).
-    // Judged by creation time, not by the bound path: the dead client may have died before its log
-    // was bound, or the relaunch's log may have been bound to the dead PID.
+    // Roblox's updater relaunched it: a newer log names the same tracker id (or user id).
     if !e.alive && e.adopted && may_appear(e, now) {
-        let relaunch_log = logwatch::find_log(dir, e.btid, launched)
+        let logs: &[logwatch::PlayerLog] = logs.get_or_insert_with(|| logwatch::player_logs(dir));
+        let relaunch_log = logwatch::find_log_in(logs, e.btid, launched)
             .filter(|p| created_secs(p).is_some_and(|c| c > after + LOG_SKEW_SECS))
             .or_else(|| {
                 e.expected_user
-                    .and_then(|uid| logwatch::find_log_by_user(dir, uid, launched, taken_logs, other_btids))
+                    .and_then(|uid| logwatch::find_log_by_user(logs, uid, launched, taken_logs, other_btids))
                     .filter(|p| created_secs(p).is_some_and(|c| c > after + LOG_SKEW_SECS))
             });
         if let Some(path) = relaunch_log
@@ -1821,9 +1787,10 @@ fn observe(
         }
     }
     if e.log.is_none() {
-        e.log = logwatch::find_log(dir, e.btid, launched).or_else(|| {
+        let logs: &[logwatch::PlayerLog] = logs.get_or_insert_with(|| logwatch::player_logs(dir));
+        e.log = logwatch::find_log_in(logs, e.btid, launched).or_else(|| {
             let uid = e.expected_user?;
-            let path = logwatch::find_log_by_user(dir, uid, launched, taken_logs, other_btids)?;
+            let path = logwatch::find_log_by_user(logs, uid, launched, taken_logs, other_btids)?;
             log::info!("instance {}: bound client log by user id {uid} (browser tracker id not in log)", e.inst.id);
             Some(path)
         });
@@ -1831,7 +1798,6 @@ fn observe(
             taken_logs.push(path.clone());
         }
     }
-    // Behind a bootstrapper: the client is the one that wrote the log.
     if !e.adopted
         && let Some(path) = &e.log
         && let Some(p) = pick_client(roblox.get_or_insert_with(|| procs.roblox()), created_secs(path), after, taken)
@@ -1843,11 +1809,13 @@ fn observe(
         let (account, id) = (e.inst.account_id, &e.inst.id);
         let on_problem = |p: &str, n: usize| {
             let times = if n > 1 { format!(" (x{n})") } else { String::new() };
-            // Read every second and the client repeats its problems: info, not warn.
             log::info!(target: "roblox", "account {account} instance {id}: {p}{times}");
         };
         match logwatch::read_new(path, e.offset, &mut e.facts, on_problem) {
             Ok(offset) => {
+                if offset > e.offset {
+                    e.log_grew_at = now;
+                }
                 if offset > e.offset && e.died_at.is_some_and(|d| now - d >= WRITER_AFTER_MS) {
                     if e.writer_at.is_none() {
                         log::warn!("instance {}: process {} is gone but its log still grows: a client is running", e.inst.id, e.inst.pid);
@@ -1863,7 +1831,6 @@ fn observe(
             }
         }
     }
-    // Who writes that log, if it can be told.
     if e.writer_at.is_some()
         && let Some(p) = pick_client(roblox.get_or_insert_with(|| procs.roblox()), e.log.as_deref().and_then(created_secs), after, taken)
     {
@@ -1879,15 +1846,10 @@ fn adopt(e: &mut Entry, p: ProcInfo, taken: &mut Vec<u32>) {
     e.alive = true;
     e.died_at = None;
     e.writer_at = None;
-    // Its load starts now, not with the bootstrapper or the client it replaces.
     e.loading_since = None;
     taken.push(p.pid);
 }
 
-/// The client that wrote a log: started since `after`, at most `LOG_SKEW_SECS` after the log's
-/// creation (clock/FS slack) and at most `LOG_STARTUP_SECS` before it (Hyperion, antivirus, disk
-/// load). PIDs already followed are skipped. Nothing else counts: a client the user started
-/// themselves must never be taken for RoALT's.
 fn pick_client(procs: &[ProcInfo], log_created: Option<u64>, after: u64, taken: &[u32]) -> Option<ProcInfo> {
     let c = log_created?;
     procs
@@ -1910,9 +1872,6 @@ fn created_secs(path: &Path) -> Option<u64> {
     Some(created.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
-/// Too early to call a vanished client gone: it never reached a game, was not replaced, was
-/// launched under 120 s ago, and wasn't closed (a close that reached only a bootstrapper gets
-/// 5 s for the client it may already have started to show up).
 fn may_appear(e: &Entry, now: i64) -> bool {
     let closed = e.closing && (e.adopted || e.gone_at.is_some_and(|g| now - g >= BOOTSTRAPPER_GRACE_MS));
     e.in_game_at.is_none() && !closed && !e.facts.replaced && now - e.inst.started_at < REBIND_MS
@@ -1920,23 +1879,28 @@ fn may_appear(e: &Entry, now: i64) -> bool {
 
 const BOOTSTRAPPER_GRACE_MS: i64 = 5_000;
 
-/// Recomputes what the UI sees (under the lock, with the current closing flag). Returns how
-/// the client ended when this ended it badly (`crash_kind`).
 fn settle(e: &mut Entry, now: i64) -> Option<CrashKind> {
     if e.facts.in_game && e.in_game_at.is_none() {
         e.in_game_at = Some(now);
     }
     if !e.facts.teleporting {
         e.teleport_at = None;
+        if !e.facts.in_game {
+            e.teleport_failed = false;
+        }
     } else if now - *e.teleport_at.get_or_insert(now) >= TELEPORT_MS {
         log::info!("instance {}: its teleport didn't reach a game in {} s", e.inst.id, TELEPORT_MS / 1000);
         e.facts.teleporting = false;
         e.teleport_at = None;
+        e.teleport_failed = true;
+    }
+    if e.stuck_strikes >= STUCK_STRIKES && !e.facts.disconnected {
+        e.facts.disconnected = true;
+        e.facts.reason = Some(super::reasons::STUCK.into());
     }
     let written = !e.closing && e.writer_at.is_some_and(|w| now - w < WRITER_PROOF_MS);
     let ended = !e.alive && !may_appear(e, now) && !written;
     let (state, mut note) = state_of(&e.facts, e.log.is_some(), ended, e.closing, e.expected_user);
-    // A client RoALT closed for its memory ends as `Mem` (its note: "Closed").
     let crash = match ended {
         true if e.closing && e.mem_restart => Some(CrashKind::Mem),
         true if e.closing && e.timed_restart => Some(CrashKind::Timed),
@@ -1953,6 +1917,10 @@ fn settle(e: &mut Entry, now: i64) -> Option<CrashKind> {
     e.by_itself = ended && note.as_deref() == Some(&*unexpected());
     e.inst.state = state;
     e.inst.note = note;
+    e.inst.advice = matches!(state, InstanceState::Disconnected | InstanceState::Exited)
+        .then_some(e.facts.reason.as_deref())
+        .flatten()
+        .and_then(super::reasons::advice);
     if matches!(state, InstanceState::Starting | InstanceState::Joining) {
         e.loading_since.get_or_insert(now);
     } else {
@@ -1970,11 +1938,9 @@ fn settle(e: &mut Entry, now: i64) -> Option<CrashKind> {
     crash
 }
 
-/// State and note from what the log said, whether the log is bound, whether the client is
-/// gone for good, whether the user closed it, and the account's user id (pure).
 fn state_of(facts: &LogFacts, bound: bool, ended: bool, closing: bool, expected_user: Option<i64>) -> (InstanceState, Option<String>) {
     let problem = if facts.replaced {
-        Some(tr!("Replaced by another Roblox client"))
+        Some(replaced())
     } else if matches!((facts.user_id, expected_user), (Some(got), Some(want)) if got != want) {
         Some(wrong_account())
     } else if facts.challenged {
@@ -2002,10 +1968,8 @@ fn state_of(facts: &LogFacts, bound: bool, ended: bool, closing: bool, expected_
     (state, problem)
 }
 
-/// Keeps the newest `MAX_ENDED` ended entries, and those still being relaunched.
 fn prune(entries: &mut Vec<Entry>) {
     loop {
-        // Not before its playtime is handed out (`take_playtime`, later this tick).
         let ended = entries.iter().enumerate().filter(|(_, e)| e.inst.state == InstanceState::Exited && e.relaunching.is_none() && e.played.place.is_none());
         if ended.clone().count() <= MAX_ENDED {
             return;
@@ -2020,7 +1984,12 @@ mod tests {
     use super::*;
     use crate::model::InstanceState::*;
 
-    // The notes in English (tests run in English).
+    impl Tracker {
+        fn still_wants_rejoin(&self, id: &str) -> bool {
+            self.entries().iter().any(|e| e.inst.id == id && !e.closing && e.cause().is_some())
+        }
+    }
+
     const WRONG_ACCOUNT: &str = "Signed in as another account";
 
     #[test]
@@ -2060,11 +2029,9 @@ mod tests {
         let mut s = Vec::new();
         reserve(&mut s, &[5, 3, 9], &none);
         assert_eq!(s, [5, 3, 9], "list order, not load order");
-        // An account keeps its slot; a new one takes the lowest free (not live, not asked for) one.
         let live = |a| a == 5 || a == 9;
         reserve(&mut s, &[9, 7], &live);
         assert_eq!(s, [5, 7, 9]);
-        // A live account is never displaced, and free slots at the end go.
         let only5 = |a| a == 5;
         reserve(&mut s, &[], &only5);
         assert_eq!(s, [5]);
@@ -2091,8 +2058,6 @@ mod tests {
     const BTID: i64 = 5_550_001;
     const USER: i64 = 261;
 
-    /// Fake processes: what `roblox()` lists and `start_time` finds (bootstrappers included),
-    /// and which of them don't respond.
     struct Fake(Mutex<Vec<ProcInfo>>, Mutex<Vec<u32>>, Mutex<Vec<u32>>);
 
     impl Fake {
@@ -2138,11 +2103,24 @@ mod tests {
     }
 
     fn info(pid: u32, started_at: i64, via_bootstrapper: bool) -> LaunchInfo {
-        LaunchInfo { account_id: 1, pid, browser_tracker_id: BTID, place_id: Some(1818), started_at, via_bootstrapper, warning: None, fps_cap: None, pid_start: None }
+        LaunchInfo { account_id: 1, pid, browser_tracker_id: BTID, place_id: Some(1818), started_at, via_bootstrapper, warning: None, fps_cap: None, pid_start: None, universe_id: None }
     }
 
     fn target() -> LaunchTarget {
         LaunchTarget::Place { place_id: 1818, launch_data: None }
+    }
+
+    #[test]
+    fn newest_closable_takes_the_latest_start_left() {
+        let t = Tracker::new();
+        assert_eq!(t.newest_closable(&[], &[]), None);
+        let [one, three, two] = [(901, 1), (903, 3), (902, 2)].map(|(pid, at)| t.register(&info(pid, at, false), target()).id);
+        assert_eq!(t.newest_closable(&[], &[]).as_deref(), Some(three.as_str()));
+        assert_eq!(t.newest_closable(std::slice::from_ref(&three), &[]).as_deref(), Some(two.as_str()));
+        t.mark_closing(&two);
+        t.entries().iter_mut().find(|e| e.inst.id == three).unwrap().inst.state = Exited;
+        assert_eq!(t.newest_closable(&[], &[]).as_deref(), Some(one.as_str()), "not one closing or gone");
+        assert_eq!(t.newest_closable(&[], &[1]), None, "not a kept account's");
     }
 
     #[test]
@@ -2200,29 +2178,32 @@ mod tests {
         let settled = |now| set(&|e| _ = settle(e, now));
         assert!(free(start).is_empty(), "not seen by a poll yet");
 
-        // A first load: free from the poll that sees it, for as long as a load may take.
         settled(start);
         assert_eq!(free(start + REBIND_MS - 1), std::slice::from_ref(&a));
         assert!(free(start + REBIND_MS).is_empty(), "stuck loading: limited again");
+        assert!(t.first_loading(start) && t.first_loading(start + REBIND_MS - 1), "a first load shields the others");
+        assert!(!t.first_loading(start + REBIND_MS));
+        set(&|e| e.inst.held = true);
+        assert!(!t.first_loading(start), "held: no shield");
+        set(&|e| e.inst.held = false);
 
-        // In a game: limited.
         set(&|e| e.facts.in_game = true);
         settled(start + 200_000);
         assert_eq!(t.get(&a).unwrap().state, InGame);
         assert!(free(start + 200_000).is_empty());
+        assert!(!t.first_loading(start + 200_000), "in a game: no shield");
 
-        // A teleport is timed from itself, not from the launch.
         let tp = start + 3_600_000;
         set(&|e| e.facts.teleporting = true);
         settled(tp);
         assert_eq!(t.get(&a).unwrap().state, Joining);
+        assert!(!t.first_loading(tp), "a teleport isn't a first load");
         assert_eq!(free(tp + TELEPORT_MS - 1), std::slice::from_ref(&a));
         assert!(free(tp + TELEPORT_MS).is_empty());
         settled(tp + TELEPORT_MS);
         assert_eq!(t.get(&a).unwrap().state, InGame, "the teleport gave up");
         assert!(free(tp + TELEPORT_MS).is_empty());
 
-        // Not responding: free well before it counts as hung.
         let later = tp + 100_000;
         set(&|e| e.hung_polls = HANG_FREE_POLLS - 1);
         assert!(free(later).is_empty());
@@ -2352,7 +2333,6 @@ mod tests {
         let ids: Vec<String> = (0..40).map(|n| t.register(&info(100 + n, 1_000 + n as i64, false), target()).id).collect();
         {
             let mut v = t.entries();
-            // 35 end (the first one last), 5 keep running.
             for (n, e) in v.iter_mut().enumerate().take(35) {
                 e.inst.state = Exited;
                 e.inst.ended_at = Some(if n == 0 { 99_999 } else { 5_000 + n as i64 });
@@ -2398,7 +2378,6 @@ mod tests {
         assert!(!poll(start + 4_000).is_empty());
         let i = t.get(&id).unwrap();
         assert_eq!((i.state, i.job_id.as_deref(), i.place_id), (InGame, Some("0d6c3f4e-5b2a-4c1d-9e8f-7a6b5c4d3e2f"), Some(1818)));
-        // In a game: anti-AFK may press keys in it, counting from when it got there.
         assert_eq!(t.afk_clients().iter().map(|c| (c.pid, c.since)).collect::<Vec<_>>(), [(100, start + 4_000)]);
         t.mark_afk(&id, start + 4_500);
         assert_eq!(t.afk_clients()[0].since, start + 4_500);
@@ -2408,15 +2387,71 @@ mod tests {
         let moved = poll(start + 5_000);
         assert_eq!(moved.iter().map(|m| (m.before.state, m.after.state)).collect::<Vec<_>>(), [(InGame, Disconnected)]);
         assert_eq!(state(&t, &id).0, Disconnected);
-        // The opt-out and the last press outlive the poll.
         assert_eq!(t.get(&id).map(|i| (i.anti_afk, i.afk_at)), Some((false, Some(start + 4_500))));
 
-        // Reached the game, so a vanished process is gone at once.
         procs.set(&[]);
         assert!(!poll(start + 6_000).is_empty());
         assert_eq!(state(&t, &id), (Exited, note("Closed unexpectedly"), 100));
         assert_eq!(t.get(&id).unwrap().ended_at, Some(start + 6_000));
         assert!(poll(start + 7_000).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_quiet_client_roblox_says_is_out_of_a_server_is_stuck() {
+        const MIN: i64 = 60_000;
+        let dir = temp_dir();
+        let t = Tracker::new();
+        let start = now_ms();
+        let id = t.register(&info(100, start, false), target()).id;
+        let procs = Fake::new(&[(100, (start / 1000) as u64)]);
+        let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
+        let log = dir.join("0.744.0.7441080_20261024T120000Z_Player_ABCDE_last.log");
+        append(&log, &[btid_line(BTID)]);
+        append(&log, &join_lines(USER));
+        append(&log, &[replicator()]);
+        poll(start + 1_000);
+        assert_eq!(state(&t, &id).0, InGame);
+        let picked = |now: i64| t.stuck_candidates(now).into_iter().map(|c| c.0).collect::<Vec<_>>();
+        assert!(picked(start + 5 * MIN).is_empty(), "under 5 min in a game");
+        let at = start + 6 * MIN;
+        assert_eq!(picked(at), [id.clone()]);
+        let skips: [(&str, fn(&mut Entry)); 4] = [
+            ("teleporting", |e| e.facts.teleporting = true),
+            ("held", |e| e.inst.held = true),
+            ("closing", |e| e.closing = true),
+            ("log grew under 3 min ago", |e| e.log_grew_at += 4 * MIN),
+        ];
+        for (why, skip) in skips {
+            let kept = t.entries()[0].clone();
+            skip(&mut t.entries()[0]);
+            assert!(picked(at).is_empty(), "{why}");
+            t.entries()[0] = kept;
+        }
+        let strikes = || t.entries()[0].stuck_strikes;
+
+        t.stuck_seen(&id, PresenceKind::Online, at);
+        assert_eq!(strikes(), 1);
+        assert!(picked(at + MIN).is_empty(), "checked under 2 min ago");
+        append(&log, &["[FLog::Output] still playing".into()]);
+        poll(at + MIN);
+        assert_eq!((strikes(), state(&t, &id).0), (0, InGame), "a log line resets the strikes");
+
+        let at = at + 5 * MIN;
+        t.stuck_seen(&id, PresenceKind::Unknown, at);
+        assert_eq!(strikes(), 0, "an unknown presence doesn't count");
+        t.stuck_seen(&id, PresenceKind::Online, at);
+        t.stuck_seen(&id, PresenceKind::InGame, at);
+        assert_eq!(strikes(), 0, "in a game resets");
+        t.stuck_seen(&id, PresenceKind::Online, at);
+        poll(at + 1_000);
+        assert_eq!(state(&t, &id).0, InGame, "one strike isn't enough");
+        t.stuck_seen(&id, PresenceKind::Offline, at + 2 * MIN);
+        let moved = poll(at + 2 * MIN + 1_000);
+        assert_eq!(moved.iter().map(|m| (m.before.state, m.after.state)).collect::<Vec<_>>(), [(InGame, Disconnected)]);
+        assert_eq!(moved[0].reason.as_deref(), Some(super::super::reasons::STUCK));
+        assert!(t.get(&id).unwrap().advice.is_some());
+        assert_eq!(t.take_rejoins().iter().map(|r| r.cause).collect::<Vec<_>>(), [CrashKind::Disconnect]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2449,9 +2484,7 @@ mod tests {
         old.entries()[0].offset = 4_096;
         old.entries()[0].facts.in_game = true;
         old.entries()[0].in_game_at = Some(start + 9);
-        // Per-client options travel with it.
         assert!(old.set_limits(&a, Limits { cpu_cap: Some(20), ..Limits::default() }).is_some() && old.set_anti_afk(&a, false));
-        // The bootstrapper one isn't the client yet: not saved.
         let saved = old.saved();
         assert_eq!(saved.len(), 1);
         let json = serde_json::to_string(&saved).unwrap();
@@ -2498,7 +2531,6 @@ mod tests {
         assert_eq!(state(&t, &id).0, Exited);
     }
 
-    /// A log written by a client that started at `secs`: created then, modified a bit ago.
     fn old_log(path: &Path, secs: u64) {
         use std::os::windows::fs::FileTimesExt;
         let times = std::fs::FileTimes::new()
@@ -2511,7 +2543,6 @@ mod tests {
     fn rebinds_after_an_updater_relaunch() {
         let dir = temp_dir();
         let t = Tracker::new();
-        // Launched 10 s ago; the updater ran in between.
         let start = now_ms() - 10_000;
         let secs = (start / 1000) as u64;
         let id = t.register(&info(100, start, false), target()).id;
@@ -2525,13 +2556,10 @@ mod tests {
         poll(start + 1_000);
         assert_eq!(state(&t, &id), (Joining, None, 100));
 
-        // The client quits for the update: not gone yet, nothing new to bind.
         procs.set(&[(300, secs)]);
         poll(start + 2_000);
         assert_eq!(state(&t, &id), (Joining, None, 100));
 
-        // The relaunched client: new PID, new log naming the same tracker id. The other
-        // entry's client is never picked.
         let new = dir.join("0.744.0.7441080_20261024T120010Z_Player_BBBBB_last.log");
         append(&new, &[btid_line(BTID)]);
         append(&new, &join_lines(USER));
@@ -2555,8 +2583,6 @@ mod tests {
         let procs = Fake::new(&[(100, secs)]);
         t.poll(Some(&dir), &procs, &user_of, start + 1_000);
 
-        // It quits before its log is bound; a client the user started at about the same time
-        // keeps running. Still waiting for a relaunch, not adopting that one.
         let own = dir.join("0.743.0.7431134_20261024T120000Z_Player_AAAAA_last.log");
         append(&own, &[btid_line(BTID)]);
         old_log(&own, secs);
@@ -2566,7 +2592,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A client in a game, followed since `start`, with its log bound; (tracker, id, fake, log).
     fn in_game_client(dir: &Path, start: i64) -> (Tracker, String, Fake, PathBuf) {
         let t = Tracker::new();
         let id = t.register(&info(100, start, false), target()).id;
@@ -2591,7 +2616,6 @@ mod tests {
         t.poll(Some(&dir), &procs, &user_of, start + 300_000);
         assert_eq!(state(&t, &id), (InGame, None, 100));
         assert!(t.take_crashes().is_empty());
-        // Once it really has gone, it ended.
         procs.set_unreadable(&[]);
         t.poll(Some(&dir), &procs, &user_of, start + 301_000);
         assert_eq!(state(&t, &id), (Exited, note("Closed unexpectedly"), 100));
@@ -2607,7 +2631,6 @@ mod tests {
         let procs = Fake::new(&[(100, 555)]);
         t.poll(None, &procs, &user_of, start + 300_000);
         assert_eq!(state(&t, &id).0, Starting);
-        // Another process taking the pid later is still told apart.
         procs.set(&[(100, 556)]);
         t.poll(None, &procs, &user_of, start + 301_000);
         assert_eq!(state(&t, &id).0, Exited);
@@ -2626,7 +2649,6 @@ mod tests {
         assert_eq!(state(&t, &id), (InGame, None, 100), "the log grew after it went");
         assert!(t.take_crashes().is_empty());
 
-        // Whoever started with that log is the client now.
         procs.set(&[(200, created_secs(&log).unwrap())]);
         t.poll(Some(&dir), &procs, &user_of, gone + WRITER_AFTER_MS + 1_000);
         assert_eq!(state(&t, &id), (InGame, None, 200));
@@ -2640,9 +2662,7 @@ mod tests {
         assert_eq!(pick_client(&procs, Some(105), 90, &[]).map(|c| c.pid), Some(2), "the closest in time");
         assert_eq!(pick_client(&procs, Some(105), 90, &[2]).map(|c| c.pid), Some(4), "not one already followed");
         assert_eq!(pick_client(&procs, Some(105), 105, &[]).map(|c| c.pid), Some(4), "not one from before the launch");
-        // A slow-starting client (up to LOG_STARTUP_SECS before log creation) is still picked.
         assert_eq!(pick_client(&[p(5, 100)], Some(110), 90, &[]).map(|c| c.pid), Some(5));
-        // The user's own client, started later, isn't taken just for being the newest.
         assert_eq!(pick_client(&procs, Some(150), 90, &[]), None);
         assert_eq!(pick_client(&procs, None, 90, &[]), None, "no log, no claim");
     }
@@ -2654,7 +2674,6 @@ mod tests {
         let start = now_ms() - 10_000;
         let secs = (start / 1000) as u64;
         let id = t.register(&info(900, start, true), target()).id;
-        // Bootstrapper exited; Roblox started at `secs`, created its log 8 s later without BTID.
         let procs = Fake::new(&[(901, secs)]);
         let log = dir.join("0.744.0.7441080_20261024T120008Z_Player_NOBTID_last.log");
         append(&log, &join_lines(USER));
@@ -2722,13 +2741,11 @@ mod tests {
         let start = now_ms();
         let secs = (start / 1000) as u64;
         let id = t.register(&info(900, start, true), target()).id;
-        // An older Roblox (the user's own) is never the one.
         let procs = Fake::new(&[(900, secs), (50, secs - 600)]);
         let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
         poll(start + 1_000);
         assert_eq!(state(&t, &id), (Starting, None, 900));
 
-        // The bootstrapper exits after starting the client; its log appears.
         procs.set(&[(50, secs - 600), (901, secs + 1)]);
         poll(start + 3_000);
         assert_eq!(state(&t, &id), (Starting, None, 900));
@@ -2756,20 +2773,17 @@ mod tests {
         poll(start + 1_000);
         assert_eq!(t.mark_closing(&id), Some((900, Some(secs))));
 
-        // The close reached only the bootstrapper; its client shows up within the grace.
         procs.set(&[(901, secs + 1)]);
         poll(start + 3_000);
         assert_eq!(state(&t, &id), (Starting, None, 900));
         append(&dir.join("0.744.0.7441080_20261024T120002Z_Player_DDDDD_last.log"), &[btid_line(BTID)]);
         poll(start + 4_000);
         assert_eq!(state(&t, &id), (Joining, None, 901));
-        // Closing applies to the client again, which then ends as closed.
         assert_eq!(t.mark_closing(&id), Some((901, Some(secs + 1))));
         procs.set(&[]);
         poll(start + 5_000);
         assert_eq!(state(&t, &id), (Exited, note("Closed"), 901));
 
-        // No client within the grace (and no log naming it): closed.
         let empty = temp_dir();
         let poll = |now: i64| t.poll(Some(&empty), &procs, &user_of, now);
         let id = t.register(&info(910, start, true), target()).id;
@@ -2797,13 +2811,11 @@ mod tests {
             f
         };
         let (kicked, none) = (facts(true, false), facts(false, false));
-        // What `settle` sets for a client that ended with that note.
         let wants_rejoin = |i: &Instance, f: &LogFacts, hung| wants_rejoin(i, f, hung, i.state == Exited && i.note.as_deref() == Some(UNEXPECTED));
         assert_eq!(wants_rejoin(&inst(Disconnected, None), &kicked, false), Some(Disconnect));
         assert_eq!(wants_rejoin(&inst(Exited, Some(UNEXPECTED)), &kicked, false), Some(Disconnect), "closed by itself after the kick");
         assert_eq!(wants_rejoin(&inst(Disconnected, None), &facts(true, true), false), None, "the player left");
         assert_eq!(wants_rejoin(&inst(Exited, Some(UNEXPECTED)), &facts(true, true), false), None, "left, then closed");
-        // Ended by itself with nothing in its log: a crash (or the window closed by hand).
         assert_eq!(wants_rejoin(&inst(Exited, Some(UNEXPECTED)), &none, false), Some(Crash));
         let mut replaced = none.clone();
         replaced.replaced = true;
@@ -2848,7 +2860,7 @@ mod tests {
         let kicked = t.register(&launch(100, 7), follow.clone()).id;
         let left = t.register(&launch(200, 1), target()).id;
         let closed = t.register(&launch(300, 1), target()).id;
-        t.set_rejoins(&kicked, 1);
+        t.set_rejoins(&kicked, 1, &follow);
         let log = |pid: u32| dir.join(format!("0.744.0.7441080_20261024T1200{pid}Z_Player_R{pid}_last.log"));
         for pid in [100, 200, 300] {
             append(&log(pid), &[btid_line(BTID + i64::from(pid))]);
@@ -2861,26 +2873,22 @@ mod tests {
         assert_eq!(state(&t, &kicked).0, InGame);
         assert!(t.take_rejoins().is_empty());
 
-        // Kicked (idle, 267) and left by the player (285): only the kick is handed out, once.
         append(&log(100), &["[FLog::Network] Sending disconnect with reason: 267".into()]);
         append(&log(200), &["[FLog::Network] Disconnection Notification. Reason: 285".into()]);
-        // A plain exit (the window closed, or a crash) is no disconnect: a restart.
         procs.set(&[(100, secs), (200, secs)]);
         poll(start + 2_000);
         assert_eq!(state(&t, &kicked).0, Disconnected);
         assert_eq!(state(&t, &closed), (Exited, note("Closed unexpectedly"), 300));
-        let crash = Rejoin { from: closed.clone(), account_id: 1, target: target(), rejoins: 1, cause: CrashKind::Crash, fallback_place: false };
-        let kick = Rejoin { from: kicked.clone(), account_id: 7, target: follow.clone(), rejoins: 2, cause: CrashKind::Disconnect, fallback_place: true };
+        let crash = Rejoin { from: closed.clone(), account_id: 1, target: target(), rejoins: 1, cause: CrashKind::Crash, fallback_place: false, policy: Policy::Rejoin, last_server: None, rescue: None, outage: false };
+        let kick = Rejoin { from: kicked.clone(), account_id: 7, target: follow.clone(), rejoins: 2, cause: CrashKind::Disconnect, fallback_place: true, policy: Policy::Rejoin, last_server: None, rescue: None, outage: false };
         assert_eq!(t.take_rejoins(), vec![kick, crash]);
         assert!(t.take_rejoins().is_empty());
-        // The crash went to the history; the disconnect hasn't ended yet.
         let ended = t.take_crashes();
         assert_eq!(ended.iter().map(|c| (c.instance_id.as_str(), c.kind)).collect::<Vec<_>>(), [(closed.as_str(), CrashKind::Crash)]);
         assert_eq!((ended[0].reason.as_ref(), ended[0].uptime_ms, ended[0].log.as_ref()), (None, 2_000, Some(&log(300))));
         poll(start + 3_000);
         assert!(t.take_rejoins().is_empty());
 
-        // Reconnected, then kicked again: handed out again.
         append(&log(100), &join_lines(USER));
         append(&log(100), &[replicator()]);
         poll(start + 4_000);
@@ -2915,7 +2923,6 @@ mod tests {
         append(&log, &["[FLog::Network] Sending disconnect with reason: 267".into()]);
         poll(start + 2_000);
         assert!(t.take_rejoins().is_empty(), "no rejoin while held");
-        // Given back while still disconnected: rejoined after all.
         assert!(t.set_held(&id, false));
         assert_eq!(t.take_rejoins().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2936,18 +2943,15 @@ mod tests {
         assert_eq!(t.take_rejoins().len(), 1);
         assert!(!t.relaunch_wanted(&id, false), "no task at work");
 
-        // One task per client, and it survives the poll.
         assert!(t.begin_relaunch(&id, start));
         assert!(!t.begin_relaunch(&id, start) && t.is_relaunching(&id));
         poll(start + 201_000);
         assert!(t.relaunch_wanted(&id, false));
-        // RoALT's own close: `closing` no longer ends it, once it says so.
         t.entries()[0].closing = true;
         assert!(!t.relaunch_wanted(&id, false));
         assert!(t.relaunch_wanted(&id, true));
         t.entries()[0].closing = false;
 
-        // Over the ended limit it stays; finished, it goes.
         for pid in 0..(MAX_ENDED as u32 + 2) {
             let other = t.register(&LaunchInfo { account_id: 50 + i64::from(pid), browser_tracker_id: BTID + 10 + i64::from(pid), ..info(1_000 + pid, start, false) }, target()).id;
             let mut entries = t.entries();
@@ -2961,7 +2965,6 @@ mod tests {
         prune(&mut t.entries());
         assert!(t.get(&id).is_none());
 
-        // Close all stops the next one, ended or not.
         let second = t.register(&LaunchInfo { account_id: 2, browser_tracker_id: BTID + 1, ..info(200, start + 1, false) }, target()).id;
         procs.set(&[(200, secs)]);
         poll(start + 400_000);
@@ -2975,12 +2978,10 @@ mod tests {
         assert!(!t.relaunch_wanted(&second, false), "handed out after Close all: counts as closed by the user");
         t.entries().iter_mut().find(|e| e.inst.id == second).unwrap().closing = false;
 
-        // An older ended client of the account says nothing about this relaunch.
         let older = t.register(&LaunchInfo { account_id: 2, browser_tracker_id: BTID + 3, ..info(202, start, false) }, target()).id;
         t.entries().iter_mut().find(|e| e.inst.id == older).unwrap().inst.state = Exited;
         assert!(t.relaunch_wanted(&second, false));
         t.set_relaunch_problem(&second, Some("no network".into()));
-        // The account launched since it began: nothing left to do, whatever became of that client.
         let newer = t.register(&LaunchInfo { account_id: 2, browser_tracker_id: BTID + 2, ..info(201, start + 2, false) }, target()).id;
         assert!(!t.relaunch_wanted(&second, true));
         assert_eq!(t.get(&second).unwrap().relaunch_problem, None, "the new client ended the wait");
@@ -3013,7 +3014,6 @@ mod tests {
         assert_eq!(state(&t, &id).1, note("Gave up"));
         assert!(t.take_rejoins().is_empty(), "still the same trouble");
 
-        // The player pressed Reconnect: a normal client again, and its next disconnect counts.
         append(&log, &join_lines(USER));
         append(&log, &[replicator()]);
         poll(start + 4_000);
@@ -3024,6 +3024,120 @@ mod tests {
         append(&log, &["[FLog::Network] Sending disconnect with reason: 267".into()]);
         poll(start + 6_000);
         assert_eq!(t.take_rejoins().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_disconnect_code_picks_the_rejoin_policy() {
+        let dir = temp_dir();
+        let t = Tracker::new();
+        let start = now_ms();
+        let secs = (start / 1000) as u64;
+        let launch = |pid: u32| LaunchInfo { browser_tracker_id: BTID + i64::from(pid), ..info(pid, start, false) };
+        let banned = t.register(&launch(100), target()).id;
+        let shut = t.register(&launch(200), target()).id;
+        let log = |pid: u32| dir.join(format!("0.744.0.7441080_20261024T1200{pid}Z_Player_R{pid}_last.log"));
+        for pid in [100, 200] {
+            append(&log(pid), &[btid_line(BTID + i64::from(pid))]);
+            append(&log(pid), &join_lines(USER));
+            append(&log(pid), &[replicator()]);
+        }
+        let procs = Fake::new(&[(100, secs), (200, secs)]);
+        let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
+        poll(start + 1_000);
+        assert_eq!(t.get(&banned).unwrap().advice, None);
+        append(&log(100), &["[FLog::Network] Sending disconnect with reason: 600".into()]);
+        append(&log(200), &["[FLog::Network] Connection closed by server for reason: RCC: 288 (DisconnectServerShutdown)".into()]);
+        poll(start + 2_000);
+        let got = t.take_rejoins();
+        let of = |id: &str| got.iter().find(|r| r.from == id).map(|r| (r.policy, r.fallback_place));
+        assert_eq!(of(&banned), Some((Policy::Never, false)));
+        assert_eq!(of(&shut), Some((Policy::ToPlace, true)));
+        assert!(t.get(&banned).unwrap().advice.is_some_and(|a| !a.what.is_empty()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_teleport_follows_most_siblings() {
+        let fav = target();
+        let other = LaunchTarget::Place { place_id: 42, launch_data: None };
+        let sib = |target: &LaunchTarget, job: &str| Sibling { target: target.clone(), place_id: 1919, job_id: job.into() };
+        let server = |job: &str| Some(LaunchTarget::Server { place_id: 1919, job_id: job.into() });
+        let live = [sib(&fav, "B"), sib(&fav, "C"), sib(&fav, "B"), sib(&other, "X"), sib(&other, "X"), sib(&other, "X")];
+        assert_eq!(rescue_target(&fav, Some("A"), &live), server("B"), "most siblings, other targets ignored");
+        assert_eq!(rescue_target(&fav, Some("A"), &live[..2]), server("C"), "the newest breaks a tie");
+        assert_eq!(rescue_target(&fav, Some("A"), &[]), None);
+        assert_eq!(rescue_target(&fav, Some("A"), &[sib(&fav, "A")]), None, "only at the failed job");
+        assert_eq!(rescue_target(&LaunchTarget::Place { place_id: 7, launch_data: None }, Some("A"), &live), None);
+    }
+
+    #[test]
+    fn a_timed_out_teleport_rejoins_where_its_siblings_went() {
+        let dir = temp_dir();
+        let t = Tracker::new();
+        let start = now_ms();
+        let secs = (start / 1000) as u64;
+        let launch = |pid: u32| LaunchInfo { browser_tracker_id: BTID + i64::from(pid), ..info(pid, start, false) };
+        let [failed, moved, stayed] = [100, 200, 300].map(|pid| t.register(&launch(pid), target()).id);
+        let log = |pid: u32| dir.join(format!("0.744.0.7441080_20261024T1200{pid}Z_Player_R{pid}_last.log"));
+        for pid in [100, 200, 300] {
+            append(&log(pid), &[btid_line(BTID + i64::from(pid))]);
+            append(&log(pid), &join_lines(USER));
+            append(&log(pid), &[replicator()]);
+        }
+        let procs = Fake::new(&[(100, secs), (200, secs), (300, secs)]);
+        let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
+        poll(start + 1_000);
+        let teleport = "[FLog::UgcExperienceController] UgcExperienceController: doTeleport: joinScriptUrl = ...".to_string();
+        append(&log(100), &[teleport.clone()]);
+        append(&log(200), &[teleport, "[FLog::Output] ! Joining game 'bbbbbbbb-5b2a-4c1d-9e8f-7a6b5c4d3e2f' place 1919 at 10.9.2.91".into(), replicator()]);
+        poll(start + 2_000);
+        append(&log(100), &["[FLog::Network] Sending disconnect with reason: 277".into()]);
+        poll(start + 3_000);
+        assert!(t.take_rejoins().is_empty(), "still teleporting");
+        poll(start + 2_000 + TELEPORT_MS);
+        let got = t.take_rejoins();
+        assert_eq!(got.iter().map(|r| &r.from).collect::<Vec<_>>(), [&failed]);
+        assert_eq!(got[0].rescue, Some(LaunchTarget::Server { place_id: 1919, job_id: "bbbbbbbb-5b2a-4c1d-9e8f-7a6b5c4d3e2f".into() }));
+        assert_eq!([&moved, &stayed].map(|id| t.get(id).unwrap().state), [InGame, InGame]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_public_server_is_kept_for_a_same_server_rejoin() {
+        let dir = temp_dir();
+        let t = Tracker::new();
+        let start = now_ms();
+        let secs = (start / 1000) as u64;
+        let launch = |pid: u32| LaunchInfo { browser_tracker_id: BTID + i64::from(pid), ..info(pid, start, false) };
+        let [lost, kicked, moved, loading] = [100, 200, 300, 400].map(|pid| t.register(&launch(pid), target()).id);
+        let log = |pid: u32| dir.join(format!("0.744.0.7441080_20261024T1200{pid}Z_Player_R{pid}_last.log"));
+        for pid in [100, 200, 300, 400] {
+            append(&log(pid), &[btid_line(BTID + i64::from(pid))]);
+        }
+        for pid in [100, 200, 300] {
+            append(&log(pid), &join_lines(USER));
+            append(&log(pid), &[replicator()]);
+        }
+        let procs = Fake::new(&[(100, secs), (200, secs), (300, secs), (400, secs)]);
+        let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
+        poll(start + 1_000);
+        assert_eq!(t.take_servers().len(), 3);
+        append(&log(300), &["[FLog::UgcExperienceController] UgcExperienceController: doTeleport: joinScriptUrl = ...".into()]);
+        poll(start + 1_500);
+        append(&log(300), &["[FLog::Output] ! Joining game 'aaaaaaaa-5b2a-4c1d-9e8f-7a6b5c4d3e2f' place 1818 at 10.9.2.91".into(), replicator()]);
+        poll(start + 2_000);
+        assert!(matches!(t.take_servers()[..], [(_, ref v)] if v.private));
+        for (pid, code) in [(100, 277), (200, 267), (300, 277), (400, 277)] {
+            append(&log(pid), &[format!("[FLog::Network] Sending disconnect with reason: {code}")]);
+        }
+        poll(start + 3_000);
+        let got = t.take_rejoins();
+        let of = |id: &str| got.iter().find(|r| r.from == id).and_then(|r| r.last_server.clone());
+        assert_eq!(of(&lost), Some(LaunchTarget::Server { place_id: 1818, job_id: "0d6c3f4e-5b2a-4c1d-9e8f-7a6b5c4d3e2f".into() }));
+        assert_eq!(of(&kicked), None, "a game kick");
+        assert_eq!(of(&moved), None, "a teleport's destination");
+        assert_eq!(of(&loading), None, "never reached a game");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3041,14 +3155,12 @@ mod tests {
         let procs = Fake::new(&[(100, secs)]);
         let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
         poll(start + 1_000);
-        t.set_rejoins(&id, 5);
+        t.set_rejoins(&id, 5, &target());
         append(&log, &["[FLog::Network] Sending disconnect with reason: 267".into()]);
         poll(start + 2_000);
-        assert_eq!(t.take_rejoins(), vec![Rejoin { from: id.clone(), account_id: 1, target: target(), rejoins: 6, cause: CrashKind::Disconnect, fallback_place: true }]);
+        assert_eq!(t.take_rejoins(), vec![Rejoin { from: id.clone(), account_id: 1, target: target(), rejoins: 6, cause: CrashKind::Disconnect, fallback_place: true, policy: Policy::Rejoin, last_server: None, rescue: None, outage: false }]);
         assert!(t.still_wants_rejoin(&id));
 
-        // Closed by the user during the launch delay: no longer wanted at once, then ended as
-        // closed, with the disconnect in the history; cleared: still not.
         t.mark_closing(&id);
         assert!(!t.still_wants_rejoin(&id));
         procs.set(&[]);
@@ -3061,14 +3173,12 @@ mod tests {
         t.clear_ended();
         assert!(!t.still_wants_rejoin(&id));
 
-        // The panic button covers ended ones waiting for a restart too.
         let crashed = t.register(&LaunchInfo { browser_tracker_id: BTID + 1, ..info(200, start, false) }, target()).id;
         procs.set(&[(200, secs)]);
         poll(start + 4_000);
         procs.set(&[]);
         poll(start + 200_000);
         assert!(t.still_wants_rejoin(&crashed));
-        // The language changed while it waits: its note reads otherwise, the restart stays.
         t.entries().iter_mut().find(|e| e.inst.id == crashed).unwrap().inst.note = Some("Unerwartet geschlossen".into());
         assert!(t.still_wants_rejoin(&crashed));
         t.mark_all_closing();
@@ -3096,13 +3206,11 @@ mod tests {
         assert_eq!(t.take_rejoins().iter().map(|r| r.cause).collect::<Vec<_>>(), [CrashKind::Hang]);
         assert!(t.take_rejoins().is_empty() && t.still_wants_rejoin(&id));
 
-        // Responding again: no longer wanted, and a later hang counts again.
         procs.set_hung(&[]);
         poll(40);
         assert_eq!(state(&t, &id).1, None);
         assert!(!t.still_wants_rejoin(&id) && t.take_rejoins().is_empty());
 
-        // The breaker gave up: its note stays, and it is not handed out again.
         procs.set_hung(&[100]);
         for n in 41..=41 + i64::from(HANG_POLLS) {
             poll(n);
@@ -3113,7 +3221,6 @@ mod tests {
         assert_eq!(state(&t, &id).1, note("Gave up after 3 restarts"));
         assert!(!t.still_wants_rejoin(&id));
 
-        // It then ends (never reached a game: after 120 s) as hung.
         procs.set(&[]);
         poll(200);
         assert_eq!(state(&t, &id), (Exited, note("Gave up after 3 restarts"), 100));
@@ -3160,7 +3267,6 @@ mod tests {
         t.check_memory(&|_| 4_096,true, &read);
         t.check_memory(&|_| 4_096,true, &read);
         assert!(t.take_rejoins().is_empty(), "two samples aren't enough");
-        // Back under it: counting starts over.
         *mb.lock().unwrap() = 1_000;
         t.check_memory(&|_| 4_096,true, &read);
         *mb.lock().unwrap() = 5_000;
@@ -3176,7 +3282,6 @@ mod tests {
             t.check_memory(&|_| 4_096,true, &read);
         }
 
-        // RoALT closes it: it ends as a memory restart, with what it used.
         t.mark_restart(&id, Some(CrashKind::Mem));
         procs.set(&[]);
         t.poll(None, &procs, &user_of, start + 3_000);
@@ -3193,7 +3298,6 @@ mod tests {
         let (t, id, procs, _log) = in_game_client(&dir, start);
         t.check_uptime(2, start + HOUR, &[], false);
         assert!(t.take_rejoins().is_empty(), "not yet");
-        // Not one the user plays or has in front, and not while a launch runs.
         t.check_uptime(2, start + 2 * HOUR, std::slice::from_ref(&id), false);
         assert!(t.take_rejoins().is_empty(), "skipped");
         t.check_uptime(2, start + 2 * HOUR, &[], true);
@@ -3201,14 +3305,15 @@ mod tests {
         t.check_uptime(2, start + 2 * HOUR, &[], false);
         assert_eq!(t.take_rejoins().iter().map(|r| r.cause).collect::<Vec<_>>(), [CrashKind::Timed]);
         assert!(t.take_rejoins().is_empty() && t.still_wants_rejoin(&id), "handed out once");
-        // A launch under way (the restart itself) doesn't call it off; switching the timer off does.
         t.check_uptime(2, start + 2 * HOUR, &[], true);
         assert!(t.still_wants_rejoin(&id));
         t.check_uptime(0, 0, &[], false);
         assert!(!t.still_wants_rejoin(&id), "turned off");
         t.check_uptime(2, start + 2 * HOUR, &[], false);
+        assert!(!t.still_wants_rejoin(&id), "its next turn is a period after the last");
+        t.check_uptime(2, start + 4 * HOUR, &[], false);
+        assert!(t.still_wants_rejoin(&id));
 
-        // "Close after" goes by the run, which a relaunch carries on.
         assert!(t.close_due(3, start + 2 * HOUR, &[]).is_empty());
         assert_eq!(t.close_due(2, start + 2 * HOUR, &[]), std::slice::from_ref(&id));
         assert!(t.close_due(2, start + 2 * HOUR, std::slice::from_ref(&id)).is_empty(), "skipped");
@@ -3218,7 +3323,6 @@ mod tests {
         t.carry_session(&next, &id);
         assert!(t.close_due(2, start + 3 * HOUR, &[]).contains(&next), "the same run, relaunched");
 
-        // RoALT closes it: it ends as a timed restart, with how long it ran.
         t.mark_restart(&id, Some(CrashKind::Timed));
         procs.set(&[]);
         t.poll(Some(&dir), &procs, &user_of, start + 2 * HOUR + 1_000);
@@ -3226,6 +3330,104 @@ mod tests {
         let mine: Vec<_> = ended.iter().filter(|e| e.instance_id == id).collect();
         assert_eq!((mine.len(), mine[0].kind, mine[0].reason.as_deref()), (1, CrashKind::Timed, Some("Restarted on its timer after 2 h")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn timed_restarts_take_turns() {
+        const HOUR: i64 = 3_600_000;
+        assert_eq!(schedule(&[0, 0, 0], 6 * HOUR, 2 * HOUR, None), [6 * HOUR, 8 * HOUR, 10 * HOUR]);
+        assert_eq!(schedule(&[0, 5 * HOUR], 6 * HOUR, 2 * HOUR, None), [6 * HOUR, 11 * HOUR], "a late starter keeps its own time");
+        assert_eq!(schedule(&[0, 0], 6 * HOUR, 2 * HOUR, Some(5 * HOUR)), [7 * HOUR, 9 * HOUR], "the last restart pushes the first slot");
+
+        let t = Tracker::new();
+        let start = now_ms();
+        let first = t.register(&info(100, start, false), target()).id;
+        let second = t.register(&info(200, start + 1, false), target()).id;
+        let set = |id: &str, state: InstanceState| t.entries().iter_mut().filter(|e| e.inst.id == id).for_each(|e| e.inst.state = state);
+        let timed = |id: &str| t.entries().iter().any(|e| e.inst.id == id && e.timed);
+        set(&first, InGame);
+        set(&second, InGame);
+        t.check_uptime(2, start + 3 * HOUR, &[], false);
+        assert!(timed(&first) && !timed(&second), "one at a time, the oldest first");
+        t.check_uptime(2, start + 3 * HOUR, &[], false);
+        assert!(!timed(&second), "not while one is under way");
+        set(&first, InstanceState::Exited);
+        t.check_uptime(2, start + 3 * HOUR + HOUR / 2, &[], false);
+        assert!(!timed(&second), "a gap after the last one");
+        let loading = t.register(&info(300, start + 3 * HOUR, false), target()).id;
+        set(&loading, InstanceState::Joining);
+        t.check_uptime(2, start + 4 * HOUR, &[], false);
+        assert!(!timed(&second), "not while a client joins");
+        set(&loading, InGame);
+        t.give_up(&second, "Gave up".into());
+        t.check_uptime(2, start + 4 * HOUR, &[], false);
+        assert!(!timed(&second) && !timed(&loading), "one RoALT gave up on is left out");
+        t.entries().iter_mut().filter(|e| e.inst.id == second).for_each(|e| e.inst.note = None);
+        t.check_uptime(2, start + 4 * HOUR, &[], false);
+        assert!(timed(&second) && !timed(&loading));
+        t.check_uptime(2, start + 4 * HOUR, &[], false);
+        let at = |id: &str| t.entries().iter().find(|e| e.inst.id == id).and_then(|e| e.restart_at);
+        assert_eq!((at(&second), at(&loading)), (None, Some(start + 5 * HOUR)), "the next one's time is shown");
+        t.check_uptime(0, start + 4 * HOUR, &[], false);
+        assert_eq!((timed(&second), at(&loading)), (false, None), "turned off");
+
+        let t = Tracker::new();
+        let first = t.register(&info(100, start, false), target()).id;
+        let second = t.register(&info(200, start + 1, false), target()).id;
+        let timed = |id: &str| t.entries().iter().any(|e| e.inst.id == id && e.timed);
+        t.entries().iter_mut().for_each(|e| e.inst.state = InGame);
+        t.check_uptime(2, start + 3 * HOUR, &[], false);
+        assert!(timed(&first));
+        assert!(t.take_rejoins().iter().any(|r| r.from == first), "handed out, then dropped (its account allows disconnects)");
+        t.check_uptime(2, start + 3 * HOUR + HOUR / 2, &[], false);
+        assert!(!timed(&second), "the gap still holds");
+        t.check_uptime(2, start + 4 * HOUR, &[], false);
+        assert!(timed(&second), "a dropped one doesn't block the others");
+    }
+
+    #[test]
+    fn next_actions_say_what_comes_next() {
+        use crate::model::{NextKind::*, Settings};
+        const MIN: i64 = 60_000;
+        let mut v = Settings::default();
+        v.anti_afk.enabled = true;
+        v.anti_afk.interval_min = 10;
+        let mut e = Entry::new(Instance { started_at: 1_000, ..Instance::sample() }, BTID, None, true);
+        let kinds = |e: &Entry, v: &Settings, fq: bool| next_actions(e, v, fq).into_iter().map(|n| (n.kind, n.at)).collect::<Vec<_>>();
+        assert_eq!(kinds(&e, &v, false), [], "no anti-AFK before it reached a game");
+        e.in_game_at = Some(5_000);
+        assert_eq!(kinds(&e, &v, false), [(AntiAfk, 5_000 + 10 * MIN)], "counted from reaching the game");
+        e.inst.afk_at = Some(9_000);
+        assert_eq!(kinds(&e, &v, false), [(AntiAfk, 9_000 + 10 * MIN)], "then from the last press");
+        e.inst.anti_afk = false;
+        assert_eq!(kinds(&e, &v, false), [], "opted out");
+        e.inst.anti_afk = true;
+        v.anti_afk.enabled = false;
+        assert_eq!(kinds(&e, &v, false), [], "off in Settings");
+
+        e.restart_at = Some(7 * MIN);
+        v.close_after_h = 1;
+        assert_eq!(kinds(&e, &v, false), [(Restart, 7 * MIN), (Close, 1_000 + 60 * MIN)], "soonest first, close from the run's start");
+        assert_eq!(kinds(&e, &v, true), [(Restart, 7 * MIN)], "Full quality skips the close timer");
+        e.inst.state = InstanceState::Disconnected;
+        e.relaunch_at = Some(2 * MIN);
+        assert_eq!(kinds(&e, &v, false), [(Relaunch, 2 * MIN), (Close, 1_000 + 60 * MIN)], "no restart out of a game");
+        e.stop_relaunch();
+        assert_eq!(kinds(&e, &v, false), [(Close, 1_000 + 60 * MIN)], "relaunch only while it waits");
+        e.inst.held = true;
+        v.anti_afk.enabled = true;
+        assert_eq!(kinds(&e, &v, false), [], "held: nothing");
+        e.inst.held = false;
+        e.closing = true;
+        assert_eq!(kinds(&e, &v, false), [], "closing: nothing");
+
+        let t = Tracker::new();
+        let first = t.register(&info(100, 1_000, false), target()).id;
+        let second = t.register(&info(200, 50 * MIN, false), target()).id;
+        t.carry_session(&second, &first);
+        assert!(t.set_next(&v, &[]));
+        assert!(!t.set_next(&v, &[]), "nothing changed");
+        assert_eq!(t.get(&second).unwrap().next, [crate::model::NextAction { kind: Close, at: 1_000 + 60 * MIN }], "a relaunch keeps its run's close time");
     }
 
     #[test]
@@ -3265,5 +3467,52 @@ mod tests {
         t.poll(Some(&dir), &procs, &user_of, start + 2_000);
         assert_eq!(state(&t, &id), (Exited, note("Replaced by another Roblox client"), 100));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn window_titles_name_the_account_and_game() {
+        let mut a = AccountSummary {
+            id: 1,
+            user_id: 2,
+            username: "nova_alt01".into(),
+            display_name: "Nova Alt".into(),
+            alias: String::new(),
+            notes: String::new(),
+            color: None,
+            favourite: false,
+            sort_order: 0,
+            group_ids: vec![],
+            status: crate::model::AccountStatus::Valid,
+            status_checked_at: None,
+            created_at: 0,
+            allow_disconnect: false,
+            launch_args: None,
+            discord_muted: false,
+            full_quality: false,
+            main: false,
+            custom_flags: Default::default(),
+            client_limits: None,
+            profile: None,
+            fps_cap: None,
+            refreshed_at: None,
+            standing: Default::default(),
+            standing_until: None,
+            rejoin_same_server: false,
+        };
+        assert_eq!(window_title(WindowTitles::Off, &a, Some("Blox Fruits"), false), None);
+        assert_eq!(window_title(WindowTitles::Alias, &a, None, false).as_deref(), Some("Nova Alt - Roblox"), "no alias: the display name");
+        assert_eq!(window_title(WindowTitles::Username, &a, Some("Blox Fruits"), false).as_deref(), Some("nova_alt01 · Blox Fruits - Roblox"));
+        a.alias = "Alt 3".into();
+        assert_eq!(window_title(WindowTitles::Alias, &a, Some("Blox Fruits"), false).as_deref(), Some("Alt 3 · Blox Fruits - Roblox"));
+        a.alias = "é".repeat(80);
+        let long = window_title(WindowTitles::Alias, &a, Some(&"g".repeat(80)), false).unwrap();
+        assert_eq!(long, format!("{} · {} - Roblox", "é".repeat(60), "g".repeat(60)));
+        a.alias = " ".into();
+        let hidden = window_title(WindowTitles::Username, &a, Some("Blox Fruits"), true).unwrap();
+        assert!(!hidden.contains("nova_alt01") && !hidden.contains("Nova Alt"), "{hidden}");
+        assert_eq!(hidden, format!("{} · Blox Fruits - Roblox", tr!("Account {id}", id = 1)));
+        a.alias = "Alt 3".into();
+        assert_eq!(window_title(WindowTitles::Username, &a, None, true).as_deref(), Some("Alt 3 - Roblox"));
+        assert_eq!(window_title(WindowTitles::Off, &a, None, true), None);
     }
 }

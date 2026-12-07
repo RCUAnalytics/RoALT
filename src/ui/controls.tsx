@@ -25,7 +25,6 @@ export function Switch({ checked, onChange, label, disabled, describedBy }: {
   );
 }
 
-/** Mutually exclusive choices on a track; the pressed one sits on a thumb that glides between them. */
 export function Segmented<T extends string | number>({ label, value, options, onChange, mono, className = "" }: {
   label: string;
   value: T;
@@ -61,14 +60,11 @@ export function Segmented<T extends string | number>({ label, value, options, on
   );
 }
 
-/** Text input that saves (trimmed) on blur or Enter; Escape puts the saved value back, and so
- * does a refused save (`onCommit` rejects; the caller shows why). */
-export function TextField({ label, value, placeholder, className = "", mono = true, describedBy, onCommit }: {
+export function TextField({ label, value, placeholder, className = "", describedBy, onCommit }: {
   label: string;
   value: string;
   placeholder?: string;
   className?: string;
-  mono?: boolean;
   describedBy?: string;
   onCommit: (text: string) => Promise<unknown>;
 }) {
@@ -80,7 +76,7 @@ export function TextField({ label, value, placeholder, className = "", mono = tr
   };
   return (
     <input
-      className={`field ${mono ? "mono" : ""} ${className}`}
+      className={`field mono ${className}`}
       aria-label={label}
       aria-describedby={describedBy}
       value={text}
@@ -100,11 +96,7 @@ export function TextField({ label, value, placeholder, className = "", mono = tr
   );
 }
 
-/** Number input that saves on blur or Enter. Out of range or off-step: it says so. With `onInvalid`
- * the caller shows that inline, and what was typed stays, marked invalid, until a good value or
- * Esc; without it, a toast, and it snaps back. */
 export function NumberField({ label, name, unit, short, min, max, step = 1, value, onCommit, onInvalid, disabled, describedBy, className = "w-20" }: {
-  /** Shown before the field; else `name` (default `unit`) names it for screen readers only. */
   label?: string;
   name?: string;
   unit: string;
@@ -174,15 +166,11 @@ export function NumberField({ label, name, unit, short, min, max, step = 1, valu
           }
         }}
       />
-      {/* Named by its label when there is one; else the hidden name already says the unit. */}
       <span className="text-fg-3" aria-hidden={label ? undefined : true}>{short}</span>
     </label>
   );
 }
 
-/** "Off, or a value in range" (FPS cap, memory limits, summaries...): a switch and a number that
- * only takes what the backend accepts. Off writes 0; on writes the last value seen this session, or
- * `range.on`. A bad number is explained beside the field, not after the fact. */
 export function OffOrNumberField({ label, value, range, unit, short, onCommit, describedBy }: {
   label: string;
   value: number;
@@ -199,7 +187,6 @@ export function OffOrNumberField({ label, value, range, unit, short, onCommit, d
   const on = value !== 0;
   return (
     <span className="inline-flex flex-col items-end gap-1">
-      {/* The number slides out from its switch as it turns on. */}
       <Morph style={{ justifyContent: "flex-end" }} innerClassName="gap-3">
         {on && (
           <NumberField

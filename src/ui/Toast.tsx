@@ -1,6 +1,7 @@
 import { playSound, type Sound } from "./sounds";
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { AnimatePresence, motion } from "motion/react";
 import { asError, type ErrorPayload } from "../api";
 import { Button, IconButton } from "./Button";
@@ -9,7 +10,7 @@ import { SPRING, TWEEN, useReducedMotionFlag } from "./motion";
 import { signal } from "./signal";
 
 type Tone = "ok" | "error";
-type Item = { id: number; text: string; tone: Tone };
+type Item = { id: number; text: string; tone: Tone; action?: { label: string; run: () => void }; onGone?: () => void };
 
 let items: Item[] = [];
 let nextId = 0;
@@ -19,22 +20,30 @@ const publish = (next: Item[]) => {
   notify();
 };
 
-/** Gone from the list at once; AnimatePresence plays its exit. */
-function dismiss(id: number) {
+function dismiss(id: number, gone = true) {
   timers.delete(id);
+  const item = items.find((t) => t.id === id);
   publish(items.filter((t) => t.id !== id));
+  if (gone) item?.onGone?.();
 }
 
-/** Shows a short message at the bottom end. Callable from anywhere, including outside React. A
- *  sticky one stays until dismissed. */
-export function toast(text: string, tone: Tone = "ok", sticky = false, sound?: Sound) {
-  playSound(sound ?? (tone === "error" ? "error" : "success"));
+function push(item: Omit<Item, "id">, ms: number | null, sound?: Sound) {
+  playSound(sound ?? (item.tone === "error" ? "error" : "success"));
   const id = ++nextId;
-  publish([...items.slice(-3), { id, text, tone }]);
-  if (!sticky) later(id, tone === "error" ? 7000 : 4000);
+  const out = items.slice(0, -3);
+  publish([...items.slice(-3), { ...item, id }]);
+  out.forEach((o) => o.onGone?.());
+  if (ms !== null) later(id, ms);
 }
 
-/** Pointer or focus on a toast holds it: it is being read. */
+export function toast(text: string, tone: Tone = "ok", sticky = false, sound?: Sound) {
+  push({ text, tone }, sticky ? null : tone === "error" ? 7000 : 4000, sound);
+}
+
+export function toastUndo(text: string, onUndo: () => void, onGone: () => void) {
+  push({ text, tone: "ok", action: { label: t("common.undo"), run: onUndo }, onGone }, 8000);
+}
+
 const timers = new Map<number, number>();
 function later(id: number, ms: number) {
   timers.set(id, window.setTimeout(() => dismiss(id), ms));
@@ -57,20 +66,19 @@ const FRIENDLY: Record<string, Key> = {
   internal: "ui.error.internal",
 };
 
-/** User-facing text for an IPC error. Raw Roblox / OS errors stay in roalt.log; the UI speaks plain language. */
 export function friendly(e: ErrorPayload): string {
   if (e.kind === "roblox" && e.code === "forbidden") return t("ui.error.forbidden");
   const k = FRIENDLY[e.kind];
   return k ? t(k) : e.message || t("ui.error.generic");
 }
 
-/** Error toast; a cancelled action (closed window, dismissed Windows Hello) stays quiet. */
+export const copyText = (text: string, done: string) => writeText(text).then(() => toast(done), toastError);
+
 export function toastError(e: unknown) {
   const err = asError(e);
   if (err.kind !== "cancelled") toast(friendly(err), "error");
 }
 
-/** In place of a screen whose data could not be read: why, and Try again. */
 export function LoadFailed({ title, error, busy, onRetry }: { title?: string; error: unknown; busy?: boolean; onRetry: () => void }) {
   return (
     <div className="flex-1 grid place-items-center p-8">
@@ -85,8 +93,7 @@ export function LoadFailed({ title, error, busy, onRetry }: { title?: string; er
   );
 }
 
-/** The modal dialog on top, if any. A modal makes everything outside it inert, so the toasts move
- * into it while it is open (they would sit dimmed under it, out of reach, otherwise). */
+// A modal makes everything outside it inert: the toasts move into the top one.
 function useTopModal() {
   const [top, setTop] = useState<HTMLDialogElement | null>(null);
   useEffect(() => {
@@ -101,7 +108,6 @@ function useTopModal() {
       stack = stack.filter((d) => d.isConnected && d.matches(":modal"));
       setTop(stack.at(-1) ?? null);
     });
-    // childList too: a dialog its owner unmounts while open leaves with no change to `open`.
     mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] });
     return () => mo.disconnect();
   }, []);
@@ -113,8 +119,7 @@ export function Toaster() {
   const reduced = useReducedMotionFlag();
   const away = (isRtl() ? -1 : 1) * 16;
   const top = useTopModal();
-  // One container for the toaster's life, moved here rather than portalled anew into each modal:
-  // React never sees its parent change, so it never removes a node from where it no longer is.
+  // One container moved by hand, not portalled anew into each modal: React never sees its parent change.
   const [box] = useState(() => {
     const el = document.createElement("div");
     el.popover = "manual";
@@ -125,15 +130,14 @@ export function Toaster() {
   });
   useEffect(() => () => box.remove(), [box]);
   const newest = list.at(-1)?.id;
-  // In the top layer, and raised again for each new toast: above whatever opened since (a menu).
-  // A move out of the document hides it, so it is shown again after each move too.
+  // A move out of the document hides a popover: shown again after each move, which also raises it to the top.
   useLayoutEffect(() => {
     const host = top ?? document.body;
     if (box.parentNode !== host) host.append(box);
     if (box.matches(":popover-open")) box.hidePopover();
     box.showPopover();
   }, [box, top, newest]);
-  // Each toast is its own status or alert region: no live region around them (read twice).
+  // Each toast is its own live region: one around them would be read twice.
   return createPortal(
     <AnimatePresence initial={false}>
       {list.map((item) => (
@@ -142,7 +146,6 @@ export function Toaster() {
           layout={reduced ? false : "position"}
           role={item.tone === "error" ? "alert" : "status"}
           className={`toast ${item.tone === "error" ? "toast-error" : ""}`}
-          // It rises as a squashed drop and wobbles to rest; it leaves as a drop that shrinks away.
           initial={{ opacity: 0, y: reduced ? 0 : 28, scaleX: reduced ? 1 : 0.7, scaleY: reduced ? 1 : 0.85 }}
           animate={{ opacity: 1, y: 0, scaleX: 1, scaleY: 1, transition: { ...SPRING.snappy, bounce: 0.45, visualDuration: 0.42, opacity: TWEEN.fade } }}
           exit={{ opacity: 0, x: reduced ? 0 : away, scale: reduced ? 1 : 0.6, transition: TWEEN.exit }}
@@ -153,6 +156,17 @@ export function Toaster() {
         >
           <span aria-hidden="true" className="toast-mark" />
           <span className="flex-1 min-w-0 break-words">{item.text}</span>
+          {item.action && (
+            <Button
+              size="sm"
+              onClick={() => {
+                item.action?.run();
+                dismiss(item.id, false);
+              }}
+            >
+              {item.action.label}
+            </Button>
+          )}
           <IconButton icon="x" size="sm" label={t("common.dismiss")} onClick={() => dismiss(item.id)} />
         </motion.div>
       ))}

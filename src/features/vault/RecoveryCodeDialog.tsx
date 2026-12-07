@@ -13,16 +13,10 @@ import "./vault.css";
 
 type Note = { ok: boolean; text: string; by?: "copy" | "save" };
 
-/**
- * A new recovery code, shown once: Copy, Save to file…, its two limits, and "I saved it", which
- * gates Done. The owner holds `saved`: it also decides whether Esc may close. Results show here, not
- * as toasts (a toast would sit under the dialog's backdrop).
- */
 export function RecoveryCodeStep({ code, saved, onSaved, refused, onDone }: {
   code: string;
   saved: boolean;
   onSaved: (saved: boolean) => void;
-  /** Counts the closes refused before the tick: each one nudges "I saved it" and moves focus to it. */
   refused: number;
   onDone: () => void;
 }) {
@@ -52,7 +46,7 @@ export function RecoveryCodeStep({ code, saved, onSaved, refused, onDone }: {
   return (
     <div className="dlg-body flex flex-col gap-4">
       <p className="text-fg-2">{t("vault.recovery.showText")}</p>
-      {/* Left to right in every language: its groups are inline blocks, which bidi would reorder. */}
+      {/* Left to right in every language: bidi would reorder its inline-block groups. */}
       <output className="vault-code selectable mono" dir="ltr" aria-label={t("vault.recovery.code")}>
         {code.split("-").map((group, i) => (
           <Fragment key={i}>
@@ -104,9 +98,7 @@ export function RecoveryCodeStep({ code, saved, onSaved, refused, onDone }: {
   );
 }
 
-/** Shows a new recovery code, once. It won't close until the user says it is saved. */
 export function RecoveryCodeDialog({ code, onClose }: { code: string | null; onClose: () => void }) {
-  // Per showing: a new code (or the same one after a lock) starts unticked.
   const [gate, setGate] = useState({ code, saved: false, refused: 0 });
   if (gate.code !== code) setGate({ code, saved: false, refused: 0 });
   const close = () => (gate.saved ? onClose() : setGate({ ...gate, refused: gate.refused + 1 }));

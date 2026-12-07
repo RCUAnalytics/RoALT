@@ -13,28 +13,24 @@ import { toast } from "../../ui/Toast";
 import { CAPS, TRIMS } from "../dashboard/LimitsDialog";
 import { useOpenCount } from "../vault/useOpenCount";
 
-/** "": the group says nothing, so each account's own setting (or the next group's) counts. */
 type Tri = "" | "on" | "off";
 const tri = (v: boolean | null): Tri => (v === null ? "" : v ? "on" : "off");
 const bool = (v: Tri) => (v === "" ? null : v === "on");
 const NO_LIMITS: ClientPrefs = { limits: { cpuCap: null, eco: false, trimEveryMin: null, affinity: null }, antiAfk: true };
 
-/** What `a` gets from its groups where it sets nothing itself (`withGroupDefaults`). Null / false:
- * nothing from a group. */
 export function fromGroups(a: AccountSummary, groups: Group[]) {
   const run = withGroupDefaults(a, groups);
   return {
     fullQuality: run.fullQuality && !a.fullQuality,
     discordMuted: run.discordMuted && !a.discordMuted,
     allowDisconnect: run.allowDisconnect && !a.allowDisconnect,
+    rejoinSameServer: run.rejoinSameServer && !a.rejoinSameServer,
     fpsCap: a.fpsCap === null ? run.fpsCap : null,
     launchArgs: a.launchArgs === null ? run.launchArgs : null,
     client: a.clientLimits === null ? run.clientLimits : null,
   };
 }
 
-/** A group's defaults: what its accounts use where they set nothing of their own. Every field
- * starts at "Each account's own", which is the group saying nothing. */
 export function GroupDefaultsDialog({ group, onClose }: { group: Group | null; onClose: () => void }) {
   const opened = useOpenCount(!!group);
   return (
@@ -45,19 +41,17 @@ export function GroupDefaultsDialog({ group, onClose }: { group: Group | null; o
 }
 
 function Form({ group, onClose }: { group: Group; onClose: () => void }) {
-  // A refusal is toasted (the mutation cache).
   const save = useSaveGroup();
   const d = group.defaults;
   const [fullQuality, setFullQuality] = useState<Tri>(tri(d.fullQuality));
-  // "Bring it back" is the other way round from `allowDisconnect`.
   const [bringBack, setBringBack] = useState<Tri>(tri(d.allowDisconnect === null ? null : !d.allowDisconnect));
+  const [sameServer, setSameServer] = useState<Tri>(tri(d.rejoinSameServer));
   const [mute, setMute] = useState<Tri>(tri(d.discordMuted));
   const [fpsOn, setFpsOn] = useState(d.fpsCap !== null);
   const [fpsCap, setFpsCap] = useState<number>(d.fpsCap ?? RANGES.fpsCap.on);
   const [argsOn, setArgsOn] = useState(d.launchArgs !== null);
   const [launchArgs, setLaunchArgs] = useState(d.launchArgs ?? "");
   const [clientOn, setClientOn] = useState(d.client !== null);
-  // The cores a group was given elsewhere (a backup) are kept: this dialog doesn't show them.
   const [client, setClient] = useState<ClientPrefs>(d.client ?? NO_LIMITS);
   const [clearOverrides, setClearOverrides] = useState(false);
   const limit = (patch: Partial<ClientPrefs["limits"]>) => setClient((c) => ({ ...c, limits: { ...c.limits, ...patch } }));
@@ -67,6 +61,7 @@ function Form({ group, onClose }: { group: Group; onClose: () => void }) {
     const defaults: GroupDefaults = {
       fullQuality: bool(fullQuality),
       allowDisconnect: bringBack === "" ? null : bringBack === "off",
+      rejoinSameServer: bool(sameServer),
       discordMuted: bool(mute),
       fpsCap: fpsOn ? fpsCap : null,
       launchArgs: argsOn && launchArgs.trim() ? launchArgs.trim() : null,
@@ -81,7 +76,6 @@ function Form({ group, onClose }: { group: Group; onClose: () => void }) {
               await api.groupClearOverrides(group.id);
               void queryClient.invalidateQueries({ queryKey: qk.accounts });
             } catch {
-              // group defaults were saved; keep going
             }
           }
           toast(t("groups.defaults.saved"));
@@ -108,6 +102,7 @@ function Form({ group, onClose }: { group: Group; onClose: () => void }) {
         <p className="text-[13px] text-fg-2">{t("groups.defaults.lead")}</p>
         {switchRow(t("accounts.detail.fullQuality"), fullQuality, setFullQuality)}
         {switchRow(t("accounts.detail.bringBack"), bringBack, setBringBack)}
+        {switchRow(t("accounts.detail.sameServer"), sameServer, setSameServer)}
         {switchRow(t("accounts.detail.muteDiscord"), mute, setMute)}
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
           <span>{t("accounts.detail.fpsCap")}</span>

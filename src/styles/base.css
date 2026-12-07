@@ -1,6 +1,5 @@
 @layer base {
   :root {
-    /* Lets height animate to and from auto (disclosures, Collapse fallbacks). */
     interpolate-size: allow-keywords;
   }
   html,
@@ -8,7 +7,6 @@
   #root {
     height: 100%;
   }
-  /* Absolute children of a scroller (.sr-only) must not make the window itself scrollable. */
   #root {
     position: relative;
     overflow: clip;
@@ -41,11 +39,10 @@
     outline: 2px solid var(--focus);
     outline-offset: 2px;
   }
-  /* Focus moved here when what had it went away: nowhere to show a ring. */
   [tabindex="-1"]:focus-visible {
     outline: none;
   }
-  /* WebView2's own eye, beside the app's. */
+  /* WebView2's own password reveal button, beside the app's. */
   input::-ms-reveal {
     display: none;
   }
@@ -60,7 +57,6 @@
     color: inherit;
     text-underline-offset: 3px;
   }
-  /* Every number that sits beside another lines up digit for digit. */
   table,
   time,
   output {
@@ -121,12 +117,14 @@
     scroll-behavior: smooth;
     scroll-padding: 4px;
   }
-  /* Keyboard focus isn't left under a sticky table header. */
   .scroll:has(thead) {
     scroll-padding-top: 40px;
   }
-  /* A view's page: its padding, and room for the floating toolbars it may show. */
   .page {
     padding: var(--page-pt) var(--page-px) 48px;
+  }
+  [data-streamer] [data-private] {
+    filter: blur(7px);
+    user-select: none;
   }
 }

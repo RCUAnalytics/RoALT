@@ -17,7 +17,6 @@ import { useWindowTools } from "./windowTools";
 const MORE = "home-more";
 const PC = "home-pc";
 
-/** A share as a micro-bar and its number; the number eases between samples. */
 function Mini({ label, value }: { label: string; value: number | null }) {
   return (
     <span className="home-mini">
@@ -30,8 +29,6 @@ function Mini({ label, value }: { label: string; value: number | null }) {
   );
 }
 
-/** What all Roblox clients use together, as micro-bars, after a word on how much room the whole PC
- * has; it opens their dials and what each number counts. `short`: the word's shape and CPU only. */
 function PcSegment({ short }: { short: boolean }) {
   const anchor = useAnchor();
   const [open, setOpen] = useState(false);
@@ -43,12 +40,9 @@ function PcSegment({ short }: { short: boolean }) {
   const commit = total((m) => m.privateMb);
   const cpu = total((m) => m.cpuPct);
   const mem = memUsed !== null && ram ? (memUsed / ram) * 100 : null;
-  // Each client's own busiest engine: on one GPU the sum comes close, with clients on different
-  // GPUs it says too much.
   const gpu = total((m) => m.gpuPct);
   const pcMem = sys && ram ? (sys.memUsedMb / ram) * 100 : null;
   const worst = Math.max(sys?.cpuPct ?? 0, pcMem ?? 0);
-  // Without the PC's numbers there is nothing to say about its room.
   const verdict: { tone: Tone; label: string } | null = !sys ? null
     : worst < 60 ? { tone: "ok", label: t("home.plenty") }
     : worst < 85 ? { tone: "warn", label: t("home.busy") }
@@ -75,7 +69,6 @@ function PcSegment({ short }: { short: boolean }) {
         className="home-pc-pop"
         onToggle={(on) => {
           setOpen(on);
-          // Read out what it shows; Esc gives the focus back to the segment.
           if (on) requestAnimationFrame(() => document.getElementById(PC)?.querySelector<HTMLElement>("[data-autofocus]")?.focus());
         }}
       >
@@ -104,7 +97,6 @@ function PcSegment({ short }: { short: boolean }) {
   );
 }
 
-/** Anti-AFK where it's seen, running clients or not; how often it presses stays in Settings. */
 function AfkSwitch() {
   const afk = useSettings().data?.antiAfk;
   const set = useSetSettings();
@@ -119,12 +111,8 @@ function AfkSwitch() {
   );
 }
 
-/** How far a narrow header folds the pill: 1 the window tools to icons, 2 also the PC to its word's
- * shape and CPU, 3 also the tools into "…". */
 export type Fold = 0 | 1 | 2 | 3;
 
-/** Home's header pill. With clients running: the PC's room, Anti-AFK, Detailed or Compact and the
- * window tools, folded as far as `fold` says. With none: Anti-AFK alone. */
 export function HomeToolbar({ running, fold, detailed, onDetailed }: { running: number; fold: Fold; detailed: boolean; onDetailed: (on: boolean) => void }) {
   const settings = useSettings().data;
   const tools = useWindowTools();
@@ -142,7 +130,6 @@ export function HomeToolbar({ running, fold, detailed, onDetailed }: { running: 
 
   const icons = fold >= 1;
   const folded = fold >= 3;
-  // The pressed tool spins; the others wait for it.
   const press = (k: "tile" | "min", f: () => Promise<unknown>) => () => {
     setPressed(k);
     void f().finally(() => setPressed(null));

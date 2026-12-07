@@ -1,5 +1,3 @@
-//! Windows DPAPI (current user) with an app-specific entropy.
-
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -15,7 +13,6 @@ pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
     protect_with(data, ENTROPY)
 }
 
-/// `protect` with another entropy, so a blob made for one purpose can't stand in for another.
 pub fn protect_with(data: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
     let (input, entropy) = (blob(data)?, blob(entropy)?);
     let mut out = CRYPT_INTEGER_BLOB::default();
@@ -34,7 +31,6 @@ pub fn unprotect(blob_in: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     unprotect_with(blob_in, ENTROPY)
 }
 
-/// `unprotect` with another app's entropy (an import from it).
 pub fn unprotect_with(blob_in: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let (input, entropy) = (blob(blob_in)?, blob(entropy)?);
     let mut out = CRYPT_INTEGER_BLOB::default();
@@ -52,7 +48,6 @@ fn blob(data: &[u8]) -> Result<CRYPT_INTEGER_BLOB> {
     Ok(CRYPT_INTEGER_BLOB { cbData: len, pbData: data.as_ptr().cast_mut() })
 }
 
-/// Copies DPAPI's output, wipes the original and frees it.
 fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
     if out.pbData.is_null() {
         return Zeroizing::new(Vec::new());

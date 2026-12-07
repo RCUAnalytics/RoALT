@@ -1,4 +1,3 @@
--- Paired browser devices for the opt-in E2EE Remote Dashboard (`remote`).
 CREATE TABLE remote_devices (
     id           TEXT PRIMARY KEY,
     label        TEXT NOT NULL,

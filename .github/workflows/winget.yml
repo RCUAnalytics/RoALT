@@ -1,13 +1,9 @@
 name: Winget
 
-# When a release is published, proposes it to the Windows Package Manager. Does nothing until the
-# WINGET_TOKEN secret is set (a GitHub token with public_repo, on an account with a fork of
-# microsoft/winget-pkgs); the first version of inspectsoftware.RoALT must be submitted by hand.
 on:
   release:
     types: [released]
 
-# The job's own token only reads; publishing uses WINGET_TOKEN.
 permissions:
   contents: read
 
@@ -20,7 +16,6 @@ jobs:
       - name: Skipped without WINGET_TOKEN
         if: env.HAS_TOKEN != 'true'
         run: echo "WINGET_TOKEN isn't set; not publishing to winget."
-      # Pinned to a commit: this action is handed WINGET_TOKEN, and a branch can change under it.
       - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         if: env.HAS_TOKEN == 'true'
         with:

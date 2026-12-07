@@ -8,8 +8,10 @@ import { Button } from "../../ui/Button";
 import { Segmented, Switch } from "../../ui/controls";
 import { ConfirmDialog } from "../../ui/Dialog";
 import { Input } from "../../ui/Field";
+import { StatusPill } from "../../ui/Status";
 import { toast, toastError } from "../../ui/Toast";
 import { ago } from "../accounts/shared";
+import { RiskTag } from "../settings/kit/RiskTag";
 import { SettingSection } from "../settings/kit/SettingSection";
 import { PairDialog } from "./PairDialog";
 
@@ -100,6 +102,10 @@ export function RemotePanel({ block }: { block?: string }) {
     }
   };
 
+  const testAlert = (id: string) => {
+    api.remotePushTest(id).then(() => toast(t("remote.testSent")), toastError);
+  };
+
   const setRole = async (id: string, role: RemoteRole) => {
     try {
       await api.remoteDeviceUpdate(id, undefined, role);
@@ -114,7 +120,10 @@ export function RemotePanel({ block }: { block?: string }) {
       <div className="remote-card">
         <div className="remote-head">
           <div>
-            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--fg)" }}>{t("remote.title")}</div>
+            <div className="set-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--fg)" }}>
+              {t("remote.title")}
+              <RiskTag k="remoteInput" />
+            </div>
             <div style={{ fontSize: 12.5, color: "var(--fg-2)", marginTop: 2 }}>{t("remote.text")}</div>
           </div>
           <Switch label={t("remote.title")} checked={r.enabled} onChange={(enabled) => saveRemote({ enabled })} />
@@ -158,8 +167,13 @@ export function RemotePanel({ block }: { block?: string }) {
               <span style={{ fontSize: 12.5, color: "var(--fg-2)" }}>{t("remote.viewPreviews")}</span>
               <Switch label={t("remote.viewPreviews")} checked={r.allowViewPreviews} onChange={(allowViewPreviews) => saveRemote({ allowViewPreviews })} />
             </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <span style={{ fontSize: 12.5, color: "var(--fg-2)" }}>{t("remote.alerts")}</span>
+              <Switch label={t("remote.alerts")} checked={r.alerts} onChange={(alerts) => saveRemote({ alerts })} />
+            </div>
           </div>
         </div>
+        {r.alerts && <div style={{ fontSize: 12, color: "var(--fg-3)" }}>{t("remote.alertsHint")}</div>}
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 4 }}>
           <div style={{ fontSize: 13, fontWeight: 600, color: "var(--fg)" }}>{t("remote.devices", { n: remote?.devices.length ?? 0 })}</div>
@@ -197,6 +211,7 @@ export function RemotePanel({ block }: { block?: string }) {
                   <div className="remote-device-name">
                     <span className={`remote-dot ${d.connected ? "is-on" : ""}`} />
                     <span>{d.label}</span>
+                    {r.alerts && d.push && <StatusPill tone="info" label={t("remote.getsAlerts")} />}
                   </div>
                   <div className="remote-device-sub">{d.connected ? t("remote.viewingNow") : d.pending ? t("remote.waitingFirst") : t("remote.lastSeen", { when: ago(d.lastSeenAt) })}</div>
                 </div>
@@ -210,6 +225,11 @@ export function RemotePanel({ block }: { block?: string }) {
                     ]}
                     onChange={(v) => void setRole(d.id, v as RemoteRole)}
                   />
+                  {r.alerts && d.push && (
+                    <Button size="sm" onClick={() => testAlert(d.id)}>
+                      {t("remote.testAlert")}
+                    </Button>
+                  )}
                   <Button size="sm" variant="danger" onClick={() => void revoke(d.id, d.label)}>
                     {t("remote.revoke")}
                   </Button>

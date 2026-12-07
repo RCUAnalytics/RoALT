@@ -1,4 +1,3 @@
--- Its own table: saving the vault record is INSERT OR REPLACE, which would wipe extra columns.
 CREATE TABLE vault_recovery (
   id           INTEGER PRIMARY KEY CHECK (id = 1),
   wrapped_key  BLOB    NOT NULL,

@@ -1,18 +1,14 @@
-/* Settings' Performance area: the preset cards and For this PC, then what its rows draw beyond the settings kit. */
 @layer views {
-  /* What is in use now, then what this area is for. */
   .perf-title {
     display: grid;
     justify-items: start;
     gap: 8px;
   }
 
-  /* The area's first job, above the rows: a preset. */
   .perf-top {
     display: grid;
     gap: 16px;
   }
-  /* 200px: the three cards stay in one row in Settings' column at the smallest window. */
   .perf-presets {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
@@ -33,10 +29,8 @@
   .preset:hover:not(:disabled) {
     background: var(--surface-2);
   }
-  /* The applied preset. Not aria-pressed: pressing a card opens its review, it toggles nothing. */
   .preset[data-active] {
     background: var(--surface-2);
-    /* An inset selection ring (as .pick), not depth; it keeps clear of the focus outline. */
     box-shadow: inset 0 0 0 1.5px var(--accent-text); /* taste-skill-ignore */
   }
   .preset[data-active] .tick {
@@ -63,7 +57,6 @@
     font-weight: 400;
   }
 
-  /* For this PC. */
   .perf-bench {
     padding: 18px;
   }
@@ -83,7 +76,6 @@
     gap: 8px;
     padding-top: 16px;
   }
-  /* Uncovered from the start edge by a WAAPI clip (ForThisPc), so it costs no layout. */
   .perf-estimate-bar > span {
     width: 100%;
     clip-path: inset(0 100% 0 0 round 999px);
@@ -126,7 +118,6 @@
     margin-top: 2px;
   }
 
-  /* Rows. */
   .perf-fps-range {
     flex: none;
     width: 200px;
@@ -135,14 +126,12 @@
     margin-top: 4px;
     font-size: var(--fs-small);
   }
-  /* A heading inside Lighter rendering's panel: nearer the rows it names than the ones above. */
   .perf-subhead {
     padding: 12px 12px 0;
     color: var(--fg-3);
     font-size: var(--fs-meta);
     font-weight: 500;
   }
-  /* Labels on one line, their controls centred on the next (a switch is shorter than a track). */
   .perf-bg {
     display: flex;
     flex-wrap: wrap;
@@ -162,8 +151,6 @@
     font-size: var(--fs-small);
   }
 
-  /* The review: each change from → to, apart by hairlines. A long list scrolls between the title
-     and the buttons, so Apply (focused first) and the title both stay in view. */
   .perf-review-body {
     max-height: calc(100vh - 200px);
     overflow-y: auto;
@@ -176,7 +163,6 @@
     border-radius: var(--r-md);
     background: var(--surface-2);
   }
-  /* A value too long to sit beside its name goes under it; its "from" and "to" then take a line each. */
   .perf-diff > li {
     display: flex;
     flex-wrap: wrap;

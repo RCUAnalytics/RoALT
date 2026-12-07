@@ -1,9 +1,3 @@
-//! Stateless, blind, in-memory WebSocket relay for RoALT Remote Dashboard.
-//!
-//! Stores nothing on disk and never sees plaintext application data, cookies, or keys.
-//! Routes authenticated encrypted binary frames between RoALT PCs and browser viewers,
-//! and hosts short-lived (120 s) pairing rooms.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,32 +22,18 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// Lowest wire protocol version accepted in `pc_hello`, `subscribe` and `pair_join`.
 pub const MIN_PROTO: u32 = 2;
-/// Largest binary frame (header included) a PC may send; larger ones get `frame_too_large`.
 pub const MAX_PC_FRAME: usize = 256 * 1024;
-/// Largest binary frame (header included) a viewer may send; viewers only send commands and handshakes.
 pub const MAX_VIEWER_FRAME: usize = 64 * 1024;
-/// Largest text control frame; larger ones get `frame_too_large`.
 pub const MAX_TEXT_FRAME: usize = 32 * 1024;
-/// Hard WebSocket message and frame cap: a message above it ends the socket instead of getting
-/// `frame_too_large`. Kept just above `MAX_PC_FRAME` so an unfinished message pins little memory.
 pub const MAX_WS_MESSAGE: usize = MAX_PC_FRAME + 1024;
-/// Maximum paired PCs one viewer socket may subscribe to simultaneously.
 pub const MAX_SUBSCRIPTIONS: usize = 16;
-/// Maximum viewer sockets attached to one PC at a time.
 pub const MAX_VIEWERS_PER_PC: usize = 16;
-/// Maximum sockets attached to one PC with the same room token (one device); a newer one replaces the oldest.
 pub const MAX_SOCKETS_PER_TOKEN: usize = 3;
-/// Maximum authorized device token hashes registered per PC.
 pub const MAX_TOKENS_PER_PC: usize = 64;
-/// Pairing room time-to-live.
 pub const PAIR_TTL: Duration = Duration::from_secs(120);
-/// Time a PC gives a joiner it approved to confirm (`pair_extend`), at most this past `PAIR_TTL`.
 pub const PAIR_CONFIRM: Duration = Duration::from_secs(60);
-/// Largest `data` in a `pair_join` or `pair_msg`; larger ones get `frame_too_large`.
 pub const MAX_PAIR_DATA: usize = 8 * 1024;
-/// Wire version byte for binary routed frames: `[0x01][16-byte target uuid][opaque ciphertext]`.
 pub const BIN_VERSION: u8 = 0x01;
 const BIN_HEADER_LEN: usize = 17;
 
@@ -61,9 +41,7 @@ const PAIR_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PAIR_RATE_MAX: u32 = 30;
 const PAIR_RATE_MAX_V6_48: u32 = 60;
 const MANUAL_MISS_WINDOW: Duration = Duration::from_secs(60);
-/// Wrong manual codes per window, relay-wide; once spent, new manual-code joins are refused.
 pub const MANUAL_MISS_MAX: u32 = 600;
-/// One IPv4 /24 or IPv6 /32 may spend at most this share (1/n) of `MANUAL_MISS_MAX`.
 pub const MANUAL_MISS_SHARE: u32 = 16;
 const RANK_REFRESH: Duration = Duration::from_millis(5);
 const SHED_TRIES: usize = 8;
@@ -85,7 +63,6 @@ const WS_BUFFER: usize = 16 * 1024;
 const DASHBOARD_ORIGIN: &str = "https://remote.roalt.dev";
 const KICK_REASONS: [&str; 2] = ["paused", "device_sessions"];
 
-/// Token bucket sizes for inbound traffic on one connection.
 #[derive(Clone, Copy, Debug)]
 pub struct RateLimit {
     pub bytes_per_sec: f64,
@@ -94,55 +71,29 @@ pub struct RateLimit {
     pub burst_msgs: f64,
 }
 
-/// Relay limits and timeouts. `Default` holds the production values.
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
     pub registration_timeout: Duration,
     pub idle_timeout: Duration,
     pub ping_interval: Duration,
     pub write_timeout: Duration,
-    /// A socket whose oldest queued message waited this long is too slow to read and is closed.
     pub queue_age_limit: Duration,
-    /// A viewer attached to no PC, waiting for no online PC that accepts its token, and holding no
-    /// pairing room, or a PC accepting no device token and holding no pairing room, gets
-    /// `no_purpose` and is closed after this long.
     pub purposeless_timeout: Duration,
-    /// A subscriber the PC has refused (wrong or revoked token) for this long is dropped from its wait list.
     pub stale_subscription: Duration,
-    /// When it is reached, a newcomer from an address group holding fewer connections than the
-    /// largest one closes that group's newest socket and takes its place.
     pub max_connections: usize,
-    /// Per IPv4 address or IPv6 /64. When it is full, a newcomer replaces that address's socket
-    /// that has sent nothing for longest, if that is more than a ping interval and a fifth.
     pub max_connections_per_ip: usize,
-    /// Per IPv6 /56, across its /64s.
     pub max_connections_per_v6_56: usize,
-    /// Per site: an IPv4 /24 or an IPv6 /48.
     pub max_connections_per_site: usize,
-    /// Per IPv6 /32, across its /48s.
     pub max_connections_per_v6_32: usize,
-    /// An address group that closed a socket to get in closes another one only this much later.
     pub eviction_interval: Duration,
-    /// When it is full, a routed frame frees room from the largest other peer stream of the socket.
     pub socket_queue_budget: usize,
-    /// When it is full, a routed frame first frees room from the largest address group that holds
-    /// at least the receiver's own, compared where the two diverge.
     pub global_queue_budget: usize,
     pub pc_rate: RateLimit,
     pub viewer_rate: RateLimit,
-    /// Shared by every socket of one IPv4 address or IPv6 /64; coarser groups get a multiple of it.
     pub ip_rate: RateLimit,
-    /// `pc_tokens`, `pair_open` and `subscribe` per socket (bytes ignored).
     pub control_rate: RateLimit,
-    /// New connections per IPv4 address or IPv6 /64 (bytes ignored). A coarser group gets this times
-    /// its connection cap over `max_connections_per_ip`, and holds up only a subgroup that has been
-    /// connecting more than its share of that, the subgroups it has not seen yet counting as one, so
-    /// a busy neighbour can't use up a small client's share and rotating through fresh prefixes is
-    /// still limited.
     pub connect_rate: RateLimit,
-    /// Lowest RoALT version (`pc_hello.app`) accepted, if set.
     pub min_app_version: Option<(u32, u32, u32)>,
-    /// Peers (besides loopback) whose `X-Real-IP` header is trusted.
     pub trusted_proxies: Vec<IpAddr>,
 }
 
@@ -191,8 +142,6 @@ impl Default for RelayConfig {
 }
 
 impl RelayConfig {
-    /// Defaults overridden by `RELAY_MAX_CONNS`, `RELAY_MAX_CONNS_PER_IP`, `RELAY_MIN_APP_VERSION`
-    /// (`major.minor.patch`) and `RELAY_TRUSTED_PROXIES` (comma-separated IPs).
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Some(n) = env_usize("RELAY_MAX_CONNS") {
@@ -232,7 +181,6 @@ fn env_usize(name: &str) -> Option<usize> {
     Some(raw.trim().parse().unwrap_or_else(|_| panic!("{name} must be a positive integer, got {raw:?}")))
 }
 
-/// `major.minor.patch`, ignoring any `-pre`/`+build` suffix.
 pub fn parse_version(raw: &str) -> Option<(u32, u32, u32)> {
     let core = raw.trim().split(['-', '+']).next()?;
     let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
@@ -382,23 +330,18 @@ impl RelayState {
         (self.pcs.len(), self.viewers.len(), self.pair_rooms.len())
     }
 
-    /// Bytes of routed frames and replies currently queued for delivery across all sockets.
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes.load(Ordering::Acquire)
     }
 
-    /// Bytes of the relay's own messages and pairing payloads currently queued, kept apart from
-    /// `queued_bytes` so they never take room from routed frames.
     pub fn control_bytes(&self) -> usize {
         self.control_bytes.load(Ordering::Acquire)
     }
 
-    /// Open WebSocket connections.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::Acquire)
     }
 
-    /// Removes expired pairing rooms and stale rate-limit buckets.
     pub fn sweep_expired(&self) {
         let now = Instant::now();
         let expired: Vec<String> =
@@ -675,7 +618,6 @@ impl Seat {
     }
 }
 
-/// Rate-limit and connection-cap key: the IPv4 address, or the IPv6 /64 prefix.
 pub fn ip_bucket(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => v6_prefix(v6, 64),
@@ -702,7 +644,6 @@ fn v6_prefix(v6: Ipv6Addr, bits: u8) -> IpAddr {
     IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (!0u128 << (128 - u32::from(bits)))))
 }
 
-/// The IPv6 /48 an address belongs to; none for IPv4.
 fn v6_prefix_48(ip: IpAddr) -> Option<IpAddr> {
     match ip.to_canonical() {
         IpAddr::V6(v6) => Some(v6_prefix(v6, 48)),
@@ -931,8 +872,6 @@ fn err(code: &str) -> ServerMsg<'_> {
     ServerMsg::Err { code, pair_id: None, min: None }
 }
 
-/// The only pcId a PC may claim: the first 16 bytes of SHA-256 over its secret hash. Knowing a pcId
-/// (every paired device does) is then not enough to squat it while the PC is offline.
 pub fn pc_id_for_secret_hash(secret_hash_hex: &str) -> Uuid {
     let d = Sha256::digest(secret_hash_hex.as_bytes());
     let mut b = [0u8; 16];
@@ -956,8 +895,6 @@ fn token_set(raw: Vec<String>) -> HashSet<String> {
         .collect()
 }
 
-/// A pairId is 16..=64 lowercase hex characters, so it can never also read as a manual code
-/// (at most 12 characters), and a typed code always resolves through `manual_codes`.
 fn sanitize_pair_id(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
     ((16..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
@@ -1518,7 +1455,6 @@ impl Bucket {
         true
     }
 
-    /// How long until `take_at(bytes)` can succeed.
     fn wait_at(&mut self, bytes: usize, now: Instant) -> Duration {
         self.refill(now);
         let bytes = (bytes as f64).min(self.limit.burst_bytes);
@@ -1723,8 +1659,7 @@ async fn handle_socket(socket: WebSocket, state: RelayState, guard: ConnGuard) {
             }
             next = stream.next() => {
                 let Some(Ok(msg)) = next else { break };
-                // Only whole data messages count: control frames may be interleaved with an
-                // unfinished fragmented message, which must not keep a socket alive.
+                // RFC 6455: control frames may arrive mid-fragmented-message, so only data messages count.
                 if matches!(msg, Message::Text(_) | Message::Binary(_)) {
                     last_inbound = Instant::now();
                     lanes.hear();
@@ -1747,8 +1682,6 @@ async fn handle_socket(socket: WebSocket, state: RelayState, guard: ConnGuard) {
 }
 
 impl Conn {
-    /// Waits until this socket's and its address groups' budgets cover a message, then charges
-    /// them. The stream isn't read meanwhile, so TCP slows the sender down to its budget.
     async fn throttle(&mut self, len: usize) {
         loop {
             let now = Instant::now();
@@ -1796,10 +1729,6 @@ impl Conn {
         subscribed || self.joined_rooms.iter().any(|id| state.pair_rooms.get(id).is_some_and(|r| r.viewer_id == Some(self.id)))
     }
 
-    /// A viewer's frame for a target it isn't attached to: a few happen when a PC just left, a
-    /// steady stream is a client probing, which ends the socket. A PC's frames for viewers that
-    /// left are only dropped: any device can attach and leave at will, and must not get the PC
-    /// disconnected that way.
     fn misrouted(&mut self) -> Flow {
         let now = Instant::now();
         if now.duration_since(self.misroutes.0) >= MISROUTE_WINDOW {
@@ -2315,7 +2244,6 @@ fn try_attach(state: &RelayState, pc_id: Uuid, viewer_id: Uuid, sub: &Subscripti
     Attach::New { pc_out: pc.outbox.clone(), evicted }
 }
 
-/// Tells a socket that a newer one with the same device token took its place.
 fn evict(state: &RelayState, pc_id: Uuid, pc_out: &Outbox, evicted: Option<Uuid>) {
     let Some(viewer_id) = evicted else {
         return;
@@ -2346,7 +2274,6 @@ fn announce(viewer_out: &Outbox, pc_out: &Outbox, pc_id: Uuid, viewer_id: Uuid, 
     pc_out.about(viewer_id, &ServerMsg::ViewerJoined { viewer_id, device_id: sub.device_id, token_hash: &sub.token_hash });
 }
 
-/// Attaches a subscribed viewer if the PC lets it in now; true when it was newly attached.
 fn reconcile(state: &RelayState, pc_id: Uuid, viewer_id: Uuid) -> bool {
     let sub = state
         .viewers
@@ -2398,8 +2325,6 @@ fn note_refusal(state: &RelayState, pc_id: Uuid, viewer_id: Uuid) -> Duration {
     Duration::ZERO
 }
 
-/// After slots on a PC free up, attaches the subscribers still waiting for it, longest waiting
-/// first, until the PC is full again (one that replaces a socket of its own device fills none).
 fn admit_waiting(state: &RelayState, pc_id: Uuid) {
     let attached = |viewer_id: &Uuid| state.pcs.get(&pc_id).is_some_and(|pc| pc.attached_viewers.contains_key(viewer_id));
     let mut waiting: Vec<(Instant, Uuid)> = subscribers_of(state, pc_id)
@@ -2575,7 +2500,6 @@ fn cleanup(state: &RelayState, conn: &Conn) {
     }
 }
 
-/// Spawns the periodic background sweeper for expired pairing rooms.
 pub fn spawn_sweeper(state: RelayState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -2586,7 +2510,6 @@ pub fn spawn_sweeper(state: RelayState) {
     });
 }
 
-/// Binds and serves the relay on `addr`.
 pub async fn serve(addr: SocketAddr, state: RelayState) -> std::io::Result<()> {
     spawn_sweeper(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;

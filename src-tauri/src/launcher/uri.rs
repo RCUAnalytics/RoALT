@@ -1,6 +1,3 @@
-//! The `roblox-player:` URI and PlaceLauncher URL, byte-for-byte as roblox.com builds them
-//! (docs/research/fixtures/authlaunch-web-launch-uri-spec.json).
-
 use std::fmt::Write;
 
 use uuid::Uuid;
@@ -16,12 +13,7 @@ pub struct PlaceLaunch<'a> {
     pub join_attempt_id: Uuid,
 }
 
-/// `https://www.roblox.com/Game/PlaceLauncher.ashx?request=<T>&browserTrackerId=<id>&...`
-/// with the website's parameter order; keys and values encodeURIComponent-encoded, `%20` → `+`.
-/// Game: placeId, [launchData], isPlayTogetherGame=false, joinAttemptId, joinAttemptOrigin=PlayButton.
-/// Job: placeId, gameId, isPlayTogetherGame=false, joinAttemptId, joinAttemptOrigin=JoinInstance.
-/// Private: placeId, [accessCode], [linkCode], joinAttemptId, joinAttemptOrigin=PlayButton.
-/// Follow: userId, joinAttemptId, joinAttemptOrigin=JoinUser.
+// The website's parameter order; encodeURIComponent-encoded with %20 as +.
 pub fn place_launcher_url(p: &PlaceLaunch) -> String {
     let some = |k, v: &Option<String>| v.as_deref().filter(|v| !v.is_empty()).map(|v| (k, v.to_owned()));
     let (request, mut params, origin) = match p.join {
@@ -52,14 +44,9 @@ pub fn place_launcher_url(p: &PlaceLaunch) -> String {
     url
 }
 
-/// `roblox-player:1+launchmode:play+gameinfo:<enc ticket>+launchtime:<ms>+placelauncherurl:<enc url>+
-/// browsertrackerid:<id>+robloxLocale:en_us+gameLocale:en_us+LaunchExp:InApp`. `production` adds an
-/// empty `channel:` before `LaunchExp`: the client then asks for production's version, whatever
-/// channel Roblox left in the registry. The result holds the ticket,
-/// so it is a `Secret`.
+// An empty `channel:` makes the client ask for production's version, whatever the registry says.
 pub fn player_uri(ticket: &Secret, launch_time_ms: i64, p: &PlaceLaunch, production: bool) -> Secret {
     let url = place_launcher_url(p);
-    // Sized up front so no reallocation leaves a copy of the ticket behind.
     let mut s = String::with_capacity(3 * (ticket.expose().len() + url.len()) + 256);
     s.push_str("roblox-player:1+launchmode:play+gameinfo:");
     encode_into(&mut s, ticket.expose());
@@ -70,15 +57,11 @@ pub fn player_uri(ticket: &Secret, launch_time_ms: i64, p: &PlaceLaunch, product
     Secret::new(s)
 }
 
-/// Where a `roblox-player:` URI from a Roblox page (its Play or Join button, in Browse) would go
-/// (pure), read from its `placelauncherurl` alone: the ticket in it (`gameinfo`) is never read, so
-/// RoALT launches with its own. None for anything else, or a launcher URL off Roblox.
 pub fn target_of_player_uri(uri: &str) -> Option<crate::model::LaunchTarget> {
     use super::target::is_uuid;
     use crate::model::LaunchTarget as T;
     let rest = uri.get(..14).filter(|p| p.eq_ignore_ascii_case("roblox-player:")).map(|_| &uri[14..])?;
     let encoded = rest.split('+').find_map(|part| part.strip_prefix("placelauncherurl:"))?;
-    // Form decoding: the value is encodeURIComponent'd, so a '+' in it can only be a separator's.
     let pair = format!("u={encoded}");
     let (_, decoded) = url::form_urlencoded::parse(pair.as_bytes()).next()?;
     let url = url::Url::parse(&decoded).ok()?;
@@ -91,7 +74,6 @@ pub fn target_of_player_uri(uri: &str) -> Option<crate::model::LaunchTarget> {
     let id = |k: &str| get(k)?.parse::<i64>().ok().filter(|n| *n > 0);
     match get("request")?.as_str() {
         "RequestGame" => Some(T::Place { place_id: id("placeId")?, launch_data: get("launchData") }),
-        // Any web page can send one (`commands::open_link`): ids and codes in Roblox's own shapes only.
         "RequestGameJob" => Some(T::Server { place_id: id("placeId")?, job_id: get("gameId").filter(|j| is_uuid(j))? }),
         "RequestPrivateGame" => match (get("accessCode"), get("linkCode")) {
             (Some(access_code), _) if is_uuid(&access_code) => Some(T::PrivateAccess { place_id: id("placeId")?, access_code }),
@@ -105,14 +87,12 @@ pub fn target_of_player_uri(uri: &str) -> Option<crate::model::LaunchTarget> {
     }
 }
 
-/// A random 16-digit browser tracker id, unique per launch (the client log names it, which is
-/// how a client is tied back to its account). Kept at or below 2^53 - 1 so JavaScript holds it exactly.
+// At most 2^53 - 1 so JavaScript holds it exactly.
 pub fn new_browser_tracker_id() -> i64 {
     const LOW: i64 = 1_000_000_000_000_000;
     LOW + (Uuid::new_v4().as_u128() % (8 * LOW as u128)) as i64
 }
 
-/// JavaScript's `encodeURIComponent`.
 pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     encode_into(&mut out, s);
@@ -195,7 +175,6 @@ mod tests {
         assert_eq!(back(Join::Job { place_id: 7, job_id: uuid.into() }), Some(T::Server { place_id: 7, job_id: uuid.into() }));
         assert_eq!(back(Join::Private { place_id: 7, link_code: Some("123".into()), access_code: None }), Some(T::PrivateLink { place_id: 7, link_code: "123".into() }));
         assert_eq!(back(Join::Private { place_id: 7, link_code: None, access_code: Some(uuid.into()) }), Some(T::PrivateAccess { place_id: 7, access_code: uuid.into() }));
-        // Not Roblox's shapes: refused, as any web page can send these.
         assert_eq!(back(Join::Job { place_id: 7, job_id: "abc-def".into() }), None);
         assert_eq!(back(Join::Private { place_id: 7, link_code: Some("12x".into()), access_code: None }), None);
         assert_eq!(back(Join::Private { place_id: 7, link_code: None, access_code: Some("g".into()) }), None);

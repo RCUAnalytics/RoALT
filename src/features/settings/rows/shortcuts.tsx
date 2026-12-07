@@ -5,8 +5,6 @@ import { SHORTCUTS } from "../shortcuts";
 const GO = SHORTCUTS.filter((s) => /^Ctrl\+\d$/.test(s.combo));
 const ACT = SHORTCUTS.filter((s) => !GO.includes(s));
 
-/** Every keyboard shortcut as keycaps: going to a view, then acting on what is there. Side by side
- * when there is room. */
 export function ShortcutsTable() {
   return (
     <div className="set-keys">

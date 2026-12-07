@@ -14,8 +14,6 @@ import "./launch.css";
 
 const RANK: Record<PresenceKind, number> = { inGame: 0, studio: 1, online: 2, unknown: 3, offline: 4 };
 
-/** Friends online plus the other stored accounts, as `account` (the one that asks Roblox) sees them;
- * asked each time it opens, never polled. Without a signed-in account there is nobody to ask. */
 export function JoinDialog({ open, onClose, account, accounts, onPick }: {
   open: boolean;
   onClose: () => void;
@@ -41,7 +39,6 @@ export function JoinDialog({ open, onClose, account, accounts, onPick }: {
     .filter((c) => !needle || `${c.displayName}\n${c.username}`.toLowerCase().includes(needle))
     .sort((a, b) => RANK[a.presence.kind] - RANK[b.presence.kind]);
 
-  // The people rise in as they arrive (a long list just appears); filtering doesn't replay it.
   const rows = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const els = rows.current?.children;

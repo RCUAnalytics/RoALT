@@ -5,11 +5,10 @@ import { qk, queryClient, useSetSettings, useSettings, useVault } from "./data";
 import { AppMenu } from "./app/AppMenu";
 import { TitleTools } from "./app/TitleTools";
 import { useTheme } from "./app/theme";
-import { playAllAgain } from "./features/dashboard/Ended";
-import { DonateDialog } from "./features/donate/DonateDialog";
-import { HallOfFameDialog } from "./features/hallOfFame/HallOfFameDialog";
+import { playAllAgain } from "./features/dashboard/playAgain";
 import { PublicNetworkBanner } from "./features/settings/PublicNetworkBanner";
 import { resetLaunches } from "./features/launch/launchQueue";
+import { setAppReady } from "./features/splash/phase";
 import { Splash } from "./features/splash/Splash";
 import { RecoveryCodeHost } from "./features/vault/recoveryCode";
 import { UnlockScreen, type LockReason } from "./features/vault/UnlockScreen";
@@ -21,10 +20,10 @@ import { TitleBar, WindowEdge } from "./ui/TitleBar";
 import { LoadFailed, toast, toastError, Toaster } from "./ui/Toast";
 import { TooltipHost } from "./ui/Tooltip";
 
-// The start shows the splash or the unlock screen first: the shell (every view) loads alongside,
-// asked for now rather than at unlock.
 const shellChunk = import("./app/Shell");
 const Shell = lazy(() => shellChunk.then((m) => ({ default: m.Shell })));
+const DonateDialog = lazy(() => import("./features/donate/DonateDialog").then((m) => ({ default: m.DonateDialog })));
+const HallOfFameDialog = lazy(() => import("./features/hallOfFame/HallOfFameDialog").then((m) => ({ default: m.HallOfFameDialog })));
 
 export default function App() {
   return (
@@ -49,26 +48,26 @@ function Root() {
   const dark = useTheme(settings.data);
   const [lockReason, setLockReason] = useState<LockReason>("start");
   const [islandSlot, setIslandSlot] = useState<HTMLDivElement | null>(null);
-  const [donating, setDonating] = useState(false);
-  const [hallOfFame, setHallOfFame] = useState(false);
+  const [donating, setDonating] = useState<boolean | null>(null);
+  const [hallOfFame, setHallOfFame] = useState<boolean | null>(null);
   const [closeAsk, setCloseAsk] = useState(false);
   const manualLockAt = useRef(0);
   const v = vault.data;
   const s = settings.data;
-  // Before any child renders, so the whole tree uses the chosen language.
   useLang(s?.language);
   const unlocked = !!v && !v.locked;
+  const streamer = !!s?.streamerMode;
+  useEffect(() => {
+    if (streamer) document.documentElement.dataset.streamer = "";
+    else delete document.documentElement.dataset.streamer;
+  }, [streamer]);
 
   const markLocked = () => {
     qc.setQueryData<VaultStatus>(qk.vault, (old) => old && { ...old, locked: true });
     for (const queryKey of [qk.accounts, qk.presence, ["info"], qk.favourites, qk.join, qk.privateServers, qk.discord, ["robux"], ["robuxTotals"], qk.values, ["playerValue"]]) qc.removeQueries({ queryKey });
-    // A launch kept on show from here (its target can hold a private server's code) goes too. The
-    // backend's batch (qk.bulk) stays: "unlock, then launch the ones cancelled" shows after unlock.
     resetLaunches();
   };
 
-  // Everything on screen asks again; the webview itself is never reloaded. Not the background
-  // image: only Appearance changes it (and refreshes it), and a reread is up to 8 MB.
   const refresh = () => void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== qk.background[0] });
 
   const lock = () => {
@@ -78,13 +77,16 @@ function Root() {
   };
 
   useEffect(() => {
+    let instancesTimer: ReturnType<typeof setTimeout> | undefined;
     const subs = [
       events.onAccountsChanged(() => {
-        // A restore fires it too.
         for (const queryKey of [qk.accounts, qk.groups, qk.vault]) qc.invalidateQueries({ queryKey });
       }),
       events.onInstancesChanged(() => {
-        for (const queryKey of [qk.instances, qk.multi, qk.crashes, ["serverHistory"]]) qc.invalidateQueries({ queryKey });
+        instancesTimer ??= setTimeout(() => {
+          instancesTimer = undefined;
+          for (const queryKey of [qk.instances, qk.outage, qk.multi, qk.crashes, qk.activity, ["serverHistory"]]) qc.invalidateQueries({ queryKey });
+        }, 150);
       }),
       events.onBulkProgress((p) => qc.setQueryData(qk.bulk, p)),
       events.onRobloxClient((c) => qc.setQueryData(qk.client, c)),
@@ -92,24 +94,25 @@ function Root() {
       events.onRemoteChanged(() => void qc.invalidateQueries({ queryKey: qk.remote })),
       events.onAppUpdate((u) => qc.setQueryData(qk.appUpdate, u)),
       events.onSettingsChanged(() => void qc.invalidateQueries({ queryKey: qk.settings })),
+      events.onCloseAt(() => void qc.invalidateQueries({ queryKey: qk.closeAt })),
       events.onPlayAgain(() => playAllAgain(qc)),
       events.onCloseAsk(() => setCloseAsk(true)),
-      // Errors stay until dismissed: the window may have been hidden in the tray.
+      events.onAway(() => void qc.invalidateQueries({ queryKey: qk.away })),
       events.onNotice((n) => toast(n.message, n.error ? "error" : "ok", n.error, n.error ? "error" : "notification")),
       events.onVaultLocked(() => {
-        // A manual lock waits up to ~5 s for session windows to close first.
         if (Date.now() - manualLockAt.current > 8000) setLockReason("idle");
         markLocked();
         qc.invalidateQueries({ queryKey: qk.vault });
       }),
     ];
-    return () => subs.forEach((p) => p.then((un) => un()));
+    return () => {
+      clearTimeout(instancesTimer);
+      subs.forEach((p) => p.then((un) => un()));
+    };
   }, [qc]);
 
   useActivity(unlocked);
 
-  // Keyboard use: when what had focus went away (a menu item, a button that disabled itself),
-  // focus goes to the page, not to nowhere, where the next Tab starts over.
   useEffect(() => {
     let keys = false;
     const key = () => void (keys = true);
@@ -135,14 +138,13 @@ function Root() {
     const onKey = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
-      if ((ctrl && k === "r") || e.key === "F5") e.preventDefault(); // never reload the webview
+      if ((ctrl && k === "r") || e.key === "F5") e.preventDefault();
       if (e.key === "F5" && unlocked) refresh();
       if (ctrl && k === "l" && unlocked && v?.mode === "master") {
         e.preventDefault();
         lock();
       }
     };
-    // The WebView2 menu (Reload, Inspect) has no place in the app; fields keep theirs.
     const onMenu = (e: MouseEvent) => {
       if (import.meta.env.PROD && !(e.target instanceof Element && e.target.closest("input, textarea, .selectable"))) e.preventDefault();
     };
@@ -155,6 +157,11 @@ function Root() {
   });
 
   const failed = vault.error ?? settings.error;
+  const firstLoadDone = !!failed || (!!v && !!s);
+  useEffect(() => {
+    if (firstLoadDone) void shellChunk.then(setAppReady, setAppReady);
+  }, [firstLoadDone]);
+
   return (
     <div className="app">
       <TitleBar
@@ -169,10 +176,11 @@ function Root() {
             vaultMode={unlocked ? v.mode : undefined}
             sideTabs={s?.tabLayout === "side"}
             onToggleTabs={unlocked && s ? () => setSettings.mutate({ tabLayout: s.tabLayout === "side" ? "top" : "side" }) : undefined}
+            streamer={streamer}
+            onToggleStreamer={unlocked ? () => setSettings.mutate({ streamerMode: !streamer }) : undefined}
           />
         }
       />
-      {/* Unlocked, the island carries notices; locked, there is no island. */}
       {s && !failed && !unlocked && <PublicNetworkBanner settings={s} />}
       {failed ? (
         <LoadFailed title={t("app.startFailed")} error={failed} onRetry={() => qc.invalidateQueries()} />
@@ -182,20 +190,25 @@ function Root() {
         <UnlockScreen status={v} reason={lockReason} />
       ) : (
         <Suspense fallback={<div className="flex-1" />}>
-          <Shell vault={v} settings={s} islandSlot={islandSlot} />
+          <Shell vault={v} settings={s} islandSlot={islandSlot} onLock={v.mode === "master" ? lock : undefined} />
         </Suspense>
       )}
-      {/* A new recovery code no flow is showing (a recovered unlock, a lock mid-flow): up here because it must outlive what made it, as the old code is void by now. Never while locked: it would open the vault for whoever comes by. */}
       <RecoveryCodeHost unlocked={unlocked} />
-      <DonateDialog open={donating} onClose={() => setDonating(false)} />
-      <HallOfFameDialog open={hallOfFame} onClose={() => setHallOfFame(false)} />
+      {donating !== null && (
+        <Suspense>
+          <DonateDialog open={donating} onClose={() => setDonating(false)} />
+        </Suspense>
+      )}
+      {hallOfFame !== null && (
+        <Suspense>
+          <HallOfFameDialog open={hallOfFame} onClose={() => setHallOfFame(false)} />
+        </Suspense>
+      )}
       <CloseAskDialog open={closeAsk} onClose={() => setCloseAsk(false)} />
     </div>
   );
 }
 
-/** Closing the window while RoALT looks after running clients (rejoin, restart, anti-AFK, Discord):
- * quitting stops all of it, so it asks. Esc or × keeps the window open. */
 function CloseAskDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const textId = useId();
   const answer = (f: () => Promise<void>) => {
@@ -213,7 +226,6 @@ function CloseAskDialog({ open, onClose }: { open: boolean; onClose: () => void 
   );
 }
 
-/** Tells the backend about user input (auto-lock), at most once every 30 s. */
 function useActivity(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;

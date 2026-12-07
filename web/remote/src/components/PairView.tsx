@@ -39,7 +39,6 @@ export function PairView({
   const cancelRef = useRef<(() => void) | null>(null);
   const lookalike = offer && pairedPcs.find((p) => p.pcId !== offer.pc.pcId && nameKey(p.pcName) === nameKey(offer.pc.pcName));
 
-  /** The user said yes: the PC enrolls this browser, then it is stored here. */
   const accept = async (o: PairOffer) => {
     setConfirming(true);
     setError(null);
@@ -77,7 +76,7 @@ export function PairView({
       active = false;
       task.cancel();
     };
-  }, [qrHash]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [qrHash]);
 
   const submitManual = async (e: React.FormEvent) => {
     e.preventDefault();

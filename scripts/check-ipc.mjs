@@ -1,7 +1,3 @@
-// Checks that the IPC command names stay in sync across:
-// - src/api.ts (`invoke("...")`)
-// - src-tauri/src/main.rs (`generate_handler![...]`)
-// - src/dev/mockIpc.ts (`case "...":`)
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -16,7 +12,6 @@ const invoked = new Set([...apiSrc.matchAll(/\binvoke(?:<[^>]*>)?\(\s*"([a-z0-9_
 const handlerBlock = mainSrc.match(/generate_handler!\[([\s\S]*?)\]/)?.[1] ?? "";
 const registered = new Set([...handlerBlock.matchAll(/[a-z0-9_]+::([a-z0-9_]+)/g)].map((m) => m[1]));
 const mocked = new Set([...mockSrc.matchAll(/\bcase\s+"([a-z0-9_]+)":/g)].map((m) => m[1]));
-// Commands invoked directly outside src/api.ts (e.g. error boundary logging).
 const DIRECT_INVOKE = new Set(["debug_log"]);
 
 const problems = [];

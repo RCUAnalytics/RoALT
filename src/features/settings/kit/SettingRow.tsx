@@ -1,70 +1,78 @@
 import "../settings.css";
-import { createContext, useContext, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { createContext, useContext, useId, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { motion } from "motion/react";
 import { useQueryClient } from "@tanstack/react-query";
+import type { Settings, SettingsPatch } from "../../../api";
 import { qk, useBackgroundUrl, useSetSettings, useSettings, useVault } from "../../../data";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/Icon";
 import { Collapse, SPRING } from "../../../ui/motion";
 import { useJumpTarget } from "../jump";
 import { childrenOf, dyn, entry, paragraphs, shown, type Ctx } from "../registry";
+import { RISK_LABELS_ON } from "../risk";
 import { AutoControl } from "./AutoControl";
 import { errorText, RowContext, type RowApi } from "./rowError";
+import { RiskTag } from "./RiskTag";
 
-/** A view's own drawing of its custom and action rows, by entry id. Each draws its whole row:
- * `breaker: () => <SettingRow id="breaker"><BreakerFields /></SettingRow>`. */
 export type RowRenderers = Readonly<Record<string, ComponentType>>;
 export const Renderers = createContext<RowRenderers>({});
 
-/** Inside search results: the rows whose match is in their "More about" text, which then opens. */
 export const SearchHits = createContext<ReadonlySet<string> | null>(null);
 
-/** What row conditions read, as it is now. */
 export function useCtx(): Ctx {
-  // Views mount only once the settings and the vault are loaded (App).
   const s = useSettings().data!;
   const vault = useVault().data!;
   const background = !!useBackgroundUrl();
-  return { s, vault, background };
+  return useMemo(() => ({ s, vault, background }), [s, vault, background]);
 }
 
-/** An entry's row: its view's renderer when it has one, else the row its entry declares. */
+type Shared = { ctx: Ctx; save: (patch: SettingsPatch) => Promise<Settings> };
+const SharedRows = createContext<Shared | null>(null);
+
+export function RowsScope({ children }: { children: ReactNode }) {
+  const ctx = useCtx();
+  const save = useSetSettings({ quiet: true }).mutateAsync;
+  const shared = useMemo(() => ({ ctx, save }), [ctx, save]);
+  return <SharedRows value={shared}>{children}</SharedRows>;
+}
+
+const useShared = () => useContext(SharedRows)!;
+
+export const useScopeCtx = () => useShared().ctx;
+
+export function Scoped({ children }: { children: ReactNode }) {
+  return useContext(SharedRows) ? children : <RowsScope>{children}</RowsScope>;
+}
+
 export function EntryRow({ id }: { id: string }) {
   const Draw = useContext(Renderers)[id];
   return Draw ? <Draw /> : <SettingRow id={id} />;
 }
 
-/** One setting's row, drawn from its registry entry: the label and one-line hint, a "More about"
- * disclosure, the control, the rows that depend on it, and its result and error lines. It is the
- * entry's jump target (`set-{id}`). */
-export function SettingRow({ id, name, children, title, status, detail, more, below }: {
+type RowProps = {
   id: string;
-  /** What the "More about" button calls the row, when its title isn't its label ("RoALT 0.9.2"). */
   name?: string;
-  /** The control, in place of the one the entry declares. */
   children?: ReactNode;
-  /** A title of its own in place of the label, which stays its search name (and, without `name`,
-   * its "More about" one). */
   title?: ReactNode;
-  /** Beside the title: a StatusPill. */
   status?: ReactNode;
-  /** Under the hint: a live line (a path, a version). */
   detail?: ReactNode;
-  /** The disclosure's body, in place of the entry's paragraphs, when it depends on the row's state. */
   more?: ReactNode;
-  /** Under the row, full width: a notice. */
   below?: ReactNode;
-}) {
+};
+
+export function SettingRow(props: RowProps) {
+  return useContext(SharedRows) ? <Row {...props} /> : <RowsScope><Row {...props} /></RowsScope>;
+}
+
+function Row({ id, name, children, title, status, detail, more, below }: RowProps) {
   const e = entry(id);
-  const ctx = useCtx();
+  const { ctx, save } = useShared();
   const qc = useQueryClient();
-  const set = useSetSettings({ quiet: true });
   const ref = useRef<HTMLDivElement>(null);
   const uid = useId();
   const hits = useContext(SearchHits);
   const found = !!hits?.has(id);
   const [open, setOpen] = useState(found);
-  // Typing on until the words are in this row's disclosure opens it; the user may close it again.
   const [wasFound, setWasFound] = useState(found);
   if (found !== wasFound) {
     setWasFound(found);
@@ -90,7 +98,7 @@ export function SettingRow({ id, name, children, title, status, detail, more, be
     describedBy: [hint && ids.hint, error && ids.error].filter(Boolean).join(" ") || undefined,
     write: (patch) => {
       setError(null);
-      return set.mutateAsync(patch).then(
+      return save(patch).then(
         (s) => {
           for (const k of e.invalidates ?? []) qc.invalidateQueries({ queryKey: qk[k] });
           return s;
@@ -127,19 +135,16 @@ export function SettingRow({ id, name, children, title, status, detail, more, be
 
   return (
     <RowContext value={row}>
-      {/* A named group: a bare "Open" or "Remove" inside is heard with its setting's name. */}
       <div ref={ref} id={`set-${id}`} data-setting className="set-row" role="group" aria-label={name ?? label}>
         <div className="set-line">
           <div className="set-text">
             <div className="set-title">
               {title ?? <span className="set-label">{label}</span>}
-              {status}
+              {status ?? (RISK_LABELS_ON && e.risk && <RiskTag k={e.risk} />)}
               {!hint && moreButton}
             </div>
             {hint && (
               <p className="set-hint">
-                {/* The line opens its own disclosure too; the button is the keyboard's way. The id is
-                    the line's alone: a control described by it doesn't read out the button. */}
                 <span id={ids.hint} data-more={hasMore || undefined} onClick={hasMore ? toggle : undefined}>{hint}</span>
                 {moreButton}
               </p>

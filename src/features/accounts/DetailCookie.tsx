@@ -9,22 +9,16 @@ import { friendly, toast } from "../../ui/Toast";
 import { PasswordDialog } from "../vault/PasswordDialog";
 import { Section } from "./DetailOverview";
 
-/** How long a revealed cookie shows; .drain (styles/motion.css) empties over the same 20 s. */
 const REVEAL_MS = 20_000;
 type Kind = "reveal" | "copy";
 
-/** The account's cookie, masked. Reveal and Copy ask first (MAIN: once more), then the master password
- * or Windows Hello. A revealed cookie hides itself after 20 s, and goes at once when the tab, the
- * account or the vault (lock) changes: all of those unmount this. */
 export function DetailCookie({ account: a, vaultMode, clipboardSeconds, label }: { account: AccountSummary; vaultMode: VaultMode; clipboardSeconds: number; label?: string }) {
   const [cookie, setCookie] = useState<{ value: string; until: number } | null>(null);
-  // What the password dialog or the MAIN confirm is asking for (they keep showing it while they fade).
   const [ask, setAsk] = useState<Kind | null>(null);
   const [mainAsk, setMainAsk] = useState<Kind | null>(null);
   const [busy, setBusy] = useState<Kind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [, second] = useReducer((n: number) => n + 1, 0);
-  // Another account picked: this panel fades out, and lets go of the cookie before it does.
   const present = useIsPresent();
   if (!present && cookie) setCookie(null);
 
@@ -52,7 +46,6 @@ export function DetailCookie({ account: a, vaultMode, clipboardSeconds, label }:
     if (a.main && !confirmed) setMainAsk(kind);
     else if (vaultMode === "master") setAsk(kind);
     else {
-      // Windows Hello: the backend asks. A dismissed prompt stays quiet.
       setBusy(kind);
       run(kind)
         .catch((e) => {
@@ -89,7 +82,6 @@ export function DetailCookie({ account: a, vaultMode, clipboardSeconds, label }:
           </div>
         )}
       </Morph>
-      {/* Side by side while both labels fit, else one per line (a label never wraps). */}
       <div className="flex flex-wrap gap-2">
         <Button icon={cookie ? "eyeOff" : "eye"} className="flex-[1_1_0]" busy={busy === "reveal"} onClick={() => (cookie ? setCookie(null) : start("reveal"))}>
           {cookie ? t("accounts.detail.hide") : t("accounts.detail.reveal")}

@@ -1,28 +1,21 @@
 import { t, type Key } from "../../i18n";
 import { VIEW_NAME } from "../../app/navigation";
+import { fold } from "../../app/palette";
 import { AREAS } from "./areas";
 import { dyn, ENTRIES, entry, paragraphs, type Ctx, type Entry, type Place } from "./registry";
 
-/** Which of an entry's texts matched, best first. */
-export type Where = "label" | "hint" | "more" | "alias" | "place";
-/** `row`: what to show (a child shows as its parent's row); `via`: the entry that matched. */
-export type Hit = { row: Entry; via: Entry; where: Where };
+type Where = "label" | "hint" | "more" | "alias" | "place";
+type Hit = { row: Entry; via: Entry; where: Where };
 export type HitGroup = { place: Place; hits: Hit[] };
 
 const LIMIT = 60;
 
-/** Lower case, without accents or other marks: "Élan" finds "elan". */
-export const fold = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
-
-// Settings rows take their group from the area that lists them.
 const GROUP = new Map<string, Key | undefined>(AREAS.flatMap((a) => a.groups.flatMap((g) => g.ids.map((id) => [id, g.label] as const))));
 const root = (e: Entry): Entry => (e.parent ? root(entry(e.parent)) : e);
 const placeOf = (row: Entry): Place => (row.place.view === "settings" ? { ...row.place, group: GROUP.get(row.id) } : row.place);
 export const screenOf = (p: Place) => (p.view === "settings" ? `settings:${p.area}` : p.view);
-/** A place's stable key: its screen and group. */
 export const keyOf = (p: Place) => `${screenOf(p)}|${"group" in p ? (p.group ?? "") : ""}`;
 
-// Island order: Settings' areas, then Discord, then the views links go to.
 const SCREENS = [...AREAS.map((a) => `settings:${a.id}`), "discord", "mods", "accounts", "launch", "dashboard"];
 const ORDER = new Map(ENTRIES.map((e, i) => [e.id, i]));
 const GROUP_ORDER = new Map<string, number>();
@@ -31,14 +24,12 @@ ENTRIES.forEach((e, i) => {
   if (!GROUP_ORDER.has(k)) GROUP_ORDER.set(k, i);
 });
 
-/** The names a place goes by: its area or view, then its group. */
 export function placeNames(p: Place): string[] {
   const where = t(p.view === "settings" ? AREAS.find((a) => a.id === p.area)!.label : VIEW_NAME[p.view]);
   return "group" in p && p.group ? [where, t(p.group)] : [where];
 }
 const placeWords = (p: Place) => placeNames(p).join(" ");
 
-/** The row a hit on `e` shows as: a child in its parent's row, a hidden row as its fallback; or none. */
 function rowFor(e: Entry, ctx: Ctx): Entry | null {
   if (e.parent) return rowFor(entry(e.parent), ctx);
   if (e.when && !e.when(ctx)) return e.fallback ? rowFor(entry(e.fallback), ctx) : null;
@@ -51,9 +42,6 @@ if (import.meta.env.DEV) {
   console.assert(rowFor(entry("antiAfkEvery"), windows) === entry("antiAfk"), "search: a child shows as its parent's row");
 }
 
-/** Every setting that has all of the query's words, in the current language: in its label, hint,
- * "More about" text, aliases or place names. Best first (the label starting with the query, then
- * the label, hint, more, alias, place), at most 60, grouped by place in island order. */
 export function search(q: string, ctx: Ctx): HitGroup[] {
   const words = fold(q).split(/\s+/).filter(Boolean);
   if (!words.length) return [];
@@ -70,7 +58,6 @@ export function search(q: string, ctx: Ctx): HitGroup[] {
       ["place", fold(placeWords(placeOf(row)))],
     ];
     let i = texts.findIndex(([, text]) => all(text));
-    // Words spread over several texts still match, after every single-text match.
     const spread = i < 0;
     if (spread && !all(texts.map(([, text]) => text).join("\n"))) continue;
     if (spread) i = texts.findIndex(([, text]) => words.some((w) => text.includes(w)));

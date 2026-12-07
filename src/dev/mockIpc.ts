@@ -1,42 +1,25 @@
-// Dev-only fake backend so the UI can be previewed in a normal browser (`npm run dev`).
-// main.tsx loads it only when import.meta.env.DEV and there is no Tauri runtime.
-// Master password for the fake vault: "password". A pasted cookie containing "bad" is rejected.
-// Launching as "AFK 1" fails with an expired cookie; "Builder" launches through a bootstrapper.
-// A username containing "nobody" doesn't exist.
-// Launched clients start, join and play on timers; one fake Roblox client is already running,
-// so turning multi-instance on first asks to close it.
-// A bulk launch runs on timers too; "AFK 1" fails in it the same way and the batch goes on.
-// Servers: place 1 doesn't exist; Mega Obby (7719004215) sells no private servers; "Builder" may
-// not join private servers. Without an account the public list allows 3 requests a minute, as Roblox does.
-// "Alt 02"'s first client is kicked 20 s into its game; with auto-rejoin on it is closed and comes back once.
-// Each kick is recorded as a disconnect, shown under the ended row in Running clients. "Kill all" ends everything.
-// Monitor: each running client's CPU, memory and IO drift over time; "Alt 01"'s memory keeps growing (a leak).
-// The bandwidth limit "applies" after a pretend admin prompt; 1234 kbit/s fails as a declined prompt.
-// Moving the data folder to a path containing "bad" fails as a folder that already has a RoALT database.
-// Anti-AFK (when on) "presses a key" in each opted-in client in a game every 20 s, so the time moves.
-// Discord: any discord.com webhook URL is accepted; one whose token contains "deleted" fails the test.
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type {
-  AccountInfo, AccountStatus, AccountSummary, AccountValue, BulkProgress, BulkRequest, BulkStage, Crash, Favourite, GameInfo, GameServer, GameStats, Group, Instance, LimitedItem, PlayerStats, RolimonsItem,
-  JoinCandidate, LaunchTarget, MultiInstanceStatus, ParsedInput, Presence, PrivateServer, PrivateServerPage, ServerOrder, ServerPage,
-  RobloxClient, RobloxLauncher, Settings, VaultMode,
+  AccountInfo, AccountStatus, AccountSummary, AccountValue, ActivityEvent, BulkProgress, BulkRequest, BulkStage, Crash, Favourite, GameInfo, GameServer, GameStats, Group, Instance, LimitedItem, PlayerStats, RolimonsItem,
+  JoinCandidate, LaunchTarget, MultiInstanceStatus, NightReport, ParsedInput, Presence, PrivateServer, PrivateServerPage, ServerOrder, ServerPage,
+  RobloxClient, RobloxLauncher, SecurityEvent, Settings, VaultMode,
 } from "../api";
 import type { ModItem } from "../bindings/ModItem";
 import type { ModsLast } from "../bindings/ModsLast";
 import type { ModsList } from "../bindings/ModsList";
 import type { GroupDefaults } from "../bindings/GroupDefaults";
 import type { PlaytimeDay } from "../bindings/PlaytimeDay";
+import type { ReasonAdvice } from "../bindings/ReasonAdvice";
 import type { RobuxTransaction } from "../bindings/RobuxTransaction";
 
 const MIN = 60_000;
 const DAY = 86_400_000;
 const now = Date.now();
 
-const NO_DEFAULTS: GroupDefaults = { fpsCap: null, fullQuality: null, launchArgs: null, discordMuted: null, allowDisconnect: null, client: null };
+const NO_DEFAULTS: GroupDefaults = { fpsCap: null, fullQuality: null, launchArgs: null, discordMuted: null, allowDisconnect: null, rejoinSameServer: null, client: null };
 const groups: Group[] = [
   { id: 1, name: "main", color: "#C6F432", sortOrder: 0, defaults: NO_DEFAULTS },
-  // The farm runs capped and quiet unless an account says otherwise.
   { id: 2, name: "farm", color: "#7AB0FF", sortOrder: 1, defaults: { ...NO_DEFAULTS, fpsCap: 30, discordMuted: true } },
   { id: 3, name: "afk", color: "#5FE0C8", sortOrder: 2, defaults: NO_DEFAULTS },
   { id: 4, name: "trade", color: "#FFA05C", sortOrder: 3, defaults: NO_DEFAULTS },
@@ -70,61 +53,64 @@ let accounts: AccountSummary[] = seed.map(([alias, displayName, username, userId
   statusCheckedAt: status === "unknown" ? null : now - (i + 2) * MIN,
   createdAt: now - (40 - i * 3) * DAY,
   allowDisconnect: false,
+  rejoinSameServer: i === 2,
   launchArgs: null,
   discordMuted: false,
   fpsCap: i === 1 ? 15 : null,
   fullQuality: false,
   main: i === 0,
   customFlags: {},
-  // Alt 02 has limits a client of its was given: its Overrides tab shows them.
   clientLimits: i === 2 ? { limits: { cpuCap: 25, eco: true, trimEveryMin: 15, affinity: null }, antiAfk: false } : null,
   profile: null,
+  refreshedAt: i === 0 ? now - 2 * DAY : null,
+  standing: i === 7 ? "banned" : i === 6 ? "warned" : status === "unknown" ? "unknown" : "good",
+  standingUntil: i === 7 ? now + 3 * DAY : null,
 }));
 
 let settings: Settings = {
   theme: "dark", accent: "", look: { base: "dark", colors: {} }, corners: 100, backgroundDim: 60, backgroundMotion: "focused", density: "detailed", autoLockMinutes: 15, lockOnSessionLock: true, clipboardClearSeconds: 30, cacheMinutes: 10,
-  multiInstance: true, protectSharedLogin: true, launchDelayMs: 6000, autoRejoin: false, autoRestartOnCrash: false,
+  multiInstance: true, protectSharedLogin: true, launchDelayMs: 6000, autoRejoin: false, autoRestartOnCrash: false, stayAwake: true,
   breakerMax: 3, breakerWindowMin: 10, closeGraceS: 5, launchArgs: "", closeToTray: false,
-  memRestartMb: 0, memThrottle: { mb: 0, cpuCap: 10 }, trimEveryMin: 0, autoSpread: false, fairCap: false,
+  memRestartMb: 0, memThrottle: { mb: 0, cpuCap: 10 }, memPressureClosePct: 0, trimEveryMin: 0, autoSpread: false, fairCap: false, loadShield: false,
   adaptive: { enabled: false, background: { cpuCap: 25, eco: true, trimEveryMin: null, affinity: null } }, bandwidthKbps: 0,
   antiAfk: { enabled: false, intervalMin: 15 },
-  discord: { crash: true, hang: true, memRestart: true, disconnect: true, restart: true, breaker: true, batchDone: true, launch: false, signIn: true, throttle: false, update: true, pc: false, statusEveryMin: 0, ping: "", pingLevel: "urgent" },
-  autoUpdate: false, selfUpdate: true, tabLayout: "top", discordPresence: true, discordRpc: { showGame: true, showCount: true, showElapsed: true, showButtons: true, customDetails: "", customState: "", activity: "playing", statusText: "app", image: "logo", imageUrl: "", imageText: "", idleDetails: "", idleState: "", onlyInGame: false, button1Label: "", button1Url: "", button2Label: "", button2Url: "" }, onlineCount: true, news: true, restartEveryH: 0, closeAfterH: 0, showSponsor: true, signInWatch: true, toggleHotkey: "", tileHotkey: "", minimizeHotkey: "", minimizeOnLaunch: false, microWidth: 320, microHeight: 240, tinyOnLaunch: false, panicHotkey: "", cleanLogs: false, fpsCap: 0, lowGraphics: true, skipSplash: false, seasonal: true, protectMain: true, muteOnLaunch: false, windowLayout: "off", layoutMonitor: "", keepSpots: false, lighterRendering: true, renderFlags: { msaa: "x1", texture: "lowest", mode: "default", graySky: false, noGrass: true, lowestFrm: true, pauseVoxelizer: false },
+  discord: { crash: true, hang: true, memRestart: true, disconnect: true, restart: true, breaker: true, batchDone: true, launch: false, signIn: true, throttle: false, update: true, pc: false, statusEveryMin: 0, ping: "", pingLevel: "urgent", reportAt: "", vault: false },
+  autoUpdate: false, restartFleetForUpdates: false, stuckDetect: false, selfUpdate: true, tabLayout: "top", discordPresence: true, discordRpc: { showGame: true, showCount: true, showElapsed: true, showButtons: true, customDetails: "", customState: "", activity: "playing", statusText: "app", image: "logo", imageUrl: "", imageText: "", idleDetails: "", idleState: "", onlyInGame: false, button1Label: "", button1Url: "", button2Label: "", button2Url: "" }, onlineCount: true, news: true, restartEveryH: 0, closeAfterH: 0, showSponsor: true, signInWatch: true, refreshSessions: false, toggleHotkey: "", tileHotkey: "", minimizeHotkey: "", nextClientHotkey: "", prevClientHotkey: "", minimizeOnLaunch: false, microWidth: 320, microHeight: 240, tinyOnLaunch: false, panicHotkey: "", cleanLogs: false, fpsCap: 0, lowGraphics: true, skipSplash: false, seasonal: true, protectMain: true, muteOnLaunch: false, windowLayout: "off", windowTitles: "off", streamerMode: false, layoutMonitor: "", keepSpots: false, lighterRendering: true, renderFlags: { msaa: "x1", texture: "lowest", mode: "default", graySky: false, noGrass: true, lowestFrm: true, pauseVoxelizer: false },
   askBrowserLinks: false, customFlags: {}, customFlagsScope: "global", lockPurchases: true, rolimonsValues: false,
   allowPublicNetworks: true, language: "", modsOn: true, modsAck: false, onboarded: false,
-  remote: { enabled: false, pcName: "", blockOnPublicNetwork: false, relayUrl: "wss://remote.roalt.dev/ws/remote", allowViewPreviews: true },
+  remote: { enabled: false, pcName: "", blockOnPublicNetwork: false, relayUrl: "wss://remote.roalt.dev/ws/remote", allowViewPreviews: true, alerts: false },
+  autoBackup: { everyDays: 0, keep: 5, folder: "" },
 };
+let autoBackupLast: import("../bindings/AutoBackupLast").AutoBackupLast | null = null;
+const autoBackupStatus = () => ({ last: autoBackupLast, kept: autoBackupLast ? Math.min(3, settings.autoBackup.keep) : 0 });
 
 let remoteDevices: import("../api").RemoteDevice[] = [];
 let remotePairing: import("../api").RemotePairSession | null = null;
 let remotePaused = false;
 
-// Mods: two packs, the top one on; how the last launch went (null: none since start).
 let mods: ModItem[] = [
   { id: "6f1c2a4e-0d3b-4c8a-9e7f-1a2b3c4d5e6f", name: "Night Sky", author: "skyrunner_k", version: "1.2", description: "A starry sky and a dark moon.", on: true, files: 8, bytes: 2_621_440 },
   { id: "8a9b0c1d-2e3f-4a5b-8c7d-9e0f1a2b3c4d", name: "Classic Oof", author: "", version: "", description: "", on: false, files: 1, bytes: 18_432 },
 ];
 let modsLast: ModsLast | null = null;
 
-// Outdated, so Settings offers the update and the Launch view warns before a batch.
 let robloxClient: RobloxClient = {
   path: "C:\\Users\\you\\AppData\\Local\\Roblox\\Versions\\version-5e1f0c9a7d3b4e21\\RobloxPlayerBeta.exe",
   bootstrapper: false,
   version: "version-5e1f0c9a7d3b4e21",
   latest: "version-9ac8595712b447a7",
   outdated: true,
+  build: "version-5e1f0c9a7d3b4e21",
+  multi: new URLSearchParams(location.search).has("multiBroken") ? { state: "broken" } : { state: "ok", clients: 3 },
 };
-/** Who opens Roblox's links: Bloxstrap now, so the client card shows it as the bootstrapper. */
 let launchers: RobloxLauncher[] = [
   { kind: "roblox", name: "Roblox", path: robloxClient.path ?? "", current: false },
   { kind: "bootstrapper", name: "Bloxstrap", path: "C:\\Users\\you\\AppData\\Local\\Bloxstrap\\Bloxstrap.exe", current: true },
   { kind: "bootstrapper", name: "Fishstrap", path: "C:\\Users\\you\\AppData\\Local\\Fishstrap\\Fishstrap.exe", current: false },
   { kind: "roalt", name: "RoALT", path: "C:\\Users\\you\\AppData\\Local\\Programs\\RoALT\\RoALT.exe", current: false },
 ];
-/** RoALT's self-update: the background check "finds" the next minor version 10 s after start. */
 const APP_VERSION: string = import.meta.env.APP_VERSION;
 const NEXT_VERSION = APP_VERSION.replace(/^(\d+)\.(\d+)\..*$/, (_, a, b) => `${a}.${Number(b) + 1}.0`);
-/** The website's demo (`npm run build:demo`) never invents a RoALT release or usage numbers visitors could believe. */
 const DEMO = import.meta.env.MODE === "demo";
 let appUpdate: string | null = null;
 setTimeout(() => {
@@ -132,19 +118,21 @@ setTimeout(() => {
   appUpdate = NEXT_VERSION;
   void emit("app://update", { current: APP_VERSION, available: appUpdate });
 }, 10_000);
-/** The fake vault's Discord webhook (the real one is encrypted; the UI only ever sees its id's end). */
-/** `roblox_install` runs: launches and a second install are refused, as in Rust. */
 let installing = false;
-/** Closes the mock sign-in window under way. */
 let cancelLogin: (() => void) | null = null;
 let shutdownAt: number | null = null;
+let closeAt: number | null = null;
+let closeAtTimer: ReturnType<typeof setTimeout> | undefined;
 let background = new ArrayBuffer(0);
 const INSTALLING = "Roblox is being installed. Launch again once it is done.";
 let webhook: { id: string; token: string } | null = null;
 const WEBHOOK = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/(\d{1,25})\/([A-Za-z0-9_-]{1,128})$/;
 const discordStatus = () => ({ configured: webhook !== null, webhook: webhook && `…${webhook.id.slice(-4)}` });
 let bandwidthActive = false;
-/** Fake metrics: a wave per client, so the sparklines move. */
+const measuredRooms = new Set<string>();
+const dismissedInsights = new Set<string>();
+const osState: Record<string, { ok: boolean; undo: boolean }> = { commit: { ok: false, undo: false }, powerPlan: { ok: false, undo: false }, backgroundRecording: { ok: false, undo: false } };
+const osChecks = () => Object.entries(osState).map(([id, c]) => ({ id, ...c, params: id === "commit" ? { limitGb: 17.9, ramGb: 15.9 } : {} }));
 function fakeMetrics() {
   const t = Date.now() / 1000;
   return instances.filter((i) => i.state !== "exited").map((i, n) => {
@@ -164,17 +152,12 @@ function fakeMetrics() {
     };
   });
 }
-/** Clients hidden by Minimize: still drawing, as `window::ghost`. */
 const ghosts = new Set<string>();
 let thumbSeq = 0;
 type FakeShot = { seq: number; w: number; h: number; rgba: Uint8ClampedArray; at: number };
-/** Each client's newest picture, kept like `capture::SHOTS`. */
 const shots = new Map<string, FakeShot>();
-/** To see what the mock doesn't get into by itself, from the console:
- * `mockPreview.set(instanceId, "pending" | "unsupported" | "stale" | "minimized")`. */
 const previewForced = new Map<string, "pending" | "unsupported" | "stale" | "minimized">();
 (window as unknown as { mockPreview: typeof previewForced }).mockPreview = previewForced;
-/** As `window::Preview::to_bytes`: the header, then the pixels unless they are `known`. */
 function thumbReply(i: Instance, status: number, known: number, shot?: FakeShot) {
   const pixels = shot && shot.seq !== known ? shot.rgba : null;
   const buf = new ArrayBuffer(24 + (pixels?.length ?? 0));
@@ -188,7 +171,6 @@ function thumbReply(i: Instance, status: number, known: number, shot?: FakeShot)
   if (pixels) new Uint8ClampedArray(buf, 24).set(pixels);
   return buf;
 }
-/** A fake 4:3 picture of a client's window: a moving sky over a green baseplate. */
 function fakeShot(i: Instance, w: number): FakeShot {
   const h = Math.round((w * 3) / 4);
   const px = new Uint8ClampedArray(w * h * 4);
@@ -205,13 +187,31 @@ function fakeShot(i: Instance, w: number): FakeShot {
     }
   return { seq: ++thumbSeq, w, h, rgba: px, at: Date.now() };
 }
-// A few ends from before this session, so Crash history and an account's History have something.
 const crashes: Crash[] = [
-  { id: 3, instanceId: "seed-3", accountId: 1, kind: "crash", at: now - 50 * MIN, uptimeMs: 14_000, reason: null, placeId: 4410028153, hasLog: true, verdict: "early" },
-  { id: 2, instanceId: "seed-2", accountId: 2, kind: "hang", at: now - 5 * 60 * MIN, uptimeMs: 3 * 60 * MIN, reason: null, placeId: 7719004215, hasLog: true, verdict: "hang" },
-  { id: 1, instanceId: "seed-1", accountId: 1, kind: "disconnect", at: now - 26 * 60 * MIN, uptimeMs: 95 * MIN, reason: "Sending disconnect with reason: 277", placeId: 4410028153, hasLog: false, verdict: "disconnect" },
+  { id: 3, instanceId: "seed-3", accountId: 1, kind: "crash", at: now - 50 * MIN, uptimeMs: 14_000, reason: null, placeId: 4410028153, hasLog: true, verdict: "early", advice: null },
+  { id: 2, instanceId: "seed-2", accountId: 2, kind: "hang", at: now - 5 * 60 * MIN, uptimeMs: 3 * 60 * MIN, reason: null, placeId: 7719004215, hasLog: true, verdict: "hang", advice: null },
+  { id: 1, instanceId: "seed-1", accountId: 1, kind: "disconnect", at: now - 26 * 60 * MIN, uptimeMs: 95 * MIN, reason: "Sending disconnect with reason: 277", placeId: 4410028153, hasLog: false, verdict: "disconnect", advice: { what: "connection lost", todo: "The connection to the server dropped. Auto-rejoin joins again. If it happens often, check your internet connection or VPN.", fix: null } },
 ];
-// Instances: a stranger client blocks multi-instance until "Close Roblox".
+const activity: ActivityEvent[] = [
+  { id: 4, at: now - 20 * MIN, accountId: null, instanceId: null, kind: "batchDone", detail: "3/3, 0 failed" },
+  { id: 3, at: now - 50 * MIN, accountId: 1, instanceId: "seed-3", kind: "crash", detail: null },
+  { id: 2, at: now - 49 * MIN, accountId: 1, instanceId: "seed-4", kind: "restart", detail: "crash" },
+  { id: 1, at: now - 26 * 60 * MIN, accountId: 1, instanceId: "seed-1", kind: "drop", detail: "Sending disconnect with reason: 277" },
+];
+const securityEvents: SecurityEvent[] = [
+  { id: 4, at: now - 10 * MIN, accountId: 2, kind: "cookieRevealed", detail: null },
+  { id: 3, at: now - 3 * 60 * MIN, accountId: null, kind: "unlockedAfterFailures", detail: "2" },
+  { id: 2, at: now - 3 * 60 * MIN - 1, accountId: null, kind: "unlockFailed", detail: null },
+  { id: 1, at: now - 2 * 24 * 60 * MIN, accountId: null, kind: "deviceApproved", detail: "Pixel 8" },
+];
+let away: NightReport | null = {
+  from: now - 9 * 60 * MIN,
+  to: now - 5 * MIN,
+  rows: [
+    { accountId: 2, drops: 1, rejoined: 0, restarts: 0, gaveUp: 1, signIn: true, lastReason: null, needsYou: true },
+    { accountId: 1, drops: 3, rejoined: 2, restarts: 1, gaveUp: 0, signIn: false, lastReason: "Sending disconnect with reason: 277", needsYou: false },
+  ],
+};
 let strangerRunning = true;
 let lockHeld = false;
 let instances: Instance[] = [];
@@ -241,8 +241,8 @@ function endInstance(id: string, note: string) {
   i.note = note;
   instancesChanged();
 }
-/** The last performance profile "saved" in the preview (performance_export). */
 let lastProfile: string | null = null;
+let gameRules: import("../api").GameRule[] = [];
 const PERF_KEYS = ["fpsCap", "lowGraphics", "lighterRendering", "renderFlags", "minimizeOnLaunch", "muteOnLaunch", "microWidth", "microHeight", "tinyOnLaunch", "memRestartMb", "memThrottle", "trimEveryMin", "autoSpread", "fairCap", "adaptive"] as const;
 
 function perfProfile(previewFps: number) {
@@ -251,7 +251,6 @@ function perfProfile(previewFps: number) {
   return JSON.stringify({ format: "roalt-performance", version: 1, exportedAt: Date.now(), settings: { ...s, previewFps } }, null, 2);
 }
 
-/** The profile in `text` as performance_parse returns it, or the error message. */
 function perfParse(text: string): Record<string, unknown> | string {
   const refused = "This isn't a RoALT performance profile.";
   let file: { format?: unknown; version?: number; settings?: Record<string, unknown> };
@@ -279,25 +278,25 @@ function track(accountId: number, pid: number, target: LaunchTarget, placeId: nu
   const i: Instance = {
     id: crypto.randomUUID(), accountId, pid, state: "starting", target, placeId, jobId: null,
     startedAt: Date.now(), endedAt: null, viaBootstrapper, note: null, rejoins, limits: { cpuCap: null, eco: false, trimEveryMin: null, affinity: null },
-    antiAfk: true, afkAt: null, throttled: false, micro: false, fpsCap, relaunching: false, relaunchProblem: null, signInProblem: false, appliedLimits: { cpuCap: 25, eco: true, affinity: null, trimEveryMin: 15 }, held: false,
+    antiAfk: true, afkAt: null, throttled: false, micro: false, fpsCap, relaunching: false, relaunchProblem: null, signInProblem: false, appliedLimits: { cpuCap: 25, eco: true, affinity: null, trimEveryMin: 15 }, held: false, advice: null, next: [],
   };
   instances.push(i);
   if (!lockHeld) eventHolder = i.id;
   instancesChanged();
   const step = (ms: number, f: () => void) => setTimeout(() => { if (i.state !== "exited") { f(); instancesChanged(); } }, ms);
   step(1500, () => { i.state = "joining"; });
-  step(4000, () => { i.state = "inGame"; i.jobId = target.kind === "server" ? target.jobId : crypto.randomUUID(); i.placeId ??= 1818; });
+  step(4000, () => { i.state = "inGame"; i.jobId = target.kind === "server" ? target.jobId : crypto.randomUUID(); i.placeId ??= 1818; if (accountId === 1) i.next = [{ kind: "antiAfk", at: Date.now() + 180_000 }, { kind: "restart", at: Date.now() + 4_320_000 }]; });
   if (accountId === 3 && rejoins === 0) setTimeout(() => kick(i), 24_000);
   return i;
 }
-/** As instances::rejoin: a disconnected client is closed after the launch delay and the same
- * account launched into the same target again. */
+const IDLE: ReasonAdvice = { what: "idle for 20 minutes", todo: "Roblox removes players who are idle for 20 minutes. Turn on anti-AFK so RoALT keeps this client active.", fix: "antiAfk" };
 function kick(i: Instance) {
   if (i.state === "exited") return;
   i.state = "disconnected";
+  i.advice = IDLE;
   crashes.unshift({
     id: crashes.length + 1, instanceId: i.id, accountId: i.accountId, kind: "disconnect", at: Date.now(), uptimeMs: Date.now() - i.startedAt,
-    reason: "Sending disconnect with reason: 267", placeId: i.placeId, hasLog: true, verdict: "disconnect",
+    reason: "Sending disconnect with reason: 278", placeId: i.placeId, hasLog: true, verdict: "disconnect", advice: IDLE,
   });
   instancesChanged();
   if (!settings.autoRejoin || i.held || find(i.accountId)?.allowDisconnect) return;
@@ -312,7 +311,6 @@ function kick(i: Instance) {
     track(a.id, 14000 + Math.floor(Math.random() * 9000), i.target, i.placeId, i.viaBootstrapper, i.rejoins + 1, i.fpsCap);
   }, settings.launchDelayMs);
 }
-// Debug tab: roalt.log as tauri-plugin-log writes it, and a new line every few seconds.
 const LEVEL_NAMES = ["", "TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
 const fakeLog: string[] = [];
 function logLine(level: number, target: string, message: string, live = true) {
@@ -337,7 +335,6 @@ setInterval(() => {
   due.forEach((i) => (i.afkAt = Date.now()));
   if (due.length) instancesChanged();
 }, 20_000);
-// Fake recovery code: "ABC-DEF-234" until a new one is made.
 const vault = { mode: "master" as VaultMode, locked: false, password: "password", recovery: "ABC-DEF-234" };
 const normalCode = (s: string) => s.replace(/[-\s]/g, "").toUpperCase();
 function fakeRecoveryCode() {
@@ -352,7 +349,6 @@ const fail = (kind: string, message: string) => Promise.reject({ kind, message }
 const MOVE_BUSY = "Wait for the running launch, batch or auto-rejoin to finish, then move the data folder.";
 const changed = () => void emit("accounts://changed");
 const find = (id: number) => accounts.find((a) => a.id === id);
-/** As the backend: what a client was given stays with its account. */
 const remember = (i: Instance) => {
   const a = find(i.accountId);
   if (!a) return;
@@ -366,23 +362,20 @@ function addFake(username: string): AccountSummary {
   const a: AccountSummary = {
     id, userId: 6000000000 + id, username, displayName: username.replace(/_/g, " "), alias: "", notes: "", color: null,
     favourite: false, sortOrder: accounts.length, groupIds: [], status: "valid", statusCheckedAt: Date.now(), createdAt: Date.now(),
-    allowDisconnect: false, launchArgs: null, discordMuted: false, fpsCap: null, fullQuality: false, main: false, customFlags: {}, clientLimits: null, profile: null,
+    allowDisconnect: false, rejoinSameServer: false, launchArgs: null, discordMuted: false, fpsCap: null, fullQuality: false, main: false, customFlags: {}, clientLimits: null, profile: null, refreshedAt: null, standing: "good", standingUntil: null,
   };
   accounts.push(a);
   changed();
   return a;
 }
 
-// ---------- M2: headshots, presence, account info ----------
-
-/** A blocky head on a transparent background, so the account colour shows behind it. */
 function headshot(seed: number) {
   const skin = ["#F5CD9B", "#E0A878", "#C68642", "#8D5524", "#FFDBAC"][seed % 5];
   const shirt = ["#2B2F36", "#3A6EA5", "#7A3E9D", "#2E7D5B", "#B23A48"][seed % 7 % 5];
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="8" y="36" width="32" height="12" fill="${shirt}"/><rect x="13" y="9" width="22" height="24" fill="${skin}"/><rect x="18" y="18" width="3" height="4" fill="#111"/><rect x="27" y="18" width="3" height="4" fill="#111"/><rect x="20" y="27" width="8" height="2" fill="#111"/></svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
-const NO_HEADSHOT = 8; // shows the initials fallback
+const NO_HEADSHOT = 8;
 
 const SKY: Presence = {
   kind: "inGame", lastLocation: "Sky Islands", placeId: 4410028153, rootPlaceId: 4410028153, universeId: 1559201384,
@@ -413,8 +406,7 @@ const infos = new Map<number, AccountInfo>();
 function makeInfo(a: AccountSummary): AccountInfo {
   const i = a.id;
   const r = (n: number) => (a.userId % 9973) * (i + 3) % n;
-  // A dead cookie still gets the public parts, like the real backend.
-  const missing = a.status === "invalid" ? ["robux", "presence", "email", "2-step"] : [];
+  const missing = a.status === "invalid" ? ["robux", "presence", "email", "2-step", "pin", "phone"] : [];
   if (i === NO_HEADSHOT) missing.push("avatar");
   const has = (part: string) => !missing.includes(part);
   return {
@@ -429,13 +421,14 @@ function makeInfo(a: AccountSummary): AccountInfo {
     friends: r(200), followers: r(1500), following: r(90),
     emailVerified: has("email") ? i % 3 !== 2 : null,
     twoStepMethods: has("2-step") ? (i % 4 === 3 ? [] : ["Authenticator", "Email"].slice(0, 1 + (i % 2))) : null,
+    pinEnabled: has("pin") ? i % 2 === 1 : null,
+    phoneVerified: has("phone") ? i % 3 === 0 : null,
+    ageChecked: null,
     presence: has("presence") ? presenceOf(a) : null,
     fetchedAt: Date.now(),
     unavailable: missing,
   };
 }
-
-// ---------- M3: target parsing, launch, favourites, join ----------
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHARE_TYPES = ["Server", "ExperienceInvite", "ExperienceDetails", "ExperienceAffiliate", "ExperienceEvent", "Profile"];
@@ -444,7 +437,6 @@ const target = (t: LaunchTarget): ParsedInput => ({ kind: "target", target: t })
 const bad = (reason: string): ParsedInput => ({ kind: "invalid", reason });
 const follow = (v?: string) => (idOf(v) ? target({ kind: "followUser", userId: Number(v) }) : bad("That user ID isn't valid."));
 
-/** A small stand-in for launcher::target::parse (the real rules: src-tauri/src/launcher/target.rs). */
 function parseTarget(raw: string): ParsedInput {
   const s = raw.trim().replace(/^<|>$/g, "");
   if (!s) return bad("Paste a game link, an ID or @username.");
@@ -459,7 +451,6 @@ function parseTarget(raw: string): ParsedInput {
   } catch {
     return bad("That doesn't look like a link.");
   }
-  // First occurrence of a key wins, as in the real parser.
   const q = new Map([...u.searchParams].reverse().map(([k, v]) => [k.toLowerCase(), v]));
   if (u.protocol === "roalt:" || /^(www\.)?roalt\.dev$/i.test(u.hostname)) {
     const route = (u.protocol === "roalt:" ? `${u.host}${u.pathname}` : u.pathname).replace(/^\/+|\/+$/g, "").toLowerCase();
@@ -515,7 +506,6 @@ function share(q: Map<string, string>): ParsedInput {
 
 const FRIENDS: JoinCandidate[] = [
   { userId: 1203994411, username: "skyrunner_k", displayName: "Kai", accountId: null, presence: SKY },
-  // In a game, but Roblox hides which server: picking this one follows.
   { userId: 998120347, username: "mossy_bricks", displayName: "Moss", accountId: null, presence: { ...OBBY, placeId: null, gameId: null } },
   { userId: 3001772200, username: "lunatrades", displayName: "Luna", accountId: null, presence: plain("online", "Website") },
 ];
@@ -532,15 +522,12 @@ let favourites: Favourite[] = favSeed.map(([name, t, accountIds], i) => ({
 
 const placeOfTarget = (t: LaunchTarget) => ("placeId" in t ? t.placeId : t.kind === "shareLink" ? SKY.placeId : null);
 
-// ---------- M5: bulk launch, servers ----------
-
 const EXPIRED = "This cookie is not valid or has expired. Sign in again.";
 let batch: BulkProgress | null = null;
 let batchCancel = false;
 function bulkChanged() {
   if (batch) void emit("bulk://progress", structuredClone(batch));
 }
-/** Started clients' stages follow their instances, as in launcher::bulk::stage_of. */
 function mirrorBatch() {
   if (!batch || batch.done) return;
   let moved = false;
@@ -560,7 +547,6 @@ function mirrorBatch() {
   if (moved) bulkChanged();
 }
 
-/** A stable list of public servers per place. */
 function fakeServers(placeId: number): GameServer[] {
   let seed = placeId % 2147483647 || 1;
   const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
@@ -583,8 +569,6 @@ function serverPage(placeId: number, order: ServerOrder, excludeFull: boolean, l
   return { servers: list.slice(from, from + limit), nextCursor: from + limit < list.length ? String(from + limit - 3) : null };
 }
 
-// ---------- M6: server browser ----------
-
 const SIGNED_IN_ONLY = "Pick an account to sort by Recommended or Best latency: Roblox only does that for a signed-in account.";
 const ISLAND = `data:image/svg+xml,${encodeURIComponent(
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#7AB0FF"/><rect x="10" y="34" width="44" height="10" fill="#2E7D5B"/><rect x="18" y="44" width="28" height="8" fill="#8D5524"/><rect x="40" y="12" width="10" height="10" fill="#FFDBAC"/></svg>`,
@@ -601,8 +585,6 @@ function fakeGame(placeId: number): GameInfo {
     iconUrl: placeId === SKY.placeId ? ISLAND : null, privateServers: placeId !== OBBY.placeId,
   };
 }
-/** A game's details: six passes (one off sale), twelve badges (the last never won); Mega Obby's
- * badge list is "cut short". */
 function fakeStats(universeId: number): GameStats {
   const n = universeId % 97;
   const passNames = ["VIP", "Double Coins", "Radio", "Pet Slot", "Speed Coil", "Old Bundle"];
@@ -621,7 +603,6 @@ function fakeStats(universeId: number): GameStats {
   };
 }
 
-/** A player's profile: user 2 hides their inventory; any other id is a made-up player. */
 function fakePlayer(userId: number): PlayerStats {
   const n = userId % 97;
   return {
@@ -642,8 +623,6 @@ function fakePlayer(userId: number): PlayerStats {
   };
 }
 
-// ---------- Limiteds ----------
-
 const LIMITEDS: [assetId: number, name: string, rap: number][] = [
   [1029025, "The Classic ROBLOX Fedora", 431_023], [1365767, "Valkyrie Helm", 263_297], [1031429, "Domino Crown", 6_120_000],
   [20573078, "Shaggy", 1_438], [1125510, "The Void Star", 980_000], [19027209, "Perfectly Legitimate Business Hat", 42_100],
@@ -656,14 +635,11 @@ const ROLI_SAYS: Record<number, Omit<RolimonsItem, "name" | "rap">> = {
   1031429: { value: 6_500_000, demand: 3, trend: 3, projected: false, hyped: true, rare: true, acronym: "DC" },
   1125510: { value: 1_100_000, demand: 1, trend: 0, projected: false, hyped: false, rare: false, acronym: null },
 };
-/** Rolimons' list (`market_items`): every limited above, valued or not. */
 const ROLI: Record<number, RolimonsItem> = Object.fromEntries(
   LIMITEDS.map(([id, name, rap]) => [id, { name, rap, ...(ROLI_SAYS[id] ?? { value: null, demand: null, trend: null, projected: false, hyped: false, rare: false, acronym: null }) }]),
 );
-/** What each account holds as of its last count (`account_value`). */
 const holdings = new Map<number, { fetchedAt: number; items: { assetId: number; name: string; copies: number; rap: number }[] }>();
 function holdingsOf(a: AccountSummary) {
-  // Main holds a lot (some twice), Trader nothing, the others a few.
   const picked = a.id === 1 ? LIMITEDS : a.alias === "Trader" ? [] : LIMITEDS.filter((_, i) => (i + a.id) % 4 === 0);
   return picked.map(([assetId, name, rap], i) => ({ assetId, name, rap, copies: a.id === 1 && i < 2 ? 2 : 1 }));
 }
@@ -688,7 +664,6 @@ function guestLimited() {
 const robuxLine = (what: string, who: string, amount: number, hoursAgo: number, pending = false): RobuxTransaction => ({
   created: new Date(now - hoursAgo * 60 * MIN).toISOString(), amount, what, who, pending,
 });
-/** A month of days for two accounts, with a few days off. */
 const playtimeDays = (): PlaytimeDay[] =>
   Array.from({ length: 30 }, (_, back) => {
     const d = new Date(now - back * DAY);
@@ -729,7 +704,6 @@ async function runBatch(b: BulkProgress, fpsCap: number | null) {
       b.note = "No server had room for everyone, so the rest follow the first account.";
     }
   }
-  // Spreading: each account to a different server with a spare seat.
   const spread = !["off", "pickFirst", "followFirst"].includes(b.sameServer) && target.kind === "place"
     ? fakeServers(target.placeId).filter((s) => s.playing + 2 <= s.maxPlayers).map((s) => s.id)
     : null;
@@ -771,7 +745,6 @@ async function runBatch(b: BulkProgress, fpsCap: number | null) {
     }
     prev = i;
   }
-  // As the backend: a stopped batch is done at once; otherwise it waits for its clients to settle.
   const settling = (s: BulkStage) => s.kind === "ticket" || s.kind === "starting" || s.kind === "joining";
   if (!batchCancel) await until(() => batchCancel || !b.items.some((x) => settling(x.stage)), 120_000);
   if (batchCancel) {
@@ -790,6 +763,7 @@ function startBatch(r: BulkRequest) {
     const a = find(id);
     if (!a) return fail("notFound", "Not found.");
     if (a.status !== "valid") return fail("invalid", `${a.alias || a.displayName} can't launch: sign in to it again.`);
+    if (a.standing === "banned") return fail("invalid", `${a.alias || a.displayName} can't launch: Roblox banned it.`);
     const live = instances.some((i) => i.accountId === id && (i.state === "starting" || i.state === "joining" || i.state === "inGame"));
     if (live) return fail("invalid", `${a.alias || a.displayName} is already running. Untick it or close its client first.`);
   }
@@ -874,7 +848,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       ["ram_alt_1", "ram_alt_2", "ram_alt_3"].forEach(addFake);
       return { added: 3, updated: 1, skipped: 0, failed: 1, settings: null, failures: ["ram_alt_4: This cookie is not valid or has expired. Sign in again."] };
     case "account_add_login": {
-      // As the sign-in window: the user signs in, or closes it (account_login_cancel does too).
       const closed = await new Promise<boolean>((done) => {
         cancelLogin = () => done(true);
         setTimeout(() => done(false), args.username ? 2500 : 3500);
@@ -887,6 +860,19 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
     case "account_login_cancel":
       cancelLogin?.();
       return null;
+    case "account_sign_in_again": {
+      const a = find(args.id);
+      if (!a) return fail("notFound", "Not found.");
+      const closed = await new Promise<boolean>((done) => {
+        cancelLogin = () => done(true);
+        setTimeout(() => done(false), 2500);
+      });
+      cancelLogin = null;
+      if (closed) return fail("cancelled", "Cancelled.");
+      if (a.status === "challenged") return fail("invalid", `That signed in as someone_else, not ${a.username}. Nothing was changed.`);
+      Object.assign(a, { status: "valid", statusCheckedAt: Date.now(), refreshedAt: Date.now() });
+      return structuredClone(a);
+    }
     case "accounts_robux":
       return accounts.filter((_, i) => i % 3 !== 2).map((a, i) => [a.id, [1840, 12, 0, 25_300, 96, 410][i % 6]]);
     case "account_update": {
@@ -930,6 +916,13 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       await sleep(400);
       return { added: (n * (n - 1)) / 2, already: 0, failed: 0, challenged: [] };
     }
+    case "accounts_sign_out_others": {
+      await reauth(args.password);
+      const live = new Set(instances.filter((i) => i.state !== "exited").map((i) => i.accountId));
+      const picked = accounts.filter((a) => args.ids.includes(a.id));
+      await sleep(400 * picked.length);
+      return { done: picked.filter((a) => !live.has(a.id)).length, skipped: picked.filter((a) => live.has(a.id)).map((a) => a.username), failed: [] };
+    }
     case "account_reveal_cookie":
       await reauth(args.password);
       return FAKE_COOKIE;
@@ -954,6 +947,11 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       if (args.refresh || !infos.has(a.id)) infos.set(a.id, makeInfo(a));
       return structuredClone(infos.get(a.id));
     }
+    case "account_info_cached": {
+      const a = find(args.id);
+      if (!a) return fail("notFound", "Not found.");
+      return infos.has(a.id) ? structuredClone(infos.get(a.id)) : null;
+    }
     case "accounts_headshots":
       await sleep(300);
       return accounts.filter((a) => a.id !== NO_HEADSHOT).map((a) => ({ accountId: a.id, url: headshot(a.userId) }));
@@ -962,11 +960,9 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       return accounts
         .filter((a) => (args.ids as number[]).includes(a.id) && a.status === "valid")
         .map((a) => ({ accountId: a.id, presence: presenceOf(a) }));
-    // No native page in a browser preview: Browse's pane stays empty.
     case "browse_open":
       await sleep(300);
       if (!find(args.accountId)) return fail("notFound", "Not found.");
-      // As the page reports itself once loaded (Browse's toolbar shows Details on a game's page).
       void emit("browse://page", { accountId: args.accountId, path: args.path });
       return null;
     case "browse_bounds":
@@ -1003,7 +999,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       mods = (args.ids as string[]).map((id) => mods.find((m) => m.id === id)!).filter(Boolean);
       return null;
     case "asset_thumbnails":
-      // No pictures in the preview: the placeholder shows.
       return [];
     case "take_pending_link": {
       const link = pendingLink;
@@ -1027,7 +1022,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       await sleep(1200);
       const a = find(args.accountId);
       if (!a) return fail("notFound", "Not found.");
-      // As commands::launch_tracked: one live client per account.
       if (instances.some((i) => i.accountId === a.id && ["starting", "joining", "inGame"].includes(i.state)))
         return fail("invalid", `${a.alias || a.displayName} is already running. Close its client first.`);
       if (a.username === "afk_unit_1") {
@@ -1056,6 +1050,17 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       if (!old) favourites.push(f);
       return structuredClone(f);
     }
+    case "favourite_apply_profile": {
+      const p = favourites.find((x) => x.id === args.id)?.options.profile;
+      if (p) {
+        const { previewFps: _, ...rest } = p;
+        settings = { ...settings, ...rest };
+        void emit("settings://changed", null);
+      }
+      return null;
+    }
+    case "favourite_shortcut":
+      return "C:\Users\you\Desktop\Blox (RoALT).lnk";
     case "favourite_remove":
       favourites = favourites.filter((x) => x.id !== args.id);
       return null;
@@ -1112,6 +1117,11 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       const h = holdings.get(a.id);
       return h ? valueOf(h) : null;
     }
+    case "accounts_values":
+      return accounts.filter((a) => (args.ids as number[]).includes(a.id)).map((a) => {
+        const h = holdings.get(a.id);
+        return [a.id, h ? valueOf(h) : null];
+      });
     case "browse_card":
       return null;
     case "player_stats":
@@ -1132,6 +1142,13 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
         { id: "up-and-coming", name: "Up-and-Coming", games: games(["Tiny Kingdoms", "Neon Drift", "Garden Grow"], 100) },
         { id: "top-playing-now", name: "Top Playing Now", games: games(["Steal An Egg", "Brick Battle", "Doors Below", "Speed Simulator"], 200) },
       ];
+    }
+    case "games_search": {
+      await sleep(400);
+      const q = String(args.query).trim();
+      if (q.length < 2 || q.length > 50) return fail("invalid", "Type 2 to 50 characters to search for a game.");
+      const games = ["Fruit Seas", "Fruit Battlegrounds", "Fruit Farm Tycoon"].map((name, i) => ({ universeId: 900 + i, rootPlaceId: 5510028153 + i, name: `${name} (${q})`, playing: 80_000 - i * 30_000, upVotes: 5_000, downVotes: 400, iconUrl: null }));
+      return { games, players: [{ userId: 156, username: "builderman", displayName: "Builderman" }] };
     }
     case "playtime_list":
       await sleep(300);
@@ -1190,13 +1207,42 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
     case "backup_export":
       await sleep(600);
       return accounts.length;
+    case "config_export":
+      await sleep(400);
+      return { groups: groups.length, favourites: favourites.length - 1, leftOut: 1 };
+    case "config_preview":
+      await sleep(300);
+      return { newGroups: ["Traders"], newFavourites: ["Pet Simulator 99"], skippedFavourites: favourites.slice(0, 1).map((f) => f.name), settingsChanged: ["fpsCap", "antiAfk", "language", "somethingNew"] };
+    case "config_import":
+      await sleep(600);
+      return { added: 1, updated: 0, skipped: 1, failed: 0, settings: args.settings ? true : null, failures: [] };
+    case "auto_backup_status":
+      return autoBackupStatus();
+    case "auto_backup_set":
+      if (args.everyDays === 0) {
+        settings = { ...settings, autoBackup: { everyDays: 0, keep: 5, folder: "" } };
+        autoBackupLast = null;
+        return autoBackupStatus();
+      }
+      await sleep(900);
+      settings = { ...settings, autoBackup: { everyDays: args.everyDays, keep: args.keep, folder: args.folder } };
+      autoBackupLast = { at: Date.now(), bytes: 1_240_000, error: null };
+      return autoBackupStatus();
+    case "auto_backup_run":
+      await sleep(900);
+      autoBackupLast = preview.get("autobackup") === "fail"
+        ? { at: Date.now(), bytes: 0, error: "RoALT can't write to that folder. Pick another one." }
+        : { at: Date.now(), bytes: 1_240_000, error: null };
+      return autoBackupStatus();
+    case "auto_backup_test":
+      await sleep(700);
+      return { accounts: accounts.length, groups: groups.length, favourites: favourites.length };
     case "backup_import":
       await sleep(800);
       if (args.password !== "password") return fail("wrongPassword", "Wrong password.");
       return { added: 2, updated: args.onConflict === "replace" ? 7 : 0, skipped: args.onConflict === "skip" ? 7 : 0, failed: 0, settings: args.settings ? true : null, failures: [] };
 
     case "instances_list":
-      // ?instances=slow (Home's loading state) or =fail (its error state).
       if (preview.get("instances") === "slow") await sleep(2500);
       if (preview.get("instances") === "fail") return fail("internal", "Couldn't read the running clients.");
       return structuredClone(instances);
@@ -1205,7 +1251,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       endInstance(args.id, "Closed");
       return null;
     case "instance_move": {
-      // As commands::instance_move: close the playing client, then launch again.
       const i = instances.find((x) => x.id === args.id);
       if (!i) return fail("notFound", "Not found.");
       await sleep(600);
@@ -1252,7 +1297,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       await sleep(300);
       return instances.some((x) => x.id === args.id && x.state !== "exited") ? [840, 210] : fail("notFound", "Not found.");
     case "instance_thumbs":
-      // Windows draws these; the preview has none.
       return null;
     case "instance_thumbnail": {
       const i = instances.find((x) => x.id === args.id);
@@ -1261,7 +1305,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       const forced = previewForced.get(i.id);
       if (forced === "pending" || forced === "unsupported") return thumbReply(i, forced === "pending" ? 3 : 4, args.known);
       if (forced === "minimized") return thumbReply(i, 1, args.known, shots.get(i.id));
-      // maxW 0: the status only (previews Off, between stills).
       if (forced !== "stale" && args.maxW > 0) shots.set(i.id, fakeShot(i, Math.min(args.maxW, i.micro ? 320 : 800)));
       return thumbReply(i, 0, args.known, shots.get(i.id));
     }
@@ -1284,7 +1327,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       return args.on ? (args.size ?? [settings.microWidth, settings.microHeight]) : [800, 600];
     }
     case "rpc_preview": {
-      // As rpc::status, roughly: enough to see the page's preview follow the settings.
       const r = settings.discordRpc;
       const playing = instances.some((i) => i.state === "inGame");
       const shown = settings.discordPresence && (playing || !r.onlyInGame);
@@ -1300,7 +1342,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
     case "layout_preview_stop":
       return null;
     case "layout_preview":
-      // A browser has no screen to draw on; the real preview opens a window over the monitor.
       if (settings.windowLayout === "off") return fail("invalid", "Pick Fit or Tiny to see where the windows go.");
       return null;
     case "instances_tile": {
@@ -1315,6 +1356,10 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       const m = fakeMetrics();
       return { cpuPct: Math.min(100, 12 + m.reduce((n, x) => n + (x.cpuPct ?? 0), 0)), memUsedMb: 7000 + m.reduce((n, x) => n + x.privateMb, 0), memTotalMb: 32_768 };
     }
+    case "own_usage":
+      return { cpuPct: 1.2, memoryMb: 310, privateMb: 420, processes: 6 };
+    case "cpu_topology":
+      return preview.has("hybrid") ? [...Array(8).fill(1), ...Array(8).fill(0)] : [];
     case "instance_stop_relaunch": {
       const i = instances.find((x) => x.id === args.id);
       if (i) {
@@ -1336,6 +1381,20 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       }
       instancesChanged();
       return null;
+    case "away_report":
+      return preview.has("away") ? away : null;
+    case "away_dismiss":
+      away = null;
+      return null;
+    case "preflight":
+      return instances.some((x) => x.state !== "exited")
+        ? [
+            { id: "signIn", level: "fail", detail: null, count: 2 },
+            { id: "rejoin", level: "warn", detail: null, count: null },
+          ]
+        : [];
+    case "relaunch_outage":
+      return preview.has("outage") ? Date.now() - 600_000 : null;
     case "mock_trouble": {
       const i = instances.find((x) => x.state === "inGame");
       if (i) {
@@ -1410,7 +1469,22 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       return structuredClone(crashes);
     case "crash_open_log":
       return crashes.some((c) => c.id === args.id && c.hasLog) ? null : fail("notFound", "Not found.");
+    case "activity_list":
+      return structuredClone(activity);
+    case "security_events":
+      return DEMO ? [] : structuredClone(securityEvents);
+    case "self_verify":
+      await sleep(args.online ? 700 : 200);
+      return { sha256: "3f7a9c1e5b2d8f4a6c0e9b7d1f3a5c7e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a", version: APP_VERSION, state: args.online ? "unlisted" : null };
+    case "network_ledger":
+      return [
+        { host: "api.github.com", feature: "update", count: 2, lastAt: Date.now() - 600_000 },
+        { host: "devforum.roblox.com", feature: "news", count: 1, lastAt: Date.now() - 120_000 },
+        { host: "users.roblox.com", feature: "roblox", count: 14, lastAt: Date.now() - 20_000 },
+        { host: "roalt.dev", feature: "extras", count: 1, lastAt: Date.now() - 300_000 },
+      ];
     case "crashes_export":
+    case "activity_export":
     case "playtime_export":
       await sleep(300);
       return null;
@@ -1477,7 +1551,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
     case "self_update_install":
       if (!appUpdate) return fail("invalid", "RoALT is up to date.");
       if (batch && !batch.done) return fail("invalid", "Wait for the running launch, batch or auto-rejoin to finish, then update RoALT.");
-      // Downloading, checking, then the installer restarts the app.
       await sleep(2500);
       location.reload();
       return new Promise(() => {});
@@ -1506,7 +1579,7 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
         void emit("roblox://install", { stage: "installing" });
         await sleep(1500);
         const latest = robloxClient.latest ?? "version-9ac8595712b447a7";
-        robloxClient = { ...robloxClient, path: robloxClient.path?.replace(/version-[0-9a-f]{16}/, latest) ?? null, version: latest, outdated: false };
+        robloxClient = { ...robloxClient, path: robloxClient.path?.replace(/version-[0-9a-f]{16}/, latest) ?? null, version: latest, outdated: false, build: latest, multi: { state: "untested" } };
         void emit("roblox://install", { stage: "done" });
         void emit("roblox://client", robloxClient);
         return { ...robloxClient };
@@ -1529,7 +1602,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       return null;
     }
     case "background_set": {
-      // ?bg=gif: a 1×1 GIF that flips between two colours every second (a moving background).
       if (new URLSearchParams(location.search).get("bg") === "gif") {
         const gce = [0x21, 0xf9, 4, 0, 100, 0, 0, 0];
         const frame = (lzw: number) => [...gce, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, lzw, 1, 0];
@@ -1538,7 +1610,6 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
         background = new Uint8Array([...head, 1, 0, 1, 0, 0x80, 0, 0, 0x2a, 0x1a, 0x5e, 0xf6, 0xa6, 0x5a, ...loop, ...frame(0x44), ...frame(0x4c), 0x3b]).buffer;
         return null;
       }
-      // A generated picture stands in for the picked file.
       const c = document.createElement("canvas");
       c.width = 640;
       c.height = 400;
@@ -1574,6 +1645,26 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       return null;
     case "shutdown_status":
       return shutdownAt;
+    case "close_at_schedule": {
+      const secs = args.inSecs ?? Math.ceil((args.atMs - Date.now()) / 1000);
+      if (!(secs >= 60 && secs <= 7 * 24 * 3600)) return fail("invalid", "Pick a time 1 minute to 7 days from now.");
+      clearTimeout(closeAtTimer);
+      const at = Date.now() + secs * 1000;
+      closeAt = at;
+      closeAtTimer = setTimeout(() => {
+        closeAt = null;
+        instances.forEach((i) => endInstance(i.id, "Closed"));
+        void emit("app://notice", { error: false, message: "Every client was closed at the time you set." });
+        void emit("app://close-at", null);
+      }, secs * 1000);
+      return at;
+    }
+    case "close_at_cancel":
+      clearTimeout(closeAtTimer);
+      closeAt = null;
+      return null;
+    case "close_at_status":
+      return closeAt;
     case "network_status":
       return { public: publicNetwork };
     case "data_dir_move":
@@ -1594,6 +1685,8 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
         return fail("invalid", "Anti-AFK must press a key every 1 to 19 minutes.");
       if (args.patch.discord && args.patch.discord.statusEveryMin !== 0 && (args.patch.discord.statusEveryMin < 5 || args.patch.discord.statusEveryMin > 1440))
         return fail("invalid", "The status summary must be off (0) or every 5 minutes to 24 hours.");
+      if (args.patch.discord && args.patch.discord.reportAt !== "" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(args.patch.discord.reportAt))
+        return fail("invalid", "The night report must be off or at a time like 07:00.");
       if (args.patch.panicHotkey && !/^((ctrl|shift|alt|super)\+)*[^+]+$/i.test(args.patch.panicHotkey))
         return fail("invalid", `"${args.patch.panicHotkey}" isn't a key combination, like Ctrl+Shift+F12.`);
       if (args.patch.selfUpdate === false && settings.selfUpdate) {
@@ -1613,12 +1706,27 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       const r = perfParse(cmd === "performance_parse" ? args.text : lastProfile ?? perfProfile(15));
       return typeof r === "string" ? fail("invalid", r) : r;
     }
+    case "game_rules":
+      return [...gameRules].sort((a, b) => a.name.localeCompare(b.name));
+    case "game_rule_set": {
+      const placeId = placeOfTarget(args.target);
+      if (placeId === null || args.target.kind === "shareLink") return fail("invalid", "Pick a game, not a player or a share link.");
+      const { universeId, name } = fakeGame(placeId);
+      const { trimEveryMin, autoSpread, fairCap, memThrottle, previewFps, ...profile } = args.profile;
+      const rule = { universeId, name, profile };
+      gameRules = [...gameRules.filter((r) => r.universeId !== universeId), rule];
+      return rule;
+    }
+    case "game_rule_remove":
+      gameRules = gameRules.filter((r) => r.universeId !== args.universeId);
+      return null;
     case "performance_benchmark": {
-      // A canned Tight result (the real one takes ~22 s); planning for 13 clients fails.
       await sleep(2000);
       if (args.target === 13) return fail("internal", "Windows stopped answering about the clients' memory. Try again.");
       const n = args.target ?? 5;
+      if (args.preset) measuredRooms.add(args.preset);
       return {
+        saved: args.preset ?? null,
         bench: { cores: 8, ramMb: 16_384, clients: 5, background: 4, perMb: 1400, peakPrivateMb: 1900, perCores: 0.6, freeCores: 1.2, underLimits: false, otherMb: 3000, otherCores: 0.6, gpuPeak: 42, caps: "unknown", memRestarts: 0, longCrashes: 0 },
         advice: {
           n, tier: "tight", ramRatio: 0.61, cpuRatio: 0.45, room: 7,
@@ -1634,13 +1742,28 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       };
     }
 
-    case "extras":
-      // ?sponsor=none: what ships until a sponsor signs. The site's demo names no made-up sponsor.
-      return DEMO || preview.get("sponsor") === "none" ? { sponsor: null, supporters: [] } :{ sponsor: { name: "Example Host", text: "Cloud PCs that run more alts than yours can. From $5 a month." }, supporters: ["nova", "kit", "studio_nova"] };
+    case "extras": {
+      const stances = preview.get("stances") === "changed" ? { multi: { level: "yourCall", url: null, changed: "2099-01-01" } } : {};
+      return DEMO || preview.get("sponsor") === "none" ? { sponsor: null, supporters: [], stances } : { sponsor: { name: "Example Host", text: "Cloud PCs that run more alts than yours can. From $5 a month." }, supporters: ["nova", "kit", "studio_nova"], stances };
+    }
 
+    case "performance_insights":
+      return [
+        { id: "idleKick", key: "idleKick:4410028153", params: { n: 3, minutes: 10.5 }, placeId: 4410028153, groupId: null, antiAfk: { enabled: true, intervalMin: 9 }, profile: null, accountIds: [] },
+        { id: "groupMemory", key: "groupMem:2", params: { n: 4 }, placeId: null, groupId: 2, antiAfk: null, profile: { lowGraphics: true, lighterRendering: true, renderFlags: { ...settings.renderFlags, texture: "lowest" } }, accountIds: accounts.filter((a) => a.groupIds.includes(2)).map((a) => a.id) },
+      ].filter((i) => !dismissedInsights.has(i.key));
+    case "insight_dismiss":
+      dismissedInsights.add(args.key);
+      return null;
+    case "os_checks":
+      return osChecks();
+    case "os_fix":
+      await sleep(300);
+      if (args.id !== "commit") osState[args.id] = args.undo ? { ok: false, undo: false } : { ok: true, undo: true };
+      return osChecks();
     case "performance_specs":
       await sleep(300);
-      return { cpu: "AMD Ryzen 5 5600 6-Core Processor", threads: 12, ramMb: 16_384, gpu: "NVIDIA GeForce RTX 3060", vramMb: 12_288, integrated: false, rooms: { maxAlts: 18, balanced: 12, defaults: 7 } };
+      return { cpu: "AMD Ryzen 5 5600 6-Core Processor", threads: 12, ramMb: 16_384, gpu: "NVIDIA GeForce RTX 3060", vramMb: 12_288, integrated: false, rooms: { maxAlts: 18, balanced: 12, defaults: 7 }, measured: [...measuredRooms] };
 
     case "plugin:dialog|save":
       return `C:\\Users\\you\\Documents\\${args.options?.defaultPath ?? "backup.roalt"}`;
@@ -1691,6 +1814,7 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
             lastSeenAt: Date.now(),
             connected: true,
             pending: false,
+            push: true,
           },
           ...remoteDevices,
         ];
@@ -1716,36 +1840,22 @@ async function handle(cmd: string, args: Args): Promise<unknown> {
       );
       void emit("remote://changed");
       return null;
+    case "remote_push_test":
+      return remoteDevices.some((d) => d.id === args.deviceId && d.push) ? null : fail("invalid", "This device doesn't get alerts. Turn on alerts on the device first.");
     case "remote_set_paused":
       remotePaused = !!args.paused;
       if (remotePaused) remoteDevices = remoteDevices.map((d) => ({ ...d, connected: false }));
       void emit("remote://changed");
       return null;
     default:
-      // Window controls, opener and clipboard calls do nothing in the preview.
       if (!/^plugin:(window|opener|clipboard-manager)\|/.test(cmd)) console.warn("[mock ipc] unhandled", cmd);
       return null;
   }
 }
 
-// Preview switches, for states that are slow or awkward to reach by hand:
-//   ?locked=1  vault locked at start      ?public=1   on a Public network with the guard on
-//   ?norecovery=1  no recovery code set
-//   ?theme=light|dark|system  ?lang=ar  ?accent=c6f432  ?layout=side
-//   ?accounts=200  that many more accounts (long-list checks)
-//   ?scenario=busy  three clients start, then a batch of three ("AFK 1" fails in it)
-//   ?bandwidth=lapsed  a limit Windows has dropped (it restarted)   ?bandwidth=error  its status can't be read
-//   ?instances=slow  Home's client list comes late   ?instances=fail  it can't be read
-//   ?link=roalt://play?place%3D1818  opened by a RoALT link (encode its ? and &)
-//   ?rolimons=1  Rolimons values on (Browse › Limiteds lists)
-//   ?fresh  a first start: no accounts, groups or favourites, Windows protection (the setup opens)
-//   ?closeask=1  the window's close asks (as with clients RoALT looks after)   ?news=off  News is off
-//   ?mods=none  no mods yet  ?mods=bootstrapper  the last launch skipped them (a bootstrapper)
-//   (?splash=1 replays the splash: Splash.tsx; ?rm=1 reduces motion: ui/motion/reduced.ts)
 const preview = new URLSearchParams(location.search);
 let publicNetwork = false;
 if (preview.has("locked")) vault.locked = true;
-// A first start: nothing saved yet, Windows protection; the setup opens after the splash.
 if (preview.has("fresh")) {
   accounts = [];
   groups.length = 0;
@@ -1768,7 +1878,6 @@ if (preview.get("mods") === "none") mods = [];
 if (preview.has("closeask")) setTimeout(() => void emit("app://close-ask"), 1500);
 if (preview.get("news") === "off") settings.news = false;
 if (preview.get("mods") === "bootstrapper") modsLast = { applied: false, note: "Roblox runs through a bootstrapper, which has its own mods." };
-// As commands::open_link: a public game or server only.
 let pendingLink: LaunchTarget | null = null;
 const linkArg = preview.get("link");
 const linked = linkArg ? parseTarget(linkArg) : null;

@@ -3,8 +3,6 @@ import { isRtl } from "../i18n";
 import { Icon, type IconName } from "./Icon";
 import { useLiquid } from "./motion";
 
-/** A tablist with a thumb that glides to the selected tab. Arrows, Home and End move and select
- * (automatic activation); one Tab stop. `panelId`: the tabpanel the tabs control. */
 export function Tabs<T extends string | number>({ label, value, onChange, items, panelId, className = "" }: {
   label: string;
   value: T;
@@ -17,10 +15,8 @@ export function Tabs<T extends string | number>({ label, value, onChange, items,
   const thumb = useRef<HTMLSpanElement>(null);
   useLiquid(list, thumb, "[role=tab][aria-selected=true]");
   const enabled = items.filter((i) => !i.disabled);
-  // The one Tab stop: the selected tab, or the first when none is (it stays reachable).
   const stop = enabled.some((i) => i.value === value) ? value : enabled[0]?.value;
   const key = (e: KeyboardEvent) => {
-    // From the focused tab: the selected one may be none, or lag (Browse's follows its page loading).
     const from = (e.target as HTMLElement).closest<HTMLElement>("[role=tab]")?.dataset.value;
     const focused = enabled.findIndex((i) => String(i.value) === from);
     const at = focused >= 0 ? focused : enabled.findIndex((i) => i.value === value);
@@ -51,7 +47,6 @@ export function Tabs<T extends string | number>({ label, value, onChange, items,
             onClick={() => !on && onChange(i.value)}
           >
             {i.icon && <Icon name={i.icon} size={14} />}
-            {/* Its own box: a tab strip that lets tabs shrink (accounts' details) cuts it with "…". */}
             <span className="truncate">{i.label}</span>
             {i.count !== undefined && <span className="text-fg-3 tabular-nums">{i.count}</span>}
           </button>

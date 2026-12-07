@@ -1,12 +1,10 @@
 import type { ButtonHTMLAttributes, CSSProperties, ReactNode } from "react";
 import { Icon } from "./Icon";
 
-/** A loading placeholder at the content's real size (no shimmer). */
 export function Skeleton({ width, height = 12, radius, className = "" }: { width?: number | string; height?: number; radius?: number; className?: string }) {
   return <span aria-hidden="true" className={`skel block ${className}`} style={{ width, height, borderRadius: radius }} />;
 }
 
-/** "Ctrl+L" as keycaps. */
 export function Kbd({ keys }: { keys: string }) {
   return (
     <span className="inline-flex items-center gap-1" dir="ltr">
@@ -17,7 +15,6 @@ export function Kbd({ keys }: { keys: string }) {
   );
 }
 
-/** A filter or pick chip. `dot`: an identity colour (a group's). */
 export function Chip({ pressed, dot, count, small, className = "", children, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & {
   pressed?: boolean;
   dot?: string;
@@ -33,7 +30,6 @@ export function Chip({ pressed, dot, count, small, className = "", children, ...
   );
 }
 
-/** A native disclosure whose body opens to its height (styles: details::details-content). */
 export function Disclosure({ summary, defaultOpen, onToggle, className = "", children }: {
   summary: ReactNode;
   defaultOpen?: boolean;

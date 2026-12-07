@@ -13,15 +13,13 @@ import { toast } from "../../ui/Toast";
 import { DetailCookie } from "../accounts/DetailCookie";
 import { PresenceBlock, RecentServers, Section, StatusLine } from "../accounts/DetailOverview";
 import { accountName, useRemoveAccounts } from "../accounts/shared";
+import { signInAgain } from "../accounts/SignInAgainDialog";
 import { mb, pct } from "../monitor/format";
 import { LimitsDialog } from "./LimitsDialog";
 
-/** The account tab's second column: how the account stands, what its client uses, where it played,
- * and the account's own tools. `inst`: its client, while one runs. */
 export function AccountColumn({ account: a, inst }: { account: AccountSummary; inst?: Instance }) {
   const qc = useQueryClient();
   const info = useAccountInfo(a.id);
-  // Only info that belongs to this Roblox user (local ids can be reused after a removal).
   const d = info.data?.userId === a.userId ? info.data : undefined;
   const vault = useVault().data;
   const settings = useSettings().data;
@@ -30,12 +28,10 @@ export function AccountColumn({ account: a, inst }: { account: AccountSummary; i
     mutationFn: async () => ({ started: Date.now(), list: await api.accountsValidate([a.id]) }),
     onSuccess: ({ started, list }) => {
       qc.setQueryData(qk.accounts, list);
-      // Roblox couldn't be asked (network, rate limit): the old stamp stays.
       const done = (list.find((x) => x.id === a.id)?.statusCheckedAt ?? 0) >= started - 1000;
       toast(done ? t("accounts.toast.checked", { count: 1 }) : t("accounts.toast.missed", { count: 1 }));
     },
   });
-  // Home drops the tab once the account is gone from the list.
   const removing = useRemoveAccounts([a]);
   const checking = validate.isPending;
 
@@ -44,7 +40,7 @@ export function AccountColumn({ account: a, inst }: { account: AccountSummary; i
       <Section label={t("home.acct.status")}>
         <StatusLine account={a} checking={checking} onValidate={() => !checking && validate.mutate()} />
         {(a.status === "invalid" || a.status === "challenged") && (
-          <Button icon="signin" block onClick={() => browseAs(a.id, "login")}>
+          <Button icon="signin" block onClick={() => signInAgain([a.id])}>
             {t("accounts.detail.signInAgain")}
           </Button>
         )}
@@ -55,7 +51,6 @@ export function AccountColumn({ account: a, inst }: { account: AccountSummary; i
       <RecentServers account={a} playing={!!inst} />
 
       <Section label={t("home.acct.tools")}>
-        {/* Side by side while both labels fit, else one per line (a label never wraps). */}
         <div className="flex flex-wrap gap-2">
           <Button icon="globe" className="flex-[1_1_0]" onClick={() => browseAs(a.id)}>
             {t("accounts.menu.openSession")}
@@ -72,7 +67,6 @@ export function AccountColumn({ account: a, inst }: { account: AccountSummary; i
   );
 }
 
-/** What its client uses now, with its limits a click away; without a client, a word on when. */
 function Performance({ account: a, inst }: { account: AccountSummary; inst?: Instance }) {
   const m = useMetrics().data?.find((x) => x.instanceId === inst?.id);
   const sys = useSystemUsage(!!inst).data;
@@ -85,7 +79,6 @@ function Performance({ account: a, inst }: { account: AccountSummary; inst?: Ins
     );
   }
   const memShare = m && sys ? (m.memoryMb / Math.max(1, sys.memTotalMb)) * 100 : null;
-  // Label, the bar's share of the PC, the number shown and how.
   const rows: [string, number | null, number | null, (n: number) => string][] = [
     [t("home.cpu"), m?.cpuPct ?? null, m?.cpuPct ?? null, pct],
     [t("home.memory"), memShare, m?.memoryMb ?? null, mb],

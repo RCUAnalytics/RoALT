@@ -1,11 +1,8 @@
 import type { Settings, SettingsPatch } from "../../../api";
 import type { Field } from "../registry";
 
-/** A field's value: "antiAfk.intervalMin" reads into the nested object. */
 export const valueOf = (f: Field, s: Settings): unknown => f.split(".").reduce<unknown>((o, k) => (o as Record<string, unknown>)[k], s);
 
-/** The patch that sets `f` to `v`. A nested field sends its whole object, merged with the current one:
- * the backend replaces nested objects whole. */
 export function patchFor(f: Field, v: unknown, s: Settings): SettingsPatch {
   const [top, ...path] = f.split(".");
   const put = (o: unknown, [k, ...rest]: string[]): unknown => (k === undefined ? v : { ...(o as object), [k]: put((o as Record<string, unknown>)[k], rest) });

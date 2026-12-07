@@ -1,33 +1,19 @@
-//! Roblox client updates: the version check, auto-update and the built-in installer.
-//!
-//! - Check: `clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer` → `clientVersionUpload`,
-//!   compared with the `Versions\version-…` folder the client is in. At start and every 30 min;
-//!   `roblox://client` carries the new `RobloxClient` when anything changed.
-//! - Staged rollouts: Roblox lists a version before every PC gets it. A client RoALT started asking
-//!   for that version, which got into a game still on the old build, shows it isn't this PC's
-//!   update yet (`not_rolled_out`): no hold, no "out of date", for 30 min, then tested again.
-//! - Install (`roblox_install`, or auto-update): refused while any Roblox client runs (an update
-//!   ends them all), while a launch, batch or auto-rejoin runs, and over a bootstrapper install.
-//!   Downloads `setup.rbxcdn.com/<version>-RobloxPlayerInstaller.exe` (≤ 50 MB) into a fresh
-//!   temp folder, write-locks it, checks its Authenticode signature is Roblox Corporation's
-//!   (`authenticode`) and only then runs it, waits (≤ 10 min), finds the client again and
-//!   deletes the folder. Progress goes out as `roblox://install`. Launches are refused meanwhile.
-
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{authenticode, client};
 use crate::App;
+use crate::commands::{blocking, lock, now_secs};
 use crate::error::{AppError, Result};
-use crate::model::{InstallProgress, RobloxClient};
+use crate::model::{ActivityKind, InstallProgress, Instance, InstanceState, LaunchTarget, RobloxClient, WindowLayout};
 use crate::roblox_api::endpoints;
 
 pub const CLIENT_EVENT: &str = "roblox://client";
@@ -35,7 +21,6 @@ pub const INSTALL_EVENT: &str = "roblox://install";
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const MAX_INSTALLER: u64 = 50_000_000;
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// Win32 `FILE_SHARE_READ`: others may read (and run) the file, never write or delete it.
 pub(crate) const FILE_SHARE_READ: u32 = 0x1;
 fn bootstrapper() -> String {
     tr!("A bootstrapper (e.g. Bloxstrap) manages this Roblox install and keeps it up to date; RoALT leaves it alone.")
@@ -43,24 +28,16 @@ fn bootstrapper() -> String {
 
 #[derive(Default)]
 pub struct Updater {
-    /// Roblox's live version, once checked.
     latest: Mutex<Option<String>>,
-    /// What `roblox://client` last said.
     sent: Mutex<Option<RobloxClient>>,
     installing: AtomicBool,
-    /// The version auto-update last tried: a failed install isn't retried every 30 minutes.
     auto_tried: Mutex<Option<String>>,
-    /// Clients RoALT started asking for production while its live build wasn't installed:
-    /// (pid, start time, that live version, when noted in Unix seconds). Each one is a test of
-    /// whether Roblox updates here; one older than `NOT_HERE_FOR` no longer counts (a running
-    /// client doesn't check again, so it can't see a rollout that came later).
     probes: Mutex<Vec<(u32, u64, String, u64)>>,
-    /// A live version Roblox hasn't rolled out to this PC (`not_rolled_out`), and when that was
-    /// seen (Unix seconds); trusted for `NOT_HERE_FOR`, then tested again.
     not_here: Mutex<Option<(String, u64)>>,
+    fleet: AtomicBool,
+    fleet_tried: Mutex<Option<String>>,
 }
 
-/// How long a "not rolled out here" stays trusted: a staged rollout can reach this PC later.
 const NOT_HERE_FOR: u64 = 30 * 60;
 
 impl Updater {
@@ -72,38 +49,42 @@ impl Updater {
         *lock(&self.latest) = Some(v);
     }
 
-    /// `live` is known not to be rolled out to this PC (within `NOT_HERE_FOR`).
     fn not_here(&self, live: &str) -> bool {
-        lock(&self.not_here).as_ref().is_some_and(|(v, at)| v == live && unix_now().saturating_sub(*at) < NOT_HERE_FOR)
+        lock(&self.not_here).as_ref().is_some_and(|(v, at)| v == live && now_secs().saturating_sub(*at) < NOT_HERE_FOR)
     }
 
-    /// The installer runs (or is being downloaded): launches are refused.
     pub fn installing(&self) -> bool {
         self.installing.load(Ordering::SeqCst)
     }
 
-    fn begin(&self) -> Result<Installing<'_>> {
+    fn begin(&self) -> Result<ClearOnDrop<'_>> {
         self.installing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| AppError::Invalid(tr!("Roblox is already being installed.")))?;
-        Ok(Installing(&self.installing))
+        Ok(ClearOnDrop(&self.installing))
+    }
+
+    pub fn restarting_fleet(&self) -> bool {
+        self.fleet.load(Ordering::SeqCst)
+    }
+
+    pub fn fleet_tried(&self, latest: Option<&str>) -> bool {
+        lock(&self.fleet_tried).as_deref() == latest
     }
 }
 
-struct Installing<'a>(&'a AtomicBool);
+struct ClearOnDrop<'a>(&'a AtomicBool);
 
-impl Drop for Installing<'_> {
+impl Drop for ClearOnDrop<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
 
-/// `version-` and 16 lowercase hex digits: the only thing that goes into the installer URL.
 pub fn is_version(s: &str) -> bool {
     s.strip_prefix("version-").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// The installed version of a client at `...\Versions\version-xxxx\RobloxPlayerBeta.exe`.
 pub fn installed_version(exe: &Path) -> Option<String> {
     let dir = exe.parent()?;
     if !dir.parent()?.file_name()?.eq_ignore_ascii_case("Versions") {
@@ -113,36 +94,89 @@ pub fn installed_version(exe: &Path) -> Option<String> {
     is_version(&name).then_some(name)
 }
 
-/// Both versions known and different.
 pub fn outdated(version: Option<&str>, latest: Option<&str>) -> bool {
     matches!((version, latest), (Some(v), Some(l)) if v != l)
 }
 
-/// Auto-update runs only when turned on, Roblox's own client is installed and outdated, no
-/// Roblox client runs and nothing (launch, batch, auto-rejoin, another install) is busy.
 pub fn may_auto_update(enabled: bool, c: &RobloxClient, clients_running: usize, busy: bool) -> bool {
     enabled && c.outdated && c.path.is_some() && !c.bootstrapper && clients_running == 0 && !busy
 }
 
-/// `https://setup.rbxcdn.com/<version>-RobloxPlayerInstaller.exe`; None unless `is_version`.
+#[allow(clippy::too_many_arguments)]
+pub fn may_restart_fleet(enabled: bool, c: &RobloxClient, tracked_live: usize, roblox_running: usize, loading: usize, away: bool, busy: bool, tried: bool) -> bool {
+    enabled && c.path.is_some() && !c.bootstrapper && tracked_live > 0 && tracked_live == roblox_running && loading == 0 && away && !busy && !tried
+}
+
+fn fleet_plan(list: &[Instance]) -> Vec<(i64, LaunchTarget, Option<u32>)> {
+    let mut plan: Vec<&Instance> = Vec::new();
+    for i in list.iter().filter(|i| i.state != InstanceState::Exited) {
+        match plan.iter_mut().find(|p| p.account_id == i.account_id) {
+            Some(p) if p.started_at < i.started_at => *p = i,
+            Some(_) => {}
+            None => plan.push(i),
+        }
+    }
+    plan.into_iter().map(|i| (i.account_id, i.target.clone(), i.fps_cap)).collect()
+}
+
+pub async fn restart_fleet(app: AppHandle) {
+    let s = app.state::<App>();
+    if s.update.fleet.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let _fleet = ClearOnDrop(&s.update.fleet);
+    let latest = lock(&s.update.latest).clone();
+    lock(&s.update.fleet_tried).clone_from(&latest);
+    let kills = s.bulk.kills();
+    let plan = fleet_plan(&s.tracker.list());
+    log::info!("restarting {} client(s) for Roblox's update to {latest:?}", plan.len());
+    crate::commands::notice(&app, false, tr!("Roblox has an update: closing every client, updating Roblox and starting them again."));
+    if let Err(e) = crate::commands::close_running(&s).await {
+        log::warn!("fleet restart: could not close the clients: {e}");
+    }
+    crate::commands::close_idle_tray_copies(&s).await;
+    let closed_by = Instant::now() + Duration::from_secs(30);
+    while !crate::instances::process::roblox_processes().is_empty() && Instant::now() < closed_by {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let installed = install(&app).await;
+    if let Err(e) = &installed {
+        crate::commands::notice(&app, true, tr!("Roblox couldn't be updated: {why}", why = e.message()));
+    }
+    let laid_out = s.db.settings().is_ok_and(|v| v.window_layout != WindowLayout::Off);
+    if laid_out {
+        s.tracker.reserve_slots(&plan.iter().map(|p| p.0).collect::<Vec<_>>(), true);
+    }
+    let mut started = 0;
+    for (account_id, target, fps_cap) in &plan {
+        if s.bulk.kills() != kills {
+            break;
+        }
+        match crate::commands::launch_tracked(&app, &s, *account_id, target.clone(), None, *fps_cap, false).await {
+            Ok(_) => started += 1,
+            Err(e) => log::warn!("fleet restart: account {account_id} not started: {e}"),
+        }
+    }
+    if laid_out {
+        crate::instances::layout_batch_done(&app);
+    }
+    crate::commands::instances_changed(&app);
+    let version = installed.ok().and_then(|c| c.version);
+    crate::activity::record(&app, None, None, ActivityKind::FleetUpdated, Some(&format!("{started}/{}", plan.len())));
+    crate::discord::notify(&app, crate::discord::Event::FleetUpdated { version, started, total: plan.len() });
+}
+
 pub fn installer_url(version: &str) -> Option<String> {
     is_version(version).then(|| format!("{}{version}-RobloxPlayerInstaller.exe", endpoints::SETUP))
 }
 
-/// A bootstrapper with an older Roblox than the live one closes every client as it updates, so
-/// with clients running a launch through it waits (pure). `live`: the live versions it may follow
-/// (production's, and the channel's in the registry). Matching any of them is up to date: Roblox
-/// moves the registry's channel per account (test channels like `zmems-ctrl`) while bootstrappers
-/// mostly keep to production, so one alone held every launch on an update that never came.
-/// Nothing known doesn't hold it up.
-// shortcut: Bloxstrap's optional background updates don't close clients, but only under conditions
-// it decides at launch; such a user is asked to close clients too. Read its settings if they mind.
+// A bootstrapper updating Roblox closes every client.
+// Roblox moves the registry's channel per account; bootstrappers mostly keep to production.
 fn bootstrapper_would_close(installed: Option<&str>, live: &[Option<&str>], running: usize) -> bool {
     let mut known = live.iter().flatten().peekable();
     running > 0 && known.peek().is_some() && known.all(|l| outdated(installed, Some(l)))
 }
 
-/// The registry channel's live version (None on production, or when Roblox can't be asked).
 async fn channel_version(s: &App) -> Option<String> {
     let channel = client::channel()?;
     s.api
@@ -152,10 +186,6 @@ async fn channel_version(s: &App) -> Option<String> {
         .ok()
 }
 
-/// Why this launch must wait for an update that would close running clients, or None: a
-/// bootstrapper's (`bootstrapper_would_close`), or production's build missing (`launch_client`
-/// would start a client that runs Roblox's installer). `closing`: clients about to be closed for
-/// it, which don't count as running.
 pub async fn update_hold(s: &App, closing: usize) -> Option<String> {
     let exe = client::find().ok()?;
     let running = crate::instances::process::roblox_processes().len().saturating_sub(closing);
@@ -183,9 +213,6 @@ pub async fn update_hold(s: &App, closing: usize) -> Option<String> {
     Some(tr!("Roblox has an update, and installing it would close every running client. Close your clients first, then launch."))
 }
 
-/// A client `launcher::launch` just started (`production`: asked for Roblox's live version). When
-/// that version isn't installed, the client is a test of whether Roblox updates this PC
-/// (`not_rolled_out`).
 pub fn note_started(s: &App, exe: &client::ClientExe, production: bool, pid: u32, started: u64) {
     let Some(live) = lock(&s.update.latest).clone() else { return };
     if !production || exe.bootstrapper || pid == 0 || client::installed_build(&live).is_some() {
@@ -193,11 +220,9 @@ pub fn note_started(s: &App, exe: &client::ClientExe, production: bool, pid: u32
     }
     let mut probes = lock(&s.update.probes);
     probes.retain(|(p, t, _, _)| crate::instances::process::start_time(*p) == Some(*t));
-    probes.push((pid, started, live, unix_now()));
+    probes.push((pid, started, live, now_secs()));
 }
 
-/// `live` isn't rolled out to this PC: known so (`Updater::not_here`), or a recent probe shows it
-/// now (`not_rolled_out`), which is then remembered.
 fn not_here(s: &App, live: &str) -> bool {
     if s.update.not_here(live) {
         return true;
@@ -206,15 +231,14 @@ fn not_here(s: &App, live: &str) -> bool {
         return false;
     }
     log::info!("Roblox lists {live} as live, but a client RoALT started asking for it got into a game on an older build: not rolled out to this PC yet, launches go on");
-    *lock(&s.update.not_here) = Some((live.to_owned(), unix_now()));
+    *lock(&s.update.not_here) = Some((live.to_owned(), now_secs()));
     true
 }
 
-/// Each recent probe still running: (the live version it asked for, the version it runs now, in a game).
 fn probe_results(s: &App) -> Vec<(String, Option<String>, bool)> {
     let probes = lock(&s.update.probes).clone();
     let list = s.tracker.list();
-    let now = unix_now();
+    let now = now_secs();
     probes
         .into_iter()
         .filter(|(pid, t, _, noted)| now.saturating_sub(*noted) < NOT_HERE_FOR && crate::instances::process::start_time(*pid) == Some(*t))
@@ -226,19 +250,11 @@ fn probe_results(s: &App) -> Vec<(String, Option<String>, bool)> {
         .collect()
 }
 
-/// Roblox lists `live` before it reaches every PC (staged rollouts). A client RoALT started asking
-/// for `live` without it installed, that got into a game still on an older build, wasn't updated
-/// by Roblox: `live` isn't this PC's update yet (pure). In a game, so it is past Roblox's update
-/// step. `probes`: (asked for, runs now, in a game).
+// Roblox lists a version before every PC gets it (staged rollouts).
 fn not_rolled_out(live: &str, probes: &[(String, Option<String>, bool)]) -> bool {
     probes.iter().any(|(asked, now, in_game)| asked == live && *in_game && now.as_deref().is_some_and(|v| v != live))
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
-/// Production's live version, asked now, else the last one known; None when never known.
 async fn production_version(s: &App) -> Option<String> {
     match s.api.client_version().await {
         Ok(v) => {
@@ -252,15 +268,8 @@ async fn production_version(s: &App) -> Option<String> {
     }
 }
 
-/// The client a launch starts, and whether its URI asks for production (`uri::player_uri`).
-///
-/// Roblox rewrites `clientExe` and the registry's channel for whichever account last played (each
-/// is enrolled in a channel of its own). A client whose build doesn't match the channel it asks
-/// about runs the foreground installer, which closes every running client. So: production's build
-/// with an empty `channel:`, as they always agree. Over a bootstrapper,
-/// or with the version unknown, what `client::find` says, as is. Production's build missing: the
-/// client found, asked for production, updates itself (`update_hold` kept it from closing others):
-/// the third value.
+// Roblox rewrites clientExe and the registry's channel for whichever account last played; a client
+// whose build differs from the channel it asks about runs the installer, which closes every client.
 pub async fn launch_client(s: &App) -> Result<(client::ClientExe, bool, bool)> {
     let exe = client::find()?;
     let managed = client::managed_by_bootstrapper(&exe);
@@ -273,7 +282,6 @@ pub async fn launch_client(s: &App) -> Result<(client::ClientExe, bool, bool)> {
         client::channel(),
         client::handler(),
     );
-    // Asked for production without having it: this client updates itself into a new folder.
     let updates = chosen.1 && live.as_deref().is_some_and(|v| client::installed_build(v).is_none());
     if updates {
         log::warn!("Roblox's live version isn't installed: the updated client won't have this launch's graphics flags, which go in the old version's folder");
@@ -281,7 +289,6 @@ pub async fn launch_client(s: &App) -> Result<(client::ClientExe, bool, bool)> {
     Ok((chosen.0, chosen.1, updates))
 }
 
-/// `launch_client`'s choice (pure but for `installed`).
 fn launch_choice(exe: client::ClientExe, managed: bool, live: Option<&str>, installed: impl FnOnce(&str) -> Option<PathBuf>) -> (client::ClientExe, bool) {
     let Some(live) = live.filter(|_| !managed) else { return (exe, false) };
     match installed(live) {
@@ -290,26 +297,24 @@ fn launch_choice(exe: client::ClientExe, managed: bool, live: Option<&str>, inst
     }
 }
 
-/// The Roblox client as found now, with the last known live version.
 pub fn client(s: &App) -> RobloxClient {
     let exe = client::find().ok();
     let bootstrapper = exe.as_ref().is_some_and(client::managed_by_bootstrapper);
     let version = exe.as_ref().filter(|_| !bootstrapper).and_then(|e| installed_version(&e.path));
     let latest = lock(&s.update.latest).clone();
-    // Production's build installed anywhere (Roblox may point at another channel's), or Roblox
-    // hasn't rolled it out here: not out of date.
     let stale = latest.as_deref().is_some_and(|l| client::installed_build(l).is_none() && !not_here(s, l));
+    let build = version.clone().or_else(|| exe.as_ref().and_then(client::bootstrapper_version));
     RobloxClient {
         path: exe.map(|e| e.path.display().to_string()),
         bootstrapper,
         outdated: stale && outdated(version.as_deref(), latest.as_deref()),
         version,
         latest,
+        multi: crate::instances::multi::health(&s.db, build.as_deref()),
+        build,
     }
 }
 
-/// `client`, sent as `roblox://client` when it changed since last time. First, RoALT takes
-/// Roblox's links back if it should hold them (`links::reclaim`): an install rewrites them.
 pub fn publish(app: &AppHandle) -> RobloxClient {
     let s = app.state::<App>();
     super::links::reclaim(&s);
@@ -322,7 +327,6 @@ pub fn publish(app: &AppHandle) -> RobloxClient {
     c
 }
 
-/// Checks the version a few seconds after start, then every 30 minutes.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -342,7 +346,7 @@ async fn check(app: &AppHandle) {
     let c = publish(app);
     let enabled = s.db.settings().inspect_err(|e| log::warn!("auto-update: settings unreadable, skipped: {e}")).is_ok_and(|v| v.auto_update);
     let running = crate::instances::process::roblox_processes().len();
-    if !may_auto_update(enabled, &c, running, s.bulk.any_busy() || s.update.installing() || s.self_update.installing()) {
+    if !may_auto_update(enabled, &c, running, s.bulk.any_busy() || s.update.installing() || s.self_update.installing() || s.update.restarting_fleet()) {
         return;
     }
     {
@@ -366,8 +370,6 @@ async fn check(app: &AppHandle) {
     }
 }
 
-/// Downloads, verifies and runs Roblox's installer (see the module notes). Ends with
-/// `Done` or `Error` on `roblox://install` and a fresh `roblox://client`.
 pub async fn install(app: &AppHandle) -> Result<RobloxClient> {
     let s = app.state::<App>();
     let installing = s.update.begin()?;
@@ -387,7 +389,6 @@ pub async fn install(app: &AppHandle) -> Result<RobloxClient> {
 }
 
 async fn run_install(app: &AppHandle, s: &App) -> Result<()> {
-    // `installing` is set first: a launch from now on is refused, one already going is seen here.
     if s.bulk.any_busy() {
         return Err(AppError::Invalid(tr!("Wait for the running launch, batch or auto-rejoin to finish, then install Roblox.")));
     }
@@ -420,16 +421,15 @@ async fn run_install(app: &AppHandle, s: &App) -> Result<()> {
     let exe = dir.0.join("RobloxPlayerInstaller.exe");
     File::create_new(&exe)?.write_all(&bytes)?;
     drop(bytes);
-    // Nothing can change the file between the check and the run: no write sharing until it ends.
     let pinned = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&exe)?;
 
     emit(InstallProgress::Verifying);
     let checked = exe.clone();
-    blocking(move || authenticode::verify(&checked, authenticode::ROBLOX)).await?;
+    blocking(move || authenticode::verify(&checked, authenticode::ROBLOX)).await??;
 
     emit(InstallProgress::Installing);
     log::info!("running Roblox's installer ({version}, signature checked)");
-    let code = blocking(move || run(&exe, INSTALL_TIMEOUT)).await?;
+    let code = blocking(move || run(&exe, INSTALL_TIMEOUT)).await??;
     drop(pinned);
     if code == Some(0) {
         log::info!("Roblox's installer exited with {code:?}");
@@ -451,7 +451,6 @@ async fn run_install(app: &AppHandle, s: &App) -> Result<()> {
     }
 }
 
-/// Runs `exe` in its folder and waits for it, at most `timeout` (then it is ended and Err).
 fn run(exe: &Path, timeout: Duration) -> Result<Option<i32>> {
     let dir = exe.parent().ok_or_else(|| AppError::Internal("installer folder unknown".into()))?;
     let mut child = Command::new(exe)
@@ -467,7 +466,6 @@ fn run(exe: &Path, timeout: Duration) -> Result<Option<i32>> {
             return Ok(status.code());
         }
         if Instant::now() > deadline {
-            // Ended, so launches aren't let in under a live installer and its folder can go.
             if let Err(e) = child.kill() {
                 log::warn!("could not end Roblox's installer (pid {}): {e}", child.id());
             }
@@ -480,11 +478,6 @@ fn run(exe: &Path, timeout: Duration) -> Result<Option<i32>> {
     }
 }
 
-pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| AppError::Internal(e.to_string()))?
-}
-
-/// A fresh, uniquely named folder in %TEMP% (`prefix` + a UUID), deleted with everything in it on drop.
 pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
@@ -503,13 +496,10 @@ impl Drop for TempDir {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::MultiHealth;
 
     #[test]
     fn version_names() {
@@ -553,6 +543,8 @@ mod tests {
             version: version.map(Into::into),
             latest: latest.map(Into::into),
             outdated: outdated(version, latest),
+            build: version.map(Into::into),
+            multi: MultiHealth::Untested,
         }
     }
 
@@ -577,13 +569,11 @@ mod tests {
         assert!(!bootstrapper_would_close(Some(a), &[Some(a), None], 3), "up to date");
         assert!(!bootstrapper_would_close(None, &[Some(b), None], 3), "unknown");
         assert!(!bootstrapper_would_close(Some(a), &[None, None], 3), "unknown");
-        // Roblox put this PC on a test channel; the bootstrapper keeps to production (or the other way round).
         assert!(!bootstrapper_would_close(Some(a), &[Some(a), Some(c)], 3), "up to date on production");
         assert!(!bootstrapper_would_close(Some(c), &[Some(a), Some(c)], 3), "up to date on the channel");
         assert!(bootstrapper_would_close(Some(b), &[Some(a), Some(c)], 3), "behind both");
     }
 
-    /// The false "Roblox has an update" hold: Roblox lists a version it hasn't rolled out here.
     #[test]
     fn a_probe_in_a_game_on_an_old_build_means_not_rolled_out() {
         let (old, live) = (Some("version-aaaaaaaaaaaaaaaa".to_owned()), "version-bbbbbbbbbbbbbbbb");
@@ -622,8 +612,45 @@ mod tests {
         assert!(!may_auto_update(true, &RobloxClient { path: None, ..old }, 0, false), "not installed");
     }
 
-    /// `run` on a copy of PING.EXE (never Roblox's installer) in a temp folder, write-locked
-    /// as the installer is: it starts, is waited for, and the folder is deleted afterwards.
+    #[test]
+    fn restarts_the_fleet_only_when_every_gate_passes() {
+        let (a, b) = ("version-aaaaaaaaaaaaaaaa", "version-bbbbbbbbbbbbbbbb");
+        let old = roblox(Some(a), Some(b), false);
+        assert!(may_restart_fleet(true, &old, 2, 2, 0, true, false, false));
+        assert!(!may_restart_fleet(false, &old, 2, 2, 0, true, false, false), "off");
+        assert!(!may_restart_fleet(true, &RobloxClient { bootstrapper: true, ..old.clone() }, 2, 2, 0, true, false, false), "bootstrapper");
+        assert!(!may_restart_fleet(true, &RobloxClient { path: None, ..old.clone() }, 2, 2, 0, true, false, false), "not installed");
+        assert!(!may_restart_fleet(true, &old, 2, 3, 0, true, false, false), "a Roblox process RoALT doesn't track");
+        assert!(!may_restart_fleet(true, &old, 0, 0, 0, true, false, false), "nothing to restart");
+        assert!(!may_restart_fleet(true, &old, 2, 2, 1, true, false, false), "a client is loading");
+        assert!(!may_restart_fleet(true, &old, 2, 2, 0, false, false, false), "the user is here");
+        assert!(!may_restart_fleet(true, &old, 2, 2, 0, true, true, false), "busy");
+        assert!(!may_restart_fleet(true, &old, 2, 2, 0, true, false, true), "already tried for this version");
+    }
+
+    #[test]
+    fn the_fleet_plan_takes_each_live_account_once_at_its_newest_client() {
+        let inst = |id: &str, account_id, started_at, state, place_id, fps_cap| Instance {
+            id: id.into(),
+            account_id,
+            started_at,
+            state,
+            target: LaunchTarget::Place { place_id, launch_data: None },
+            fps_cap,
+            ..Instance::sample()
+        };
+        let list = [
+            inst("a", 1, 10, InstanceState::Disconnected, 100, Some(30)),
+            inst("b", 2, 20, InstanceState::Exited, 200, None),
+            inst("c", 1, 30, InstanceState::InGame, 101, Some(60)),
+            inst("d", 3, 40, InstanceState::InGame, 300, None),
+        ];
+        assert_eq!(
+            fleet_plan(&list),
+            [(1, LaunchTarget::Place { place_id: 101, launch_data: None }, Some(60)), (3, LaunchTarget::Place { place_id: 300, launch_data: None }, None)]
+        );
+    }
+
     #[test]
     fn run_waits_for_a_write_locked_program() {
         let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);

@@ -1,7 +1,4 @@
-//! "Mute clients on launch": sets one client's own Windows audio session muted or not (Core Audio,
-//! by process id); Roblox's settings file is untouched. Windows may remember a mute for the next
-//! session of the same exe, so every RoALT client gets set, unmuted when the setting is off; a
-//! Roblox started outside RoALT can still inherit one. The user can change it in the volume mixer.
+// Windows may remember a mute for the next session of the same exe: every client gets set, unmuted when the setting is off.
 
 use std::time::Duration;
 
@@ -12,12 +9,10 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::core::{Interface, Result};
 
-/// A client can open its audio session a moment after it reaches a game: tries this often.
+// A client can open its audio session a moment after it reaches a game.
 const TRIES: u32 = 5;
 const STEP: Duration = Duration::from_secs(2);
 
-/// Mutes (or unmutes) every audio session of process `pid` on every active output device.
-/// Blocking (it retries while the client has none yet); true when one was set. Failures are logged.
 pub fn set_mute(pid: u32, mute: bool) -> bool {
     for attempt in 1..=TRIES {
         match set_once(pid, mute) {
@@ -32,10 +27,8 @@ pub fn set_mute(pid: u32, mute: bool) -> bool {
     false
 }
 
-/// How many of `pid`'s sessions were set.
 fn set_once(pid: u32, mute: bool) -> Result<u32> {
-    // SAFETY: COM on this (blocking-pool) thread's own multithreaded apartment, as network.rs;
-    // every interface comes from COM and is released on drop.
+    // SAFETY: COM on this thread's own multithreaded apartment; every interface is released on drop.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?

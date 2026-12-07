@@ -9,7 +9,6 @@ import { toastError } from "../../ui/Toast";
 import { isRunning } from "../launch/Running";
 import { t, tx } from "../../i18n";
 
-/** The version Later hid: not offered again until RoALT restarts, or Check now finds it. */
 let hidden: string | null = null;
 const { subscribe, notify } = signal();
 const hide = (version: string | null) => {
@@ -18,23 +17,17 @@ const hide = (version: string | null) => {
 };
 export const unhideUpdate = () => hide(null);
 
-/** The newer release on offer (self_update), or null: none known, or Later hid it. */
 export function useUpdateOffer() {
-  // The start-up check can finish before the app://update listener exists: ask the cached
-  // result again (no network) for about a minute, until an update is known. Later ones come
-  // by app://update (Root) or Check now.
+  // Tauri drops events sent before a listener exists: re-ask the cached result until an update is known.
   const version = useQuery({ queryKey: qk.appUpdate, queryFn: api.selfUpdateStatus, refetchInterval: (q) => (q.state.data?.available || q.state.dataUpdateCount >= 12 ? false : 5_000) }).data?.available;
   const later = useSyncExternalStore(subscribe, () => hidden);
   return version && version !== later ? version : null;
 }
 
-/** Installing an update: asks first while clients run (they keep running and are followed again).
- * The confirm lives outside the island sheet: a modal closes open popovers. */
 export function useUpdateInstall(version: string | null) {
   const running = useInstances().data?.filter(isRunning).length ?? 0;
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  // Resolves just before RoALT quits for the installer, which starts it again.
   async function install() {
     setConfirm(false);
     setBusy(true);
@@ -63,7 +56,6 @@ export function useUpdateInstall(version: string | null) {
   };
 }
 
-/** What the island's update sheet says; while it downloads, that it does, over a running bar. */
 export function UpdateText({ version, busy }: { version: string; busy: boolean }) {
   return (
     <div role="status">

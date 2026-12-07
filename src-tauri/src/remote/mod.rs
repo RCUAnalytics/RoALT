@@ -1,13 +1,8 @@
-//! Opt-in, end-to-end encrypted Remote Dashboard service (`https://remote.roalt.dev/`).
-//!
-//! Maintains a single outbound TLS WebSocket to the stateless blind relay only while enabled
-//! and either paired with ≥1 device or actively running a 120-second pairing session.
-//! All state updates, RPCs, and on-demand JPEG previews are E2EE with P-256 + AES-256-GCM.
-
 pub mod crypto;
 pub mod dispatch;
 pub mod preview;
 pub mod protocol;
+pub mod webpush;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,16 +66,12 @@ const INPUT_PER_SEC: f32 = 240.0;
 const RELEASE_BURST: f32 = 60.0;
 const RELEASE_PER_SEC: f32 = 120.0;
 const BROADCAST_EVERY: Duration = Duration::from_millis(500);
-/// Largest WebSocket message the relay sends a PC: a viewer's frame (`MAX_VIEWER_FRAME`, 64 KiB)
-/// or a control message carrying a viewer's text (`MAX_TEXT_FRAME`, 32 KiB), with room for the
-/// relay's own fields.
 const MAX_RELAY_MESSAGE: usize = 64 * 1024 + 1024;
 const RPCS_IN_FLIGHT: usize = 4;
 
 const MAX_DEVICES: usize = 64;
 const TOO_MANY_DEVICES: &str = "64 devices are paired with this PC. Revoke one in Settings > Remote before pairing another.";
 
-/// Active pairing window kept in memory for at most 120 s, locked to the first browser that joins.
 struct ActivePairing {
     pair_id: String,
     manual_code: String,
@@ -96,7 +87,6 @@ enum PairStage {
     Open,
     Committed { commit: [u8; 32], pc_ephem: SecretKey },
     Pending(PendingPair),
-    /// The user approved and the ack went out; the device row is written once the browser confirms.
     Approved(Box<ApprovedPair>),
     Aborted,
 }
@@ -125,7 +115,6 @@ impl ActivePairing {
         Self { pair_id, manual_code: random_manual_code(), qr_secret, qr_url, expires_at, joiner: None, stage: PairStage::Open, renewals: 0 }
     }
 
-    /// Aborts the pairing if someone joined it; true when it did.
     fn strand(&mut self) -> bool {
         let joined = self.joiner.is_some() && !matches!(self.stage, PairStage::Aborted);
         if joined {
@@ -135,12 +124,10 @@ impl ActivePairing {
     }
 }
 
-/// The hosted dashboard only talks to the official relay, so the link never names a custom one.
 fn qr_url(pair_id: &str, qr_secret: &[u8; 32]) -> String {
     format!("{WEB_BASE_URL}#pair={pair_id}.{}", URL_SAFE_NO_PAD.encode(qr_secret))
 }
 
-/// One viewer currently attached to this PC on the relay.
 struct ViewerSession {
     device_id: Uuid,
     device_label: String,
@@ -180,13 +167,10 @@ impl Bucket {
     }
 }
 
-/// A device's budgets, shared by all of its sessions and kept while the connection lasts, so
-/// reconnecting doesn't buy a fresh burst.
 struct DeviceBudget {
     rpcs: Bucket,
     snapshots: Bucket,
     inputs: Bucket,
-    /// Lifts have their own budget, so a flood of moves never holds a key down.
     releases: Bucket,
     in_flight: Arc<AtomicUsize>,
 }
@@ -203,8 +187,6 @@ impl DeviceBudget {
     }
 }
 
-/// A lift against its device's budget: `None` when it goes through, else whether it is the first
-/// refused one in a row for its session (that one lets go of the session's input and is answered).
 fn refuse_lift(releases: &mut Bucket, refused_before: &mut bool, now: Instant) -> Option<bool> {
     if releases.take(now) {
         *refused_before = false;
@@ -213,7 +195,6 @@ fn refuse_lift(releases: &mut Bucket, refused_before: &mut bool, now: Instant) -
     Some(!std::mem::replace(refused_before, true))
 }
 
-/// One spawned command counted against its device's `RPCS_IN_FLIGHT`.
 struct InFlight(Arc<AtomicUsize>);
 
 impl InFlight {
@@ -229,9 +210,7 @@ impl Drop for InFlight {
     }
 }
 
-/// How a relay connection ended badly.
 enum ConnEnd {
-    /// The relay wants a newer RoALT: retrying won't help.
     Upgrade,
     Failed(String),
 }
@@ -283,7 +262,6 @@ struct Inner {
     error: Option<String>,
     pc_id: Option<Uuid>,
     pairing: Option<ActivePairing>,
-    /// Currently connected viewer conn_id -> device_id (for desktop status UI).
     connected_viewers: HashMap<Uuid, Uuid>,
     watching: u32,
     paused: bool,
@@ -333,7 +311,6 @@ impl Remote {
         Ok(g.pairing.replace(pairing))
     }
 
-    /// Pausing also closes an open pairing, so no device is paired while paused.
     fn pause(&self, paused: bool) {
         let open = {
             let mut g = self.lock();
@@ -389,7 +366,6 @@ impl Remote {
     }
 }
 
-/// Default Windows computer name used when `settings.remote.pc_name` is empty.
 pub fn effective_pc_name(remote: &RemoteSettings) -> String {
     let trimmed = remote.pc_name.trim();
     if !trimmed.is_empty() {
@@ -403,16 +379,12 @@ pub fn effective_pc_name(remote: &RemoteSettings) -> String {
         .unwrap_or_else(|| "My PC".into())
 }
 
-/// The official relay (the hosted dashboard only talks to it).
 fn is_official_relay(relay_url: &str) -> bool {
     relay_url == RemoteSettings::default().relay_url
 }
 
-/// Dev and QA builds may use another relay; a release build always uses the official one.
 pub const CUSTOM_RELAY: bool = cfg!(debug_assertions) || option_env!("ROALT_DEV").is_some();
 
-/// The relay this build connects to: the official one in a release build, otherwise a validated
-/// custom URL (`wss://`, or `ws://localhost|127.0.0.1` for local dev).
 pub fn validate_relay_url(raw: &str) -> Result<String> {
     relay_url_for(raw, CUSTOM_RELAY)
 }
@@ -435,16 +407,11 @@ fn relay_url_for(raw: &str, custom: bool) -> Result<String> {
     Ok(s.to_owned())
 }
 
-/// Loads or creates the PC's static cryptographic identity inside the SQLCipher DB. One caller at
-/// a time, so two first uses can't each store a different identity. A stored identity that no
-/// longer reads is an error, never silently replaced (that would unpair every device).
 fn load_or_create_identity(s: &App) -> Result<PcIdentity> {
     static CREATING: Mutex<()> = Mutex::new(());
     let _one = CREATING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(raw) = s.db.setting_value(IDENTITY_KEY)? {
         let mut id = serde_json::from_str::<PcIdentity>(&raw).map_err(|_| AppError::Crypto)?;
-        // Identities from before the relay bound pcIds to the secret: keep the keys, fix the id
-        // (browsers paired with the old id pair again).
         let want = crypto::pc_id_for_secret_hash(&id.pc_secret_hash_hex());
         if id.pc_id != want {
             id.pc_id = want;
@@ -459,7 +426,6 @@ fn load_or_create_identity(s: &App) -> Result<PcIdentity> {
     Ok(id)
 }
 
-/// The identity this PC shows the relay it is configured for (`PcIdentity::for_relay`).
 fn relay_identity(s: &App, relay_url: &str) -> Result<PcIdentity> {
     load_or_create_identity(s)?.for_relay(relay_url, is_official_relay(relay_url))
 }
@@ -468,12 +434,12 @@ fn emit_changed(app: &AppHandle) {
     let _ = app.emit("remote://changed", ());
 }
 
-/// Current snapshot for the desktop Settings UI & top-bar badge.
 pub fn status(app: &AppHandle) -> Result<RemoteStatus> {
     let s = app.state::<App>();
     let settings = s.db.settings()?;
     let rows = s.db.remote_devices()?;
     let pending = s.db.remote_pending_ids()?;
+    let pushes = s.db.remote_device_pushes()?;
     let g = s.remote.lock();
 
     let connected_ids: Vec<Uuid> = g.connected_viewers.values().copied().collect();
@@ -483,6 +449,7 @@ pub fn status(app: &AppHandle) -> Result<RemoteStatus> {
             let connected = Uuid::parse_str(&r.id).is_ok_and(|u| connected_ids.contains(&u));
             RemoteDevice {
                 pending: pending.contains(&r.id),
+                push: pushes.iter().any(|(id, _)| *id == r.id),
                 id: r.id,
                 label: r.label,
                 role: r.role,
@@ -533,7 +500,6 @@ pub fn status(app: &AppHandle) -> Result<RemoteStatus> {
     })
 }
 
-/// Opens a new 120-second pairing session (enabling Remote Dashboard if off).
 pub fn pair_start(app: &AppHandle) -> Result<RemotePairSession> {
     let s = app.state::<App>();
     if is_paused(app) {
@@ -576,7 +542,6 @@ fn paused_refusal() -> AppError {
     AppError::Invalid(tr!("Remote is paused. Resume it before pairing a device."))
 }
 
-/// Cancels any active pairing session; a browser that joined it hears so.
 pub fn pair_cancel(app: &AppHandle) {
     let s = app.state::<App>();
     let old = s.remote.lock().pairing.take();
@@ -597,9 +562,6 @@ fn pairing_open(p: &ActivePairing) -> bool {
     p.expires_at > now_ms() && !matches!(p.stage, PairStage::Aborted)
 }
 
-/// Approves or denies the pending pairing request. `sas` must be the code the user was shown
-/// (none for a QR join), so a request that changed under the user's click is refused. Approving
-/// sends the ack; the device is only enrolled once the browser confirms it (`enroll`).
 pub fn pair_approve(app: &AppHandle, viewer_id: &str, approve: bool, role: RemoteRole, sas: Option<&str>) -> Result<()> {
     let s = app.state::<App>();
     let target_vid = Uuid::parse_str(viewer_id).map_err(|_| AppError::NotFound)?;
@@ -655,7 +617,10 @@ fn send_pair_mode(remote: &Remote, pair_id: &str, viewer_id: Uuid, mode: &str) {
 
 pub fn device_revoke(app: &AppHandle, device_id: &str) -> Result<()> {
     let s = app.state::<App>();
-    s.db.remote_device_remove(device_id)?;
+    let label = s.db.remote_device(device_id)?.map(|d| d.label);
+    if s.db.remote_device_remove(device_id)? {
+        crate::vault::throttle::record(&s.db, crate::model::SecurityEventKind::DeviceRemoved, None, label.as_deref());
+    }
     s.remote.send_ctrl(ControlSignal::SyncTokens);
     emit_changed(app);
     Ok(())
@@ -666,13 +631,11 @@ pub fn device_update(app: &AppHandle, device_id: &str, label: Option<String>, ro
     if !s.db.remote_device_update(device_id, label.as_deref(), role)? {
         return Err(AppError::NotFound);
     }
-    // Reload session roles / broadcast updated snapshot.
     s.remote.send_ctrl(ControlSignal::SyncTokens);
     emit_changed(app);
     Ok(())
 }
 
-/// Pausing drops every viewer and lets none back in, also after a restart, until resumed.
 pub fn set_paused(app: &AppHandle, paused: bool) -> Result<()> {
     let s = app.state::<App>();
     s.db.set_setting_value(PAUSED_KEY, paused.then_some("1"))?;
@@ -696,9 +659,6 @@ enum PairJoinMsg {
     Qr { nonce_b64: String, blob: String },
     ManualCommit { commit_b64: String },
     ManualReveal { ephem_pub_b64: String, nonce_b64: String, blob: String },
-    /// The browser accepted the ack (after the user confirmed on it): enroll the device. `blob` is
-    /// a `SealedDone` sealed under the pair key; without a valid one the pairing is aborted. A
-    /// browser that gives up closes its socket instead (`pair_left`).
     Done { blob: String },
 }
 
@@ -722,9 +682,7 @@ struct PairAckPayload {
     sig_b64: String,
 }
 
-/// Characters that draw nothing, reorder text or stack on what is next to it: every format (Cf)
-/// character of Unicode 15.1 (bidi controls included), line/paragraph separators (Zl, Zp), variation
-/// selectors, fillers, tag characters and the like.
+/// Unicode 15.1: every Cf character, Zl, Zp, variation selectors, fillers and tag characters.
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
@@ -759,14 +717,11 @@ fn is_invisible_format(c: char) -> bool {
     )
 }
 
-/// Every mark (Mn, Mc, Me): at most one may follow each other character.
 fn is_combining(c: char) -> bool {
     static MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{M}$").expect("a valid pattern"));
     MARK.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
-/// A device label as the approval card shows it: no control or invisible characters, no stacks
-/// of combining marks, whitespace collapsed, at most 64 characters.
 fn sanitize_label(raw: &str) -> String {
     let mut clean = String::new();
     let mut marks = 0;
@@ -795,7 +750,6 @@ fn sanitize_label(raw: &str) -> String {
     }
 }
 
-/// The sealed ack for an approved request (base64 `pair_msg` data) and what enrolling needs later.
 fn approval(identity: &PcIdentity, pc_name: &str, pair_id: &str, pending: &PendingPair, role: RemoteRole) -> Result<(String, ApprovedPair)> {
     let room_token = random_token();
     let now = now_ms();
@@ -838,15 +792,11 @@ fn done_proof(approved: &ApprovedPair, pair_id: &str, blob: &str) -> Option<Vec<
     Some(replaces)
 }
 
-/// `{mode:"enrolled", blob}` for `pair_msg`: the blob seals `{"mode":"enrolled"}` under the pair
-/// key, so the relay can't make the browser save a pairing the PC never wrote.
 fn enrolled_msg(pair_key: &[u8; 32], pair_id: &str) -> Result<serde_json::Value> {
     let blob = seal_pair_blob(pair_key, DIR_PC_TO_VIEWER, pair_id, br#"{"mode":"enrolled"}"#)?;
     Ok(serde_json::json!({ "mode": "enrolled", "blob": blob }))
 }
 
-/// The browser re-pairing a PC it was paired with before: the old device's id, and that device
-/// key's signature over this pairing's transcript (`verify_device_binding`), so its row goes.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Replaces {
@@ -868,15 +818,13 @@ fn proven_replacements(replaces: &[Replaces], new_id: &str, transcript: &[u8; 32
     proven
 }
 
-/// The browser accepted the ack: writes the device row, pending until the device's first session
-/// (which also drops the rows it replaces, those whose keys it proved it holds), lets its token in,
-/// tells the browser, and shows the toast.
 fn enroll(app: &AppHandle, pair_id: &str, viewer_id: Uuid, approved: ApprovedPair, replaces: Vec<Replaces>) {
     let s = app.state::<App>();
     let row = approved.row;
     let replaced = proven_replacements(&replaces, &row.id, &approved.transcript, |id| s.db.remote_device(id).ok().flatten().map(|old| old.pubkey));
     let saved = enrolled_msg(&approved.pair_key, pair_id).and_then(|msg| {
         s.db.remote_device_insert(&row, PENDING_DEVICE_MS, &replaced)?;
+        crate::vault::throttle::record(&s.db, crate::model::SecurityEventKind::DeviceApproved, None, Some(&row.label));
         Ok(msg)
     });
     let msg = match saved {
@@ -896,7 +844,6 @@ fn enroll(app: &AppHandle, pair_id: &str, viewer_id: Uuid, approved: ApprovedPai
     emit_changed(app);
 }
 
-/// Spawns the background relay supervisor task for the app's lifetime.
 pub fn spawn(app: AppHandle) {
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     let paused = app.state::<App>().db.setting_value(PAUSED_KEY).ok().flatten().is_some();
@@ -909,9 +856,6 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(supervisor(app, ctrl_rx));
 }
 
-/// Rewrites settings that still name the relay's old address: they load as the default
-/// (`RemoteSettings`), and saving them drops the old address for good. Off the main thread, as
-/// `Db::settings_change` wants.
 fn forget_legacy_relay(s: &App) {
     let _change = s.db.settings_change();
     let stored = s.db.setting_value("settings").ok().flatten().filter(|json| json.contains(crate::model::LEGACY_RELAY_URL));
@@ -951,9 +895,6 @@ fn forget_viewers(app: &AppHandle) {
     }
 }
 
-/// The relay forgets a pairing room, and who joined it, with the connection: a pairing someone
-/// already joined can't finish, so it stops instead of waiting for an Approve that goes nowhere.
-/// One nobody joined is opened again on the next connection.
 fn strand_joined_pairing(app: &AppHandle) {
     let s = app.state::<App>();
     let stranded = s.remote.lock().pairing.as_mut().is_some_and(ActivePairing::strand);
@@ -973,7 +914,6 @@ async fn supervisor(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Control
     let mut backoff = Duration::from_secs(2);
 
     loop {
-        // Drain any stale control signals while disconnected.
         while ctrl_rx.try_recv().is_ok() {}
 
         let (settings, devices_empty, pairing_active, public_net) = {
@@ -1028,13 +968,11 @@ async fn supervisor(app: AppHandle, mut ctrl_rx: mpsc::UnboundedReceiver<Control
 
         let started = Instant::now();
         let ended = run_connection(&app, &relay_url, &identity, &mut ctrl_rx).await;
-        // Every phone is gone with the connection: nothing they held may stay pressed.
         crate::instances::remote_input::release_all();
         forget_viewers(&app);
         strand_joined_pairing(&app);
         match ended {
             Ok(()) => {
-                // Clean reload / disable.
                 backoff = Duration::from_secs(2);
             }
             Err(ConnEnd::Upgrade) => {
@@ -1115,7 +1053,6 @@ fn previews_allowed(app: &AppHandle, role: RemoteRole) -> bool {
     role == RemoteRole::Control || app.state::<App>().db.settings().is_ok_and(|s| s.remote.allow_view_previews)
 }
 
-/// The device's role now, or none once it is revoked or Remote is paused.
 fn current_role(app: &AppHandle, device_id: Uuid) -> Option<RemoteRole> {
     if is_paused(app) {
         return None;
@@ -1127,9 +1064,6 @@ fn rpc_error(req_id: u32, code: &str, error: String) -> RemoteEvent {
     RemoteEvent::RpcResult { req_id, ok: false, data: None, error: Some(error), code: Some(code.to_owned()) }
 }
 
-/// Frames to the relay go through a bounded queue drained by a task of their own, so a relay that
-/// stops reading never blocks the session loop (input, revoke, pause), and a send stuck for
-/// `SEND_TIMEOUT` ends the connection.
 struct Outbound(mpsc::Sender<WsMsg>);
 
 impl Outbound {
@@ -1155,8 +1089,6 @@ impl Outbound {
         let _ = self.0.send(msg).await;
     }
 
-    /// Queues a preview only while fewer than `PREVIEW_BACKLOG` frames wait: previews are dropped
-    /// rather than wait (a newer one comes), and never crowd out an input ack, a revoke or a pong.
     fn offer(&self, msg: WsMsg) -> bool {
         self.0.max_capacity() - self.0.capacity() < PREVIEW_BACKLOG && self.0.try_send(msg).is_ok()
     }
@@ -1170,7 +1102,6 @@ impl Outbound {
     }
 }
 
-/// An event too big for one frame becomes a short error the dashboard shows instead of waiting.
 fn oversized(ev: &RemoteEvent, len: usize) -> Option<RemoteEvent> {
     log::warn!("remote: a {len}-byte event is over the relay's frame cap");
     match ev {
@@ -1227,7 +1158,6 @@ fn device_sessions(sessions: &HashMap<Uuid, ViewerSession>, did: Uuid, vid: Uuid
     sessions.iter().filter(|(v, s)| s.device_id == did && **v != vid).count()
 }
 
-/// One relay connection's viewers and how to reach them.
 struct Link<'a> {
     app: &'a AppHandle,
     identity: &'a PcIdentity,
@@ -1259,7 +1189,6 @@ impl PendingClock {
 }
 
 impl Link<'_> {
-    /// Forgets a session and lets go of the input it holds (only its own).
     fn forget(&mut self, vid: Uuid) {
         if self.sessions.remove(&vid).is_some() {
             crate::instances::remote_input::release_owner(vid);
@@ -1353,7 +1282,6 @@ impl Link<'_> {
             Ok(r) => r,
             Err(_) if !budget.rpcs.take(now) => return,
             Err(e) => {
-                // Answer what we can't parse, so the dashboard shows an error instead of a 15 s timeout.
                 let val = serde_json::from_slice::<serde_json::Value>(&pt[1..]).ok();
                 let op = val
                     .as_ref()
@@ -1421,6 +1349,15 @@ impl Link<'_> {
                 };
                 send_event_to(&self.out, vid, cipher, &ev).await;
             }
+            RemoteCommand::PushSubscribe { endpoint, p256dh, auth, vapid } => {
+                let sub = webpush::PushSub { endpoint, p256dh, auth, vapid };
+                let ev = webpush::subscribe(app, req.req_id, &sess.device_id.to_string(), Some(sub));
+                send_event_to(&self.out, vid, cipher, &ev).await;
+            }
+            RemoteCommand::PushUnsubscribe => {
+                let ev = webpush::subscribe(app, req.req_id, &sess.device_id.to_string(), None);
+                send_event_to(&self.out, vid, cipher, &ev).await;
+            }
             cmd @ (RemoteCommand::InputTouch { .. } | RemoteCommand::InputKey { .. } | RemoteCommand::InputCamera { .. }) => {
                 let ev = dispatch::input(app, vid, sess.device_id, sess.role, req.req_id, cmd);
                 send_event_to(&self.out, vid, cipher, &ev).await;
@@ -1444,7 +1381,6 @@ impl Link<'_> {
         }
     }
 
-    /// Sends the snapshots sessions are waiting for, as far as each device's snapshot budget goes.
     async fn flush_snapshots(&mut self) {
         let now = Instant::now();
         let mut name = None;
@@ -1532,7 +1468,6 @@ impl Link<'_> {
         Ok(())
     }
 
-    /// Handles a control signal; true when the connection should end cleanly.
     async fn on_signal(&mut self, sig: ControlSignal, relay_url: &str) -> bool {
         let app = self.app;
         let pairing_open = || app.state::<App>().remote.lock().pairing.as_ref().is_some_and(pairing_open);
@@ -1563,7 +1498,6 @@ impl Link<'_> {
             }
             ControlSignal::ClosePair { pair_id } => {
                 self.out.text(serde_json::json!({ "t": "pair_close", "pairId": pair_id })).await;
-                // Cancelled or denied with nothing paired: go idle instead of holding the socket.
                 if !pairing_open() && no_devices() {
                     self.out.close().await;
                     return true;
@@ -1578,7 +1512,6 @@ impl Link<'_> {
             ControlSignal::SyncTokens => {
                 self.out.text(serde_json::json!({ "t": "pc_tokens", "allowedTokens": current_token_hashes(app) })).await;
                 let devs = app.state::<App>().db.remote_devices().unwrap_or_default();
-                // A revoked device must lose its live session now, not on its next reconnect.
                 let revoked: Vec<Uuid> = self
                     .sessions
                     .iter()
@@ -1642,6 +1575,7 @@ async fn run_connection(
     identity: &PcIdentity,
     ctrl_rx: &mut mpsc::UnboundedReceiver<ControlSignal>,
 ) -> std::result::Result<(), ConnEnd> {
+    crate::http::note(relay_url, crate::model::Feature::Remote);
     let config = WebSocketConfig::default().max_message_size(Some(MAX_RELAY_MESSAGE)).max_frame_size(Some(MAX_RELAY_MESSAGE));
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(relay_url, Some(config), false));
     tokio::pin!(connect);
@@ -1671,7 +1605,6 @@ async fn run_connection(
     }))
     .await;
 
-    // If a pairing session was already opened locally, register it on the relay now.
     let open_pair = {
         let s = app.state::<App>();
         let g = s.remote.lock();
@@ -1756,7 +1689,6 @@ async fn run_connection(
             }
             _ = ping_tick.tick() => {
                 link.out.send(WsMsg::Text(r#"{"t":"ping"}"#.into())).await;
-                // Sweep expired pairing session.
                 let expired = {
                     let s = app.state::<App>();
                     let mut g = s.remote.lock();
@@ -1772,7 +1704,6 @@ async fn run_connection(
                     }
                     link.out.text(serde_json::json!({"t": "pair_close", "pairId": p.pair_id})).await;
                     emit_changed(app);
-                    // Pairing timed out with nothing paired: drop the socket and go idle.
                     if is_paused(app) || app.state::<App>().db.remote_devices().map(|d| d.is_empty()).unwrap_or(true) {
                         link.out.close().await;
                         return Ok(());
@@ -1850,7 +1781,6 @@ fn due_previews(app: &AppHandle, sessions: &mut HashMap<Uuid, ViewerSession>) ->
             }
             let fps = preview::shared_fps(target.fps, total);
             flow.tried(now, fps);
-            // Same lookup as the desktop's own previews: works for clients whose start time can't be read.
             let pid = app.state::<App>().tracker.window_pid(&target.instance_id);
             work.push((*vid, target.instance_id.clone(), pid, target.max_w, fps, flow.last_seq));
         }
@@ -1863,8 +1793,6 @@ fn encode_previews(jobs: Vec<PreviewJob>) -> Vec<EncodedPreview> {
     jobs.into_iter()
         .filter_map(|(vid, id, pid, max_w, fps, last_seq)| {
             let (seq, age_ms, status, jpeg) = batch.grab(pid, max_w, fps, last_seq);
-            // No new picture: a live one is just unchanged, anything else still tells the viewer why
-            // (minimized, no window, or capture not possible on this PC).
             let jpeg = match jpeg {
                 Some(j) if j.len() > preview::MAX_JPEG => return None,
                 Some(j) => j,
@@ -1991,8 +1919,6 @@ fn handle_pair_join(app: &AppHandle, pair_id: &str, viewer_id: Uuid, data_b64: &
     emit_changed(app);
 }
 
-/// The joiner's relay socket closed before pairing finished: nothing gets enrolled, and the user
-/// hears why the request went away.
 fn handle_pair_left(app: &AppHandle, pair_id: &str, viewer_id: Uuid) {
     let s = app.state::<App>();
     let ended = {

@@ -1,9 +1,3 @@
-//! "Export cookies": every chosen account's cookie as `username:cookie` lines in a plain-text file
-//! in `<data dir>\exports`, selected in Explorer. Anyone with the file can sign into those
-//! accounts, so it goes after `DELETE_AFTER`, when RoALT quits (`exit_cleanup`), at the next start
-//! if RoALT was killed or crashed, or when the user says. Only files RoALT wrote are ever deleted;
-//! neither cookies nor names reach the log.
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -17,16 +11,13 @@ pub const DELETE_AFTER: Duration = Duration::from_secs(10 * 60);
 const DIR: &str = "exports";
 const PREFIX: &str = "RoALT-cookies-";
 
-/// The files this run wrote and hasn't deleted yet, newest last.
 static EXPORTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn exports() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
     EXPORTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `username:cookie` lines, CRLF-ended, for the accounts whose cookie could be read (pure).
-/// Sized once so no growth leaves a copy of a cookie in a freed buffer (Zeroizing scrubs only the
-/// live allocation). `name:cookie\r\n` is `name.len() + cookie.len() + 3`.
+/// Sized once: Zeroizing scrubs only the live allocation, so a regrow would leave cookie copies behind.
 pub fn lines(accounts: &[(String, Secret)]) -> Zeroizing<String> {
     let total = accounts.iter().map(|(n, c)| n.len() + c.expose().len() + 3).sum();
     let mut out = Zeroizing::new(String::with_capacity(total));
@@ -39,36 +30,33 @@ pub fn lines(accounts: &[(String, Secret)]) -> Zeroizing<String> {
     out
 }
 
-/// `RoALT-cookies-YYYYMMDD-HHMMSS.txt`, in local time (pure).
 fn file_name(t: (u16, u16, u16, u16, u16, u16)) -> String {
-    let (y, mo, d, h, mi, s) = t;
-    format!("{PREFIX}{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.txt")
+    format!("{PREFIX}{}.txt", stamp(t))
 }
 
-fn local_now() -> (u16, u16, u16, u16, u16, u16) {
+pub(crate) fn stamp((y, mo, d, h, mi, s): (u16, u16, u16, u16, u16, u16)) -> String {
+    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+pub(crate) fn local_now() -> (u16, u16, u16, u16, u16, u16) {
     // SAFETY: GetLocalTime only fills the SYSTEMTIME it returns.
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     (t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-/// An export file RoALT names: `RoALT-cookies-*.txt`, or a `.txt.tmp` left by a write that crashed
-/// before the atomic rename (`vault::backup::write_atomic`) (pure).
 fn is_export(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with(PREFIX) && (n.ends_with(".txt") || n.ends_with(".txt.tmp")))
 }
 
-/// Writes `text` to a new export file and remembers it; returns its path.
 pub fn write(data_dir: &Path, text: &str) -> Result<PathBuf> {
     let dir = data_dir.join(DIR);
-    // For this Windows user only: a data folder moved elsewhere may let others read what it holds.
     if !dir.is_dir() {
         std::fs::create_dir_all(&dir)?;
         crate::restrict_to_user(&dir);
     }
     let mut path = dir.join(file_name(local_now()));
-    // Two exports within a second: the second gets its own file.
     for n in 2.. {
         if !path.exists() {
             break;
@@ -80,7 +68,6 @@ pub fn write(data_dir: &Path, text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Deletes `path` if this run wrote it and it's still there.
 pub fn forget(path: &Path) {
     let mut list = exports();
     if let Some(i) = list.iter().position(|p| p == path) {
@@ -88,14 +75,12 @@ pub fn forget(path: &Path) {
     }
 }
 
-/// Deletes every file this run wrote; how many there were.
 pub fn delete_all() -> usize {
     let list = std::mem::take(&mut *exports());
     list.iter().for_each(|p| remove(p));
     list.len()
 }
 
-/// The newest file this run wrote that is still there.
 pub fn newest() -> Option<PathBuf> {
     exports().iter().rev().find(|p| p.is_file()).cloned()
 }
@@ -108,7 +93,6 @@ fn remove(path: &Path) {
     }
 }
 
-/// At start: the export files a closed RoALT left behind, nothing else in the folder.
 pub fn sweep(data_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(data_dir.join(DIR)) else { return };
     for p in entries.filter_map(|e| Some(e.ok()?.path())) {
@@ -118,7 +102,6 @@ pub fn sweep(data_dir: &Path) {
     }
 }
 
-/// Refused when no account had a cookie to export.
 pub fn none_to_export() -> AppError {
     AppError::Invalid(tr!("None of these accounts has a cookie to export."))
 }
@@ -140,7 +123,6 @@ mod tests {
         let d = std::env::temp_dir().join(format!("roalt-export-{}", uuid::Uuid::new_v4()));
         let dir = d.join(DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        // A `.txt.tmp` left by a crashed write is swept too; other files are left alone.
         let (ours, tmp, other, note) = (
             dir.join("RoALT-cookies-20261104-090507.txt"),
             dir.join("RoALT-cookies-20261104-090508.txt.tmp"),

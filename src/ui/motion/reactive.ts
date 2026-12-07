@@ -1,22 +1,22 @@
-// The UI's reactive surfaces, wired once for the whole document (styles/motion.css draws them):
-// - a press leaves ink where it landed on buttons, island tiles and chips;
-// - a chip's fill blooms from the press point (--px/--py);
-// - primary buttons lean toward the pointer (--lx/--ly);
-// - a switch or checkbox that was pressed gets data-moved, so its stretch or jelly plays (not on load);
-// - client cards light up under the pointer (--mx/--my);
-// - the last press sets --vt-x/--vt-y on <html>: where the next page pours in from.
-// All of it stands down under reduced motion (the CSS checks html[data-rm]; here, `calm()`).
 import { prefersReducedMotion } from "./reduced";
 
 const INK = ".btn, .chip, .island-item, .island-child, .seg, .menu-item";
 const LEAN = ".btn-primary, .btn-play";
-/** How far a primary button leans, in px, at its edges. */
 const LEAN_X = 5;
 const LEAN_Y = 3;
 
 let installed = false;
+let press: { x: number; y: number } | null = null;
+let poured: { x: number; y: number } | null = null;
 
-/** Where `e` is inside `el`, in the element's own pixels (the window may be zoomed). */
+export function pourFromLastPress() {
+  if (!press || press === poured) return;
+  poured = press;
+  const root = document.documentElement;
+  root.style.setProperty("--vt-x", `${press.x}px`);
+  root.style.setProperty("--vt-y", `${press.y}px`);
+}
+
 function local(el: HTMLElement, e: PointerEvent) {
   const r = el.getBoundingClientRect();
   const s = el.offsetWidth ? r.width / el.offsetWidth : 1;
@@ -38,21 +38,18 @@ function ink(el: HTMLElement, e: PointerEvent) {
   drop.style.top = `${p.y}px`;
   box.append(drop);
   drop.addEventListener("animationend", () => drop.remove(), { once: true });
-  // Under Off nothing animates, so nothing would ever end it.
   setTimeout(() => drop.remove(), 900);
 }
 
 export function installReactive() {
   if (installed) return;
   installed = true;
-  const root = document.documentElement;
 
   document.addEventListener(
     "pointerdown",
     (e) => {
       if (!(e.target instanceof Element) || e.button !== 0) return;
-      root.style.setProperty("--vt-x", `${e.clientX}px`);
-      root.style.setProperty("--vt-y", `${e.clientY}px`);
+      press = { x: e.clientX, y: e.clientY };
       if (prefersReducedMotion()) return;
       const chip = e.target.closest<HTMLElement>(".chip");
       if (chip) {
@@ -66,7 +63,6 @@ export function installReactive() {
     true,
   );
 
-  // Marked on the press, not on load: their stretch and jelly play only for a real change.
   document.addEventListener(
     "click",
     (e) => {
@@ -106,7 +102,6 @@ export function installReactive() {
       const card = e.target.closest<HTMLElement>(".home-card");
       if (card && !prefersReducedMotion()) {
         const p = local(card, e);
-        // From the centre, where the light sits until the pointer moves.
         card.style.setProperty("--mx", `${p.x - p.w / 2}px`);
         card.style.setProperty("--my", `${p.y - p.h / 2}px`);
       }

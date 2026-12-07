@@ -9,12 +9,9 @@ import { useRow } from "./rowError";
 
 const WIDTH = { sm: "w-32", md: "w-48", lg: "w-64" } as const;
 
-/** The control an entry declares, bound to its field. It saves quietly; a refusal or a bad number
- * shows at its row. Custom, action and link entries draw nothing here: their view does. */
 export function AutoControl() {
   const { entry: e, ctx, write, setError, describedBy } = useRow();
   const c = e.control;
-  // Before reading the field: theirs may not be a Settings one ("vault.mode").
   if (c.kind === "custom" || c.kind === "action" || c.kind === "link") return null;
   const f = (typeof e.field === "string" ? e.field : e.field?.[0]) as Field;
   const label = t(e.label);
@@ -55,7 +52,6 @@ export function AutoControl() {
     case "offOrValue":
       return <OffOrNumberField label={label} value={value as number} range={c} unit={say(c.unit)} short={say(c.short)} onCommit={(n) => void put(n)} describedBy={describedBy} />;
     case "text":
-      // A refused save rejects, so the field puts the saved text back.
       return <TextField label={label} value={value as string} placeholder={t(c.placeholder)} className={WIDTH[c.size]} describedBy={describedBy} onCommit={(v) => put(v).then((s) => s ?? Promise.reject())} />;
     case "hotkey":
       return <HotkeyField label={label} value={value as string} describedBy={describedBy} onCommit={(v) => put(v).then((s) => s ?? Promise.reject())} />;

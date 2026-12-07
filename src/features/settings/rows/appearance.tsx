@@ -21,7 +21,6 @@ import { playSound, previewSound, setSoundPreferences, useSoundPreferences } fro
 import { useRow } from "../kit/rowError";
 import { SettingRow } from "../kit/SettingRow";
 
-/** The presets after Monochrome (""): the fill and its name. Any other colour comes from the picker. */
 export const ACCENTS: [string, Key][] = [
   ["#c6f432", "settings.accent.lime"],
   ["#ff4fd8", "settings.accent.neon"],
@@ -35,8 +34,6 @@ export const ACCENTS: [string, Key][] = [
 ];
 const IMAGES = ["png", "jpg", "jpeg", "webp", "gif"];
 
-/** Monochrome (white on dark, ink on light), the presets, and any colour. The ring that marks the
- * pick travels to the new one. */
 function AccentPicker() {
   const { ctx, write } = useRow();
   const ring = useId();
@@ -44,15 +41,12 @@ function AccentPicker() {
   const custom = !!value && !ACCENTS.some(([v]) => v === value);
   const pick = (accent: string) => accent !== value && void write({ accent });
   const mark = (on: boolean) => on && <motion.span layoutId={lid("accent", ring)} className="set-ring" transition={SPRING.snappy} />;
-  // One Tab stop, on the pick; the arrows go between them.
   const stop = (on: boolean) => (on ? 0 : -1);
   return (
     <div
       role="group"
       aria-label={t("settings.accentColour")}
       className="set-swatches"
-      // rovingKeys leaves inputs to their own arrows; the colour input has none, so it is handed
-      // the group as its target and the arrows leave it too.
       onKeyDown={(e) => rovingKeys(e.target instanceof HTMLInputElement ? Object.create(e, { target: { value: e.currentTarget } }) : e, ".swatch:is(button), .set-custom input")}
     >
       <button type="button" className="swatch set-mono" tabIndex={stop(!value)} aria-pressed={!value} aria-label={t("settings.accent.mono")} data-tip={t("settings.accent.mono")} onClick={() => pick("")}>
@@ -82,7 +76,6 @@ export function AccentRow() {
   );
 }
 
-/** Dark, Light, System or the user's own colours. Custom with none yet starts on what shows. */
 function ThemePicker() {
   const { ctx, write } = useRow();
   const s = ctx.s;
@@ -115,10 +108,8 @@ export function ThemeRow() {
   );
 }
 
-/** Colours the user made (not one of the built-in themes as it came): worth asking before they go. */
 const ownLook = (s: Settings) => s.theme === "custom" && Object.keys(s.look.colors).length > 0 && !builtinOf(s.look);
 
-/** Replacing the user's own colours asks first; anything else just applies. Render `dialog`. */
 function useReplace() {
   const { ctx } = useRow();
   const [pending, setPending] = useState<(() => void) | null>(null);
@@ -140,7 +131,6 @@ function useReplace() {
   return { replace, dialog };
 }
 
-/** A theme's colours, accent and corners, switched to Custom. */
 const patchOf = (x: { look: Look; accent: string; corners: number }) => ({ theme: "custom" as const, look: x.look, accent: x.accent, corners: x.corners });
 
 function ThemeChips() {
@@ -173,7 +163,6 @@ export function ThemesRow() {
   );
 }
 
-/** One part's colour: its swatch (the system picker), its name, and a reset once it was picked. */
 function PartSwatch({ id, value, picked, onPick, onReset }: {
   id: Part;
   value: string;
@@ -194,28 +183,22 @@ function PartSwatch({ id, value, picked, onPick, onReset }: {
   );
 }
 
-/** How long the picker must rest before its colour is saved. */
 const SAVE_AFTER_MS = 300;
 
-/** The parts in plain words, the rest behind Advanced, what the look is built on, and Reset all. */
 function LookEditor() {
   const { ctx, write } = useRow();
   const qc = useQueryClient();
   const look = ctx.s.look;
   const shown = lookTokens(look).colors;
-  // A pick still waiting for the picker to rest. Not cleared on unmount: leaving Settings mid-drag still saves it.
   const pending = useRef(0);
   const save = (next: Look) => {
     clearTimeout(pending.current);
     void write({ look: next });
   };
-  // The screen follows the picker at once (the cached settings, as a save would show them); the save
-  // waits for it to rest. A refused save puts the cache back (useSetSettings).
   const pick = (id: Part, c: string) => {
     const colour = c.toLowerCase();
     const without = { ...look.colors };
     delete without[id];
-    // The colour it shows unpicked is no pick: a cancelled picker puts that one back.
     const colors = lookTokens({ ...look, colors: without }).colors[id] === colour ? without : { ...without, [id]: colour };
     const next = { ...look, colors };
     qc.setQueryData<Settings>(qk.settings, (s) => (s ? { ...s, look: next } : s));
@@ -256,7 +239,6 @@ export function LookRow() {
   return <SettingRow id="look" below={<LookEditor />} />;
 }
 
-/** The theme as a code to copy, and someone else's to paste. */
 const THEME_CODE = "RoALT-THEME:";
 function LookShare() {
   const { ctx, write, setResult, fail } = useRow();
@@ -296,7 +278,6 @@ function PasteTheme({ open, onClose, onTheme }: { open: boolean; onClose: () => 
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [wasOpen, setWasOpen] = useState(open);
-  // Closed, it forgets what was pasted.
   if (wasOpen !== open) {
     setWasOpen(open);
     if (!open) {
@@ -346,12 +327,9 @@ function PasteTheme({ open, onClose, onTheme }: { open: boolean; onClose: () => 
   );
 }
 
-/** Choose a picture, or with one set: its thumbnail, Change… and Remove. How much the theme covers it
- * is the sub-row under this one (the registry's backgroundDim). */
 function BackgroundControls() {
   const row = useRow();
   const qc = useQueryClient();
-  // The thumbnail is the theme's own URL: no second copy of the picture.
   const url = useBackgroundUrl();
   const [busy, setBusy] = useState(false);
   const has = row.ctx.background;
@@ -366,10 +344,9 @@ function BackgroundControls() {
     const path = await openFile({ multiple: false, directory: false, filters: [{ name: t("settings.images"), extensions: IMAGES }], title: t("settings.backgroundDialog") }).catch(row.fail);
     if (path) run(api.backgroundSet(path));
   }
-  // The main button stays the same element as its words change, so it keeps the focus.
   return (
     <Morph innerClassName="gap-2">
-      {has && url && <img src={url} alt="" className="set-thumb enter" />}
+      {has && url && <img src={url} alt="" loading="lazy" className="set-thumb enter" />}
       <Button size="md" busy={busy} onClick={() => !busy && void pick()}>
         <Swap k={has ? "change" : "choose"}>{has ? t("settings.change") : t("settings.choose")}</Swap>
       </Button>
@@ -395,8 +372,6 @@ function SoundSwitch({ on }: { on: boolean }) {
   return <Switch label={t("settings.soundEffects")} checked={on} onChange={(enabled) => setSoundPreferences({ enabled })} describedBy={describedBy} />;
 }
 
-/** This PC's own choice (not a Settings field, kept across restarts): liquid motion (the default),
- * reduced to fades, or none. It applies at once; the hint follows it. */
 export function MotionRow() {
   const pref = useMotionPreference();
   return (
@@ -415,7 +390,6 @@ export function MotionRow() {
   );
 }
 
-/** This PC's own choice (not a Settings field): on or off, and while on, the volume with a sample. */
 export function SoundRow() {
   const sound = useSoundPreferences();
   const id = useId();

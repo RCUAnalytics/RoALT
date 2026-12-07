@@ -2,11 +2,4 @@
 import type { Profile } from "./Profile";
 import type { SuggestionId } from "./SuggestionId";
 
-/**
- * One thing to turn on, as the profile fragment that does it.
- */
-export type Suggestion = { id: SuggestionId, 
-/**
- * The numbers its reason needs (see `suggest`).
- */
-params: { [key in string]: number }, profile: Profile, };
+export type Suggestion = { id: SuggestionId, params: { [key in string]: number }, profile: Profile, };

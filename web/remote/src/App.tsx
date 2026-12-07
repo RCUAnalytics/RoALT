@@ -4,6 +4,7 @@ import { LaunchView } from "./components/LaunchView";
 import { MonitorView } from "./components/MonitorView";
 import { PairView } from "./components/PairView";
 import { PcBoundary } from "./components/PcBoundary";
+import { alertPcs, alertsBlockerHere, clearInbox, disableAlerts, enableAlerts, readInbox, resyncAlerts, type InboxItem } from "./push";
 import { confirmPairedPc, fallBackStalePairings, loadPairedPcs, removePairedPc, upsertPairedPc, type PairedPc } from "./storage";
 import { RemoteManager, type PcRuntime, type RelayIssue } from "./transport";
 import { nameKey } from "./validate";
@@ -37,8 +38,13 @@ export function App() {
   const [runtimes, setRuntimes] = useState<Record<string, PcRuntime>>({});
   const [toastMsg, setToastMsg] = useState<{ text: string; err: boolean } | null>(null);
   const [upgradeRequired, setUpgradeRequired] = useState(false);
+  const [alertsOn, setAlertsOn] = useState<string[]>([]);
+  const [alertBusy, setAlertBusy] = useState(false);
+  const [inbox, setInbox] = useState<InboxItem[]>([]);
+  const [inboxOpen, setInboxOpen] = useState(false);
   const managerRef = useRef<RemoteManager | null>(null);
   const confirming = useRef(new Set<string>());
+  const alertsSynced = useRef(new Set<string>());
 
   const showToast = (text: string, err = false) => {
     setToastMsg({ text, err });
@@ -52,7 +58,13 @@ export function App() {
       if (!alive) return;
       setLoaded(true);
       setPcs(savedPcs);
-      if (savedPcs.length > 0) setSelectedPcId(savedPcs[0].pcId);
+      const params = new URLSearchParams(window.location.search);
+      const wanted = savedPcs.find((p) => p.pcId === params.get("pc"));
+      if (params.has("pc")) {
+        params.delete("pc");
+        window.history.replaceState(null, "", window.location.pathname + (params.size ? `?${params}` : ""));
+      }
+      if (savedPcs.length > 0) setSelectedPcId((wanted ?? savedPcs[0]).pcId);
       const mgr = new RemoteManager();
       managerRef.current = mgr;
       let shownIssue: RelayIssue | null = null;
@@ -74,6 +86,52 @@ export function App() {
       managerRef.current?.destroy();
     };
   }, [loadTry]);
+
+  const pcsRef = useRef(pcs);
+  pcsRef.current = pcs;
+
+  useEffect(() => {
+    const refreshInbox = () => void readInbox().then(setInbox, () => {});
+    refreshInbox();
+    void alertPcs().then(setAlertsOn, () => {});
+    const onMessage = (e: MessageEvent) => {
+      if (e.data?.type === "inbox") refreshInbox();
+      if (e.data?.type === "openPc" && typeof e.data.pc === "string") {
+        setSelectedPcId((cur) => (pcsRef.current.some((p) => p.pcId === e.data.pc) ? e.data.pc : cur));
+        refreshInbox();
+      }
+    };
+    navigator.serviceWorker?.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker?.removeEventListener("message", onMessage);
+  }, []);
+
+  const toggleAlerts = async (pcId: string, on: boolean) => {
+    const mgr = managerRef.current;
+    if (!mgr) return;
+    setAlertBusy(true);
+    try {
+      setAlertsOn(on ? await enableAlerts(mgr, pcId) : await disableAlerts(mgr, pcId));
+      showToast(on ? "Alerts on for this device" : "Alerts off for this device");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setAlertBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    const mgr = managerRef.current;
+    if (!mgr) return;
+    const online = new Set<string>();
+    for (const pcId of alertsOn) {
+      const rt = runtimes[pcId];
+      if (rt?.status !== "online") continue;
+      const key = `${pcId}/${rt.pc.deviceId}`;
+      online.add(key);
+      if (!alertsSynced.current.has(key)) void resyncAlerts(mgr, pcId).then(setAlertsOn, () => {});
+    }
+    alertsSynced.current = online;
+  }, [alertsOn, runtimes]);
 
   useEffect(() => {
     for (const pc of pcs) {
@@ -118,6 +176,12 @@ export function App() {
   };
 
   const handleForgetPc = async (pcId: string) => {
+    if (alertsOn.includes(pcId)) {
+      const mgr = runtimes[pcId]?.status === "online" ? managerRef.current : null;
+      await disableAlerts(mgr, pcId)
+        .catch(() => disableAlerts(null, pcId))
+        .then(setAlertsOn, () => {});
+    }
     const next = await removePairedPc(pcId);
     setPcs(next);
     managerRef.current?.setPcs(next);
@@ -190,7 +254,6 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[#0b0d10] pb-20 sm:pb-8">
-      {/* Top Header + Multi-PC Switcher */}
       <header className="sticky top-0 z-30 border-b border-white/10 bg-[#0b0d10]/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
@@ -205,7 +268,6 @@ export function App() {
             </div>
           </div>
 
-          {/* Multi-PC Pills */}
           <div className="flex flex-wrap items-center gap-1.5">
             {pcs.map((pc) => {
               const rt = runtimes[pc.pcId];
@@ -250,6 +312,16 @@ export function App() {
             })}
             <button
               type="button"
+              onClick={() => {
+                setInboxOpen(true);
+                void readInbox().then(setInbox, () => {});
+              }}
+              className="rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/10"
+            >
+              Inbox{inbox.length > 0 && <span className="ml-1 font-mono text-[10px] text-lime-300">{inbox.length}</span>}
+            </button>
+            <button
+              type="button"
               onClick={() => setPairingMode(true)}
               className="rounded-full border border-dashed border-white/20 px-3 py-1.5 text-xs text-zinc-300 hover:border-lime-400/50 hover:text-white"
             >
@@ -258,7 +330,6 @@ export function App() {
           </div>
         </div>
 
-        {/* Desktop navigation tabs */}
         {activeRt?.status === "online" && activeRt.snapshot && (
           <div className="mx-auto hidden max-w-6xl items-center justify-between border-t border-white/5 px-4 sm:flex">
             <div className="flex gap-1 py-1.5">
@@ -297,7 +368,6 @@ export function App() {
         )}
       </header>
 
-      {/* Main content */}
       <main className="mx-auto max-w-6xl px-4 py-4">
         {upgradeRequired && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-2.5 text-xs text-amber-200">
@@ -402,6 +472,7 @@ export function App() {
                   — monitoring and closing clients still work, but launching or rejoining requires unlocking RoALT on the PC.
                 </div>
               )}
+              <AlertsRow on={alertsOn.includes(activeRt.pc.pcId)} busy={alertBusy} onChange={(on) => void toggleAlerts(activeRt.pc.pcId, on)} />
               {activeRt.snapshot.role === "readonly" && (
                 <div className="rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-xs text-zinc-300">
                   This device is paired as <strong>View only</strong>. Change permissions in RoALT Settings → Remote to enable remote actions.
@@ -423,7 +494,6 @@ export function App() {
         )}
       </main>
 
-      {/* Mobile bottom tab bar */}
       {activeRt?.status === "online" && activeRt.snapshot && (
         <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-3 border-t border-white/10 bg-[#0b0d10]/95 backdrop-blur-md sm:hidden">
           {(["clients", "launch", "monitor"] as Tab[]).map((t) => (
@@ -439,7 +509,19 @@ export function App() {
         </nav>
       )}
 
-      {/* Toast */}
+      {inboxOpen && (
+        <InboxSheet
+          items={inbox}
+          pcs={pcs}
+          onPick={(pc) => {
+            if (pcs.some((p) => p.pcId === pc)) setSelectedPcId(pc);
+            setInboxOpen(false);
+          }}
+          onClear={() => void clearInbox().then(() => setInbox([]), () => {})}
+          onClose={() => setInboxOpen(false)}
+        />
+      )}
+
       {toastMsg && (
         <div
           className={`fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl border px-4 py-2.5 text-xs font-medium shadow-xl sm:bottom-6 ${
@@ -451,6 +533,67 @@ export function App() {
           {toastMsg.text}
         </div>
       )}
+    </div>
+  );
+}
+
+function AlertsRow({ on, busy, onChange }: { on: boolean; busy: boolean; onChange: (on: boolean) => void }) {
+  const blocker = alertsBlockerHere();
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-xs text-zinc-300">
+      <span>{blocker ?? "Alerts on this device"}</span>
+      {!blocker && (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Alerts on this device"
+          disabled={busy}
+          onClick={() => onChange(!on)}
+          className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-50 ${on ? "bg-lime-400" : "bg-white/15"}`}
+        >
+          <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-zinc-950 transition-all ${on ? "left-[18px]" : "left-0.5"}`} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function InboxSheet({ items, pcs, onPick, onClear, onClose }: { items: InboxItem[]; pcs: PairedPc[]; onPick: (pc: string) => void; onClear: () => void; onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/60 sm:items-center" onClick={onClose}>
+      <div role="dialog" aria-label="Inbox" className="glass-card max-h-[80vh] w-full max-w-md overflow-y-auto rounded-t-2xl p-4 sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-3 flex items-center justify-between">
+          <div className="text-sm font-semibold text-white">Inbox</div>
+          <div className="flex gap-3 text-xs">
+            {items.length > 0 && (
+              <button type="button" onClick={onClear} className="text-zinc-400 hover:text-red-300">
+                Clear
+              </button>
+            )}
+            <button type="button" onClick={onClose} className="text-zinc-400 hover:text-white">
+              Close
+            </button>
+          </div>
+        </div>
+        {items.length === 0 ? (
+          <p className="py-6 text-center text-xs text-zinc-500">No alerts yet. Turn on alerts for a PC to get them here.</p>
+        ) : (
+          <ul className="space-y-1.5">
+            {items.map((it, i) => (
+              <li key={`${it.at}-${i}`}>
+                <button type="button" onClick={() => onPick(it.pc)} className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-left hover:bg-white/10">
+                  <div className="flex justify-between gap-2 text-[11px] text-zinc-400">
+                    <bdi className="truncate">{pcs.find((p) => p.pcId === it.pc)?.pcName ?? it.title}</bdi>
+                    <span className="shrink-0">{new Date(it.at).toLocaleString()}</span>
+                  </div>
+                  <div className="mt-0.5 break-words text-xs text-zinc-100">{it.body}</div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   );
 }

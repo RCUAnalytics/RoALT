@@ -1,11 +1,3 @@
-//! The global keys besides the panic key (`commands`): show or hide RoALT, tile and
-//! minimize the clients (`settings.*_hotkey`), and one per favourite (`FavouriteOptions::hotkey`).
-//! Each does what its tray menu item does (`tray::on_menu`), so a key is kept with that item's id.
-//! All unset by default: a global key is taken from every other app.
-//!
-//! A key that can't be had (another app holds it, or it is also RoALT's panic key) is off
-//! and the others still work. A change that sets such a key is refused (`try_change`).
-
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
@@ -16,25 +8,18 @@ use crate::commands::parse_hotkey;
 use crate::error::{AppError, Result};
 use crate::model::Settings;
 
-/// The keys registered now, each with the tray menu id it runs. Never held while Windows is asked:
-/// that waits for the main thread, where the shortcut handler reads this (`id_of`).
+// Never held while Windows is asked: that waits for the main thread, where the shortcut handler reads this.
 static KEYS: Mutex<Vec<(Shortcut, String)>> = Mutex::new(Vec::new());
-/// One change at a time (`set`).
 static CHANGING: Mutex<()> = Mutex::new(());
 
-/// A key that is off: as written, as Windows reads it (if it does), and why.
 type Off = (String, Option<Shortcut>, AppError);
 
-/// What `key` runs, if it is one of these.
 pub fn id_of(key: &Shortcut) -> Option<String> {
     KEYS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| k == key).map(|(_, id)| id.clone())
 }
 
-/// The keys `v` and the favourites ask for, as (key, tray menu id); unset ones left out. `fav`: a
-/// favourite's key as it is about to be saved, in place of its stored one (no id: a new favourite,
-/// whose key runs nothing until `sync` gives it its id).
 fn wanted(s: &App, v: &Settings, fav: Option<(Option<i64>, &str)>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = [(&v.toggle_hotkey, "toggle"), (&v.tile_hotkey, "tile"), (&v.minimize_hotkey, "minimize-all")]
+    let mut out: Vec<(String, String)> = [(&v.toggle_hotkey, "toggle"), (&v.tile_hotkey, "tile"), (&v.minimize_hotkey, "minimize-all"), (&v.next_client_hotkey, "client-next"), (&v.prev_client_hotkey, "client-prev")]
         .into_iter()
         .map(|(k, id)| (k.trim().to_owned(), id.to_owned()))
         .collect();
@@ -52,13 +37,10 @@ fn wanted(s: &App, v: &Settings, fav: Option<(Option<i64>, &str)>) -> Vec<(Strin
     out
 }
 
-/// The panic key of `v`: never given to anything here.
 fn reserved(v: &Settings) -> Vec<Shortcut> {
     parse_hotkey(v.panic_hotkey.trim()).ok().into_iter().collect()
 }
 
-/// Registers what the stored settings and favourites ask for, as far as it goes. Returns why each
-/// key that is off is off (already logged).
 pub fn sync(app: &AppHandle) -> Vec<AppError> {
     let s = app.state::<App>();
     let v = match s.db.settings() {
@@ -77,10 +59,6 @@ pub fn sync(app: &AppHandle) -> Vec<AppError> {
         .collect()
 }
 
-/// Tries a change before it is saved: `v` in place of the stored settings, or `fav` in place of a
-/// favourite's stored key. `changed`: the keys this change sets. If one of them can't be had, the
-/// keys go back to the stored ones and that is the error; a key that was off before stays off and
-/// is only logged.
 pub fn try_change(app: &AppHandle, v: Option<&Settings>, fav: Option<(Option<i64>, &str)>, changed: &[&str]) -> Result<()> {
     let s = app.state::<App>();
     let stored;
@@ -109,9 +87,6 @@ pub fn try_change(app: &AppHandle, v: Option<&Settings>, fav: Option<(Option<i64
     }
 }
 
-/// Makes `keys` the registered ones, as far as it goes, and returns the ones that are off: not a
-/// key combination, asked for twice (the first asker keeps it), one of `reserved`, or refused by
-/// Windows (another app holds it). A key that stays is never let go of in between.
 fn set(app: &AppHandle, keys: &[(String, String)], reserved: &[Shortcut]) -> Vec<Off> {
     let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     let mut off: Vec<Off> = Vec::new();

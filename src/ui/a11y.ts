@@ -2,8 +2,6 @@ import { createElement, useSyncExternalStore, type KeyboardEvent } from "react";
 import { isRtl } from "../i18n";
 import { signal } from "./signal";
 
-// Screen-reader announcements from anywhere (a batch finished, a reorder): one polite and one
-// assertive live region, rendered once by <Announcer/>.
 let polite = "";
 let assertive = "";
 let tick = 0;
@@ -28,16 +26,11 @@ export function Announcer() {
   );
 }
 
-/** What can take the keyboard focus. */
 export const FOCUSABLE = ":is(button, input, select, textarea, a[href], [tabindex]:not([tabindex='-1'])):not(:disabled)";
 
-/** Whether a dialog or a popover (not a passive one, the tooltip) is open: shortcuts wait then. */
 export const overlayOpen = () => !!document.querySelector("dialog[open], [popover]:popover-open:not([data-passive])");
 
-/** Arrow keys (and Home, End) move focus between `selector` items inside the handler's element;
- * horizontal follows the reading direction. Returns true when it handled the key. */
 export function rovingKeys(e: KeyboardEvent<HTMLElement>, selector: string, orientation: "horizontal" | "vertical" = "horizontal") {
-  // Arrows in a text field (a toolbar's search) move its caret, not the focus.
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return false;
   const items = [...e.currentTarget.querySelectorAll<HTMLElement>(selector)].filter((el) => !el.matches(":disabled"));
   const at = items.indexOf(document.activeElement as HTMLElement);

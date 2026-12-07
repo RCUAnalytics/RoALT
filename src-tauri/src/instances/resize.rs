@@ -1,47 +1,35 @@
-//! Resizing a client freely, past Roblox's minimum size. The client holds its window to a minimum
-//! (`WM_GETMINMAXINFO`), and Windows' own sizing loop keeps to it whatever the window's style (see
-//! the ignored tests in `window`), so that loop must not start: a low-level mouse hook, in RoALT's
-//! process, takes a press on a client's edge (`on_mouse`) and RoALT sizes the window from there
-//! (`run_drag`). Nothing goes into the client, and no other window is touched. A small window's
-//! title bar goes the same way, since Windows' move loop would throw it up to the minimum too.
-//!
-//! What's left of Windows' own loops (keyboard moves, or no hook) `on_event` looks after.
-
+// Roblox holds its window to a minimum size (`WM_GETMINMAXINFO`), and Windows' own sizing and move loops keep
+// to it whatever the style, so those loops must not start: a low-level mouse hook takes the press instead.
 
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GA_ROOT, GetAncestor, SW_MAXIMIZE, ShowWindowAsync, MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetWindowsHookExW, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WindowFromPoint,
     DispatchMessageW, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GetCursorPos, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsZoomed, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, UnhookWindowsHookEx, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 
 use super::window;
 
-/// The pids of RoALT's clients: no other window is touched.
 static CLIENTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-/// A drag: its window, where it was, where the pointer took hold, and its style if that was changed
-/// for the drag.
 type Drag = (isize, RECT, POINT, Option<isize>);
-/// The drag under way.
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
 
-/// How far from an edge a grab counts as that edge's; a window's sizing border is well inside it.
 const GRAB: i32 = 16;
-/// Differences this small are the drag having worked by itself.
 const SETTLED: i32 = 2;
 const SMALLEST: i32 = 32;
-/// Windows `free_resize` took past their minimum: a move that makes these bigger undoes that.
 static SMALL: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 pub fn mark_small(hwnd: HWND) {
     let mut s = SMALL.lock().unwrap_or_else(|e| e.into_inner());
-    // Windows gives a closed window's handle out again: a new client must not count as small.
+    // Windows gives a closed window's handle out again.
     // SAFETY: only asks whether each handle is still a window.
     s.retain(|&h| unsafe { IsWindow(Some(HWND(h as _))) }.as_bool());
     if !s.contains(&(hwnd.0 as isize)) {
@@ -49,27 +37,22 @@ pub fn mark_small(hwnd: HWND) {
     }
 }
 
-/// Where a window of `from`'s size goes when dragged by the title bar: with the pointer (pure).
 fn moved(from: RECT, grab: POINT, to: POINT) -> RECT {
     let (dx, dy) = (to.x - grab.x, to.y - grab.y);
     RECT { left: from.left + dx, top: from.top + dy, right: from.right + dx, bottom: from.bottom + dy }
 }
 
-/// An edge drag RoALT is running.
 struct EdgeDrag {
     hwnd: isize,
     from: RECT,
     grab: POINT,
     edges: Edges,
-    /// By the title bar: same size, new place.
     moving: bool,
     at: POINT,
     released: bool,
 }
-/// The last press on a small window's title bar, to see a double click.
 static LAST_TITLE: Mutex<Option<(isize, std::time::Instant)>> = Mutex::new(None);
 const NO_EDGES: Edges = Edges { left: false, right: false, top: false, bottom: false };
-/// `WM_NCHITTEST`'s answer for a title bar.
 const HT_CAPTION: isize = 2;
 static EDGE: Mutex<Option<EdgeDrag>> = Mutex::new(None);
 
@@ -81,7 +64,6 @@ struct Edges {
     bottom: bool,
 }
 
-/// Which edges a `WM_NCHITTEST` answer means; None for anything else (pure).
 fn edges_of(hit: isize) -> Option<Edges> {
     // HTLEFT to HTBOTTOMRIGHT.
     if !(10..=17).contains(&hit) {
@@ -95,7 +77,6 @@ fn edges_of(hit: isize) -> Option<Edges> {
     })
 }
 
-/// The rectangle a drag asks for: the grabbed edges follow the pointer, never inside out (pure).
 fn resized(from: RECT, e: Edges, dx: i32, dy: i32) -> RECT {
     let mut r = from;
     if e.left {
@@ -111,9 +92,6 @@ fn resized(from: RECT, e: Edges, dx: i32, dy: i32) -> RECT {
     r
 }
 
-/// Decides fast, every mouse event on the PC passes here: the press only costs more, and only over
-/// a client, with a short limit for a client that doesn't answer. ponytail: in place for the
-/// app's lifetime, returning at once with no clients; install it per client if a mouse ever lags.
 unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: for WH_MOUSE_LL `l` points at an MSLLHOOKSTRUCT, for the length of this call.
     let at = unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).pt };
@@ -131,7 +109,6 @@ unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 None => false,
             }
         };
-        // Not holding the lock: a client answers in its own time.
         if !under_way
             && msg == WM_LBUTTONDOWN
             && let Some(d) = edge_under(at)
@@ -148,9 +125,6 @@ unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-/// What a mouse event means to a drag under way; true: it's the drag's, nothing else gets it
-/// (pure). Once released the worker may still be waiting for the client, and everything passes.
-/// A second press proves the release was missed (over an elevated window, or a locked screen).
 fn follow(d: &mut EdgeDrag, msg: u32, at: POINT) -> bool {
     if d.released {
         return false;
@@ -167,7 +141,6 @@ fn follow(d: &mut EdgeDrag, msg: u32, at: POINT) -> bool {
     false
 }
 
-/// Whether `at` is on the window's minimize, maximize or close button, as DWM draws them.
 fn on_caption_buttons(hwnd: HWND, at: POINT) -> bool {
     let (mut b, mut w) = (RECT::default(), RECT::default());
     // SAFETY: reads one window's rectangles into locals of the size given.
@@ -178,13 +151,19 @@ fn on_caption_buttons(hwnd: HWND, at: POINT) -> bool {
     }
 }
 
-/// `at` (screen) is inside `buttons` (relative to the window at `window`) (pure).
 fn in_buttons(buttons: RECT, window: RECT, at: POINT) -> bool {
     let (x, y) = (at.x - window.left, at.y - window.top);
     (buttons.left..buttons.right).contains(&x) && (buttons.top..buttons.bottom).contains(&y)
 }
 
-/// The client edge at `at`, if any.
+fn edge_reach(dpi: u32) -> i32 {
+    2 * GRAB * i32::try_from(dpi.max(96)).unwrap_or(96) / 96
+}
+
+fn near_an_edge(r: RECT, at: POINT, reach: i32) -> bool {
+    (at.x - r.left).min(r.right - at.x).min(at.y - r.top).min(r.bottom - at.y) <= reach
+}
+
 fn edge_under(at: POINT) -> Option<EdgeDrag> {
     if CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return None;
@@ -192,9 +171,12 @@ fn edge_under(at: POINT) -> Option<EdgeDrag> {
     // SAFETY: read-only window calls; the message has a short time limit.
     unsafe {
         let hwnd = GetAncestor(WindowFromPoint(at), GA_ROOT);
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if !CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid) {
+        client_of(hwnd)?;
+        let h = hwnd.0 as isize;
+        let small = SMALL.lock().unwrap_or_else(|e| e.into_inner()).contains(&h);
+        let mut from = RECT::default();
+        GetWindowRect(hwnd, &mut from).ok()?;
+        if !small && !near_an_edge(from, at, edge_reach(GetDpiForWindow(hwnd))) {
             return None;
         }
         let spot = ((at.y as u16 as u32) << 16 | at.x as u16 as u32) as isize;
@@ -202,12 +184,9 @@ fn edge_under(at: POINT) -> Option<EdgeDrag> {
         if SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(spot), SMTO_ABORTIFHUNG | SMTO_BLOCK, 40, Some(&mut hit)).0 == 0 {
             return None;
         }
-        let h = hwnd.0 as isize;
         // Roblox answers caption for part of its minimize button: a press there is the button's.
-        let moving = hit as isize == HT_CAPTION && !on_caption_buttons(hwnd, at) && SMALL.lock().unwrap_or_else(|e| e.into_inner()).contains(&h) && !IsZoomed(hwnd).as_bool();
+        let moving = hit as isize == HT_CAPTION && small && !on_caption_buttons(hwnd, at) && !IsZoomed(hwnd).as_bool();
         let edges = if moving { NO_EDGES } else { edges_of(hit as isize)? };
-        let mut from = RECT::default();
-        GetWindowRect(hwnd, &mut from).ok()?;
         // The press is taken, so Windows can't see a double click: that one is done here.
         let mut released = false;
         if moving {
@@ -223,9 +202,7 @@ fn edge_under(at: POINT) -> Option<EdgeDrag> {
     }
 }
 
-/// Follows the pointer until the button comes up, a frame at a time; a slow client only gets
-/// fewer frames. Each frame is a whole `free_resize`: Roblox can put its style back after any
-/// resize, so changing the style once for the drag isn't enough.
+// Roblox can put its style back after any resize.
 fn run_drag() {
     let Some((h, from, grab, edges, moving)) = EDGE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|d| (d.hwnd, d.from, d.grab, d.edges, d.moving)) else { return };
     let hwnd = HWND(h as *mut _);
@@ -241,8 +218,8 @@ fn run_drag() {
         if (r.left, r.top, r.right, r.bottom) != (last.left, last.top, last.right, last.bottom) {
             last = r;
             if moving {
-                // SAFETY: a window-manager call on a top-level window. Windows only applies the
-                // minimum when the size changes.
+                // Windows only applies the minimum when the size changes.
+                // SAFETY: a window-manager call on a top-level window.
                 let _ = unsafe { SetWindowPos(hwnd, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
             } else {
                 window::free_resize(hwnd, (r.left, r.top, r.right - r.left, r.bottom - r.top), false);
@@ -258,11 +235,61 @@ fn run_drag() {
 }
 
 pub fn set_clients(pids: Vec<u32>) {
+    let any = !pids.is_empty();
     *CLIENTS.lock().unwrap_or_else(|e| e.into_inner()) = pids;
+    hook_mouse(any);
 }
 
-/// The rectangle a drag ends in: the edges it took hold of follow the pointer, the rest stay.
-/// None for a drag by the title bar, which is a move (pure).
+static MOUSE_THREAD: Mutex<Option<u32>> = Mutex::new(None);
+
+fn hook_mouse(on: bool) {
+    let mut thread = MOUSE_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    match (on, *thread) {
+        (true, None) => *thread = spawn_mouse_hook(),
+        (false, Some(id)) => {
+            // SAFETY: posts a message to a thread of this process; it ends its pump and unhooks.
+            match unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) } {
+                Ok(()) => *thread = None,
+                Err(e) => log::debug!("could not stop the mouse hook thread: {e}"),
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spawn_mouse_hook() -> Option<u32> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: creates this thread's message queue; without one a WM_QUIT posted early would be lost.
+        let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+        // SAFETY: a low-level hook runs on this thread, which pumps; its procedure lives forever.
+        let mouse = unsafe {
+            let module = GetModuleHandleW(None).ok();
+            SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module.map(Into::into), 0)
+        };
+        if let Err(e) = &mouse {
+            log::warn!("no free resizing of clients: {e}");
+        }
+        // SAFETY: reads this thread's id.
+        let me = unsafe { GetCurrentThreadId() };
+        let _ = tx.send(me);
+        pump();
+        if let Ok(hook) = mouse {
+            // SAFETY: removes the hook this thread installed.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+        let mut current = MOUSE_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+        match *current {
+            Some(id) if id != me => {}
+            _ => {
+                *current = None;
+                *EDGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    });
+    rx.recv().ok()
+}
+
 fn dragged(from: RECT, grab: POINT, to: POINT) -> Option<RECT> {
     let near = |a: i32, b: i32| (a - b).abs() <= GRAB;
     let (left, right) = (near(grab.x, from.left), near(grab.x, from.right));
@@ -277,10 +304,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
     if object != OBJID_WINDOW.0 {
         return;
     }
-    let mut pid = 0;
-    // SAFETY: reads which process owns a window into a local.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if !CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid) {
+    if client_of(hwnd).is_none() {
         return;
     }
     let (mut at, mut rect) = (POINT::default(), RECT::default());
@@ -288,7 +312,6 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
     if unsafe { GetCursorPos(&mut at) }.is_err() || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return;
     }
-    // The lock isn't held over the window calls, which wait for the client.
     if event == EVENT_SYSTEM_MOVESIZESTART {
         let small = SMALL.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hwnd.0 as isize));
         let style = (small && dragged(rect, at, at).is_none()).then(|| window::style_of(hwnd));
@@ -309,7 +332,7 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
         let tall = |r: RECT| r.bottom - r.top;
         let target = match dragged(from, grab, at) {
             Some(r) => Some(r).filter(|r| (wide(*r) - wide(rect)).abs() + (tall(*r) - tall(rect)).abs() > SETTLED),
-            // A move. Grown means thrown back to the minimum, unless it was snapped full-screen.
+            // A move. Grown means Windows threw it back to the minimum, unless it was snapped full-screen.
             None => {
                 // SAFETY: reads one window's state.
                 let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
@@ -318,7 +341,6 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
             }
         };
         if let Some(r) = target {
-            // On its own thread: this one watches the whole desktop, and a busy client answers late.
             std::thread::spawn(move || {
                 let hwnd = HWND(h as *mut _);
                 window::free_resize(hwnd, (r.left, r.top, r.right - r.left, r.bottom - r.top), false);
@@ -330,7 +352,6 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obj
     }
 }
 
-/// The pid of the window, if it is one of RoALT's clients'.
 fn client_of(hwnd: HWND) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: reads which process owns a window into a local.
@@ -338,14 +359,12 @@ fn client_of(hwnd: HWND) -> Option<u32> {
     CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid).then_some(pid)
 }
 
-/// A drag of a client's window just ended.
 fn remember_size(hwnd: HWND) {
     if let Some(pid) = client_of(hwnd) {
         window::user_sized(pid, hwnd);
     }
 }
 
-/// This thread's messages, for as long as the app runs.
 fn pump() {
     let mut msg = MSG::default();
     // SAFETY: an ordinary message loop on this thread.
@@ -355,26 +374,12 @@ fn pump() {
     }
 }
 
-/// Watches for window drags, for as long as the app runs. A thread each: `on_event` can wait for a
-/// client, and every mouse event on the PC would wait with it.
 pub fn start() {
     std::thread::spawn(|| {
-        // SAFETY: out of context, so nothing is loaded into another process; the callback stays
-        // valid for the program's life, and this thread pumps the messages it arrives through.
+        // SAFETY: out of context, so nothing is loaded into another process; the callback lives forever and this thread pumps.
         let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
         if hook.is_invalid() {
             log::warn!("could not watch window drags: a small client grows to Roblox's minimum size while moved");
-        }
-        pump();
-    });
-    std::thread::spawn(|| {
-        // SAFETY: a low-level hook runs on this thread, which pumps; its procedure lives forever.
-        let mouse = unsafe {
-            let module = GetModuleHandleW(None).ok();
-            SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module.map(Into::into), 0)
-        };
-        if let Err(e) = mouse {
-            log::warn!("no free resizing of clients: {e}");
         }
         pump();
     });
@@ -395,11 +400,9 @@ mod tests {
         assert_eq!((d.at.x, d.released), (5, false));
         assert!(follow(&mut d, WM_LBUTTONUP, p(9, 9)), "its release");
         assert_eq!((d.at.x, d.released), (9, true));
-        // The worker is stuck on a slow client: other clicks on the PC stay whole.
         assert!(!follow(&mut d, WM_LBUTTONDOWN, p(50, 50)));
         assert!(!follow(&mut d, WM_LBUTTONUP, p(50, 50)));
         assert_eq!(d.at.x, 9, "the window stays where it was let go");
-        // The release was missed: the next press ends the drag, and goes to where it was aimed.
         d.released = false;
         assert!(!follow(&mut d, WM_LBUTTONDOWN, p(70, 70)));
         assert!(d.released);
@@ -411,11 +414,20 @@ mod tests {
 
     #[test]
     fn a_press_on_the_caption_buttons_is_theirs() {
-        // Measured on a client: buttons 663..809 x 0..30 of a window at (650, 143).
         let (b, w) = (RECT { left: 663, top: 0, right: 809, bottom: 30 }, RECT { left: 650, top: 143, right: 1466, bottom: 781 });
         assert!(in_buttons(b, w, p(650 + 687, 153)), "where Roblox says caption");
         assert!(!in_buttons(b, w, p(650 + 400, 153)), "the rest of the title bar");
         assert!(!in_buttons(b, w, p(650 + 687, 143 + 30)));
+    }
+
+    #[test]
+    fn only_a_press_near_an_edge_asks_the_client() {
+        let reach = edge_reach(96);
+        assert!(near_an_edge(R, p(R.right - 3, 400), reach));
+        assert!(near_an_edge(R, p(500, R.top + reach), reach));
+        assert!(!near_an_edge(R, p(500, 400), reach));
+        assert_eq!(edge_reach(192), 2 * reach);
+        assert_eq!(edge_reach(0), reach);
     }
 
     #[test]
@@ -429,8 +441,6 @@ mod tests {
         assert_eq!(edges_of(2), None, "the title bar");
     }
 
-    /// The real client, started signed out on this desktop: what its window does with each way of
-    /// resizing. By hand: `hidden-launch` with this test's name, --ignored --exact --nocapture.
     #[test]
     #[ignore = "starts Roblox: run on a desktop of its own, with no client running"]
     fn real_client_window() {
@@ -459,7 +469,6 @@ mod tests {
         };
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
         println!("style {:#x}, size {:?}", window::style_of(hwnd), size(rect()));
-        // The plain way: Windows holds it to the minimum.
         // SAFETY: a window-manager call on a top-level window.
         let _ = unsafe { SetWindowPos(hwnd, None, 50, 50, 300, 250, SWP_NOZORDER | SWP_NOACTIVATE) };
         wait(500);
@@ -492,7 +501,6 @@ mod tests {
         let small = rect();
         println!("after the drag: {:?}, style {:#x}", size(small), window::style_of(hwnd));
 
-        // By the title bar.
         let (tx, ty) = (small.left + (small.right - small.left) / 2, small.top + 15);
         println!("press on the title bar taken: {}", send(WM_LBUTTONDOWN, tx, ty));
         for i in 1..=20 {
@@ -511,9 +519,6 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// The whole path but the OS delivering the events: a window that insists on 800 x 600 goes
-    /// to any size on a drag of its corner, live, and a press inside it isn't taken. Needs a
-    /// desktop of its own: `hidden-launch`, then this test by name with --ignored --exact.
     #[test]
     #[ignore = "opens a window: run on a desktop of its own"]
     fn dragging_an_edge_goes_past_the_minimum() {

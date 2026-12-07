@@ -1,16 +1,7 @@
-// UI translations: one flat JSON catalog per language in ./locales, English (en.json) the
-// reference and built in. Every other catalog is its own chunk, loaded when its language is
-// chosen: main.tsx loads the last one before the first render, and Root (`useLang`) follows
-// Settings.language, re-rendering the whole tree once the new catalog is in.
-//
-// Catalog strings use `{name}` placeholders. A plural key has one entry per CLDR category of its
-// language (`key_one`, `key_few`, `key_many`, `key_other`); `t(key, { count })` picks one with
-// Intl.PluralRules. `scripts/check-i18n.mjs` fails the build when a catalog misses a key.
 import { Fragment, createElement, useEffect, useReducer, type ReactNode } from "react";
 import { readStored, writeStored } from "../ui/stored";
 import en from "./locales/en.json";
 
-/** Language codes with their own name, in picker order. */
 export const LANGUAGES = [
   ["en", "English"],
   ["ar", "العربية"],
@@ -36,7 +27,6 @@ export type Lang = (typeof LANGUAGES)[number][0];
 type Catalog = Record<string, string>;
 const loaders = import.meta.glob<Catalog>(["./locales/*.json", "!./locales/en.json"], { import: "default" });
 const catalogs: Partial<Record<Lang, Catalog>> = { en };
-/** The last language shown, so the next start loads it before the first render. */
 const LANG_KEY = "roalt.lang";
 
 type PluralSuffix = "_one" | "_few" | "_many" | "_other";
@@ -50,8 +40,7 @@ let numbers = new Intl.NumberFormat("en");
 
 const isLang = (l: string): l is Lang => LANGUAGES.some(([code]) => code === l);
 
-/** A Settings.language value ("" follows Windows) to a supported language; else English. */
-export function resolveLang(pref: string | undefined): Lang {
+function resolveLang(pref: string | undefined): Lang {
   if (pref && isLang(pref)) return pref;
   for (const tag of navigator.languages ?? [navigator.language]) {
     const base = tag.toLowerCase().split("-")[0];
@@ -60,7 +49,6 @@ export function resolveLang(pref: string | undefined): Lang {
   return "en";
 }
 
-/** Switches to a language whose catalog is loaded; cheap when it is already current. */
 function apply(next: Lang) {
   if (next === lang) return;
   lang = next;
@@ -68,11 +56,9 @@ function apply(next: Lang) {
   numbers = new Intl.NumberFormat(lang);
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
-  // Without storage, the next start shows English until settings load.
   writeStored(LANG_KEY, lang);
 }
 
-/** Loads `next`'s catalog; false when it couldn't be (the current language stays). */
 async function load(next: Lang) {
   try {
     catalogs[next] ??= await loaders[`./locales/${next}.json`]();
@@ -83,15 +69,13 @@ async function load(next: Lang) {
   }
 }
 
-/** Before the first render: the language shown last, so the start doesn't flash English. */
+const lastLang = resolveLang(readStored(LANG_KEY) ?? undefined);
+const lastLangLoaded = load(lastLang);
+
 export async function loadLastLang() {
-  // No storage: the Windows language.
-  const next = resolveLang(readStored(LANG_KEY) ?? undefined);
-  if (await load(next)) apply(next);
+  if (await lastLangLoaded) apply(lastLang);
 }
 
-/** Shows Settings.language (`undefined` while settings load: what is shown stays). At once when
- *  its catalog is loaded; else the current language stays until it is, then the tree re-renders. */
 export function useLang(pref: string | undefined) {
   const [, loaded] = useReducer((n: number) => n + 1, 0);
   const next = pref === undefined ? null : resolveLang(pref);
@@ -102,7 +86,6 @@ export function useLang(pref: string | undefined) {
 }
 
 export const getLang = () => lang;
-/** The layout runs right to left: screen X in pointer and arrow-key logic is mirrored. */
 export const isRtl = () => lang === "ar";
 
 function lookup(key: Key, p?: Params): string {
@@ -111,16 +94,12 @@ function lookup(key: Key, p?: Params): string {
   return (plural && (cat[plural] ?? cat[`${key}_other`])) ?? cat[key] ?? (en as Catalog)[key] ?? (en as Catalog)[`${key}_other`] ?? key;
 }
 
-/** `count` is shown as a localized number; other numbers as they are (ports, ids, years). */
 const show = (name: string, v: string | number) => (name === "count" && typeof v === "number" ? numbers.format(v) : String(v));
 
-/** The translated string for `key`, with `{name}` placeholders filled from `p`. */
 export function t(key: Key, p?: Params): string {
   return lookup(key, p).replace(/\{(\w+)\}/g, (m, n: string) => (p && n in p ? show(n, p[n]) : m));
 }
 
-/** Like `t`, for strings with markup: `{name}` may be a React node, and `<b>text</b>` calls
- *  `tags.b("text")`. Tags don't nest. */
 export function tx(key: Key, p: Record<string, ReactNode | string | number> = {}, tags: Record<string, (s: string) => ReactNode> = {}): ReactNode {
   const text = lookup(key, p as Params);
   const out: ReactNode[] = [];
@@ -138,20 +117,25 @@ export function tx(key: Key, p: Record<string, ReactNode | string | number> = {}
   return createElement(Fragment, null, ...out);
 }
 
-// Formatters by language + options: toLocaleString builds a new one per call when given options,
-// and Num formats every animation frame. The key holds the language, so a switch never reuses one.
+// Cached: toLocaleString builds a new formatter per call when given options, and Num formats every frame.
 const formats = new Map<string, Intl.NumberFormat>();
-/** A number in the current language (grouping, decimals). */
 export const fmtNum = (n: number, o?: Intl.NumberFormatOptions) => {
-  if (!o) return n.toLocaleString(lang);
+  if (!o) return numbers.format(n);
   const key = lang + JSON.stringify(o);
   let f = formats.get(key);
   if (!f) formats.set(key, (f = new Intl.NumberFormat(lang, o)));
   return f.format(n);
 };
-/** A file's size in MB; a tiny one shows as 0.1 MB, not 0. */
 export const fmtSize = (bytes: number) => t("mods.size", { mb: fmtNum(Math.max(0.1, bytes / 1_048_576), { maximumFractionDigits: bytes < 10_485_760 ? 1 : 0 }) });
-/** A date, time or both in the current language. */
-export const fmtDate = (d: Date | number, o?: Intl.DateTimeFormatOptions) => new Date(d).toLocaleString(lang, o);
-/** A list like "a, b and c" in the current language. */
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+const DATE_PICKS: readonly (keyof Intl.DateTimeFormatOptions)[] = ["weekday", "year", "month", "day", "dayPeriod", "hour", "minute", "second", "fractionalSecondDigits", "dateStyle", "timeStyle"];
+export const fmtDate = (d: Date | number, o?: Intl.DateTimeFormatOptions) => {
+  const date = new Date(d);
+  if (!o || Number.isNaN(date.getTime()) || !DATE_PICKS.some((k) => o[k] !== undefined)) return date.toLocaleString(lang, o);
+  const key = lang + JSON.stringify(o);
+  let f = dateFormats.get(key);
+  if (!f) dateFormats.set(key, (f = new Intl.DateTimeFormat(lang, o)));
+  return f.format(date);
+};
+export const fmtClock = (d: Date | number) => fmtDate(d, { hour: "2-digit", minute: "2-digit" });
 export const fmtList = (items: string[], type: Intl.ListFormatType = "conjunction") => new Intl.ListFormat(lang, { type }).format(items);

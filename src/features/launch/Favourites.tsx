@@ -1,13 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useReducer, useRef, useState, type CSSProperties, type FormEvent, type RefObject } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { api, asError, type AccountSummary, type Favourite, type LaunchTarget, type SameServer } from "../../api";
+import { useQueryClient } from "@tanstack/react-query";
+import { api, asError, type AccountSummary, type Favourite, type LaunchTarget, type Profile, type SameServer } from "../../api";
 import type { FavouriteOptions } from "../../bindings/FavouriteOptions";
-import { groupColor, qk, useFavourites, useGame, useGroups } from "../../data";
-import { t, tx, type Key } from "../../i18n";
+import type { ShortcutPlace } from "../../bindings/ShortcutPlace";
+import { groupColor, qk, removeLater, useFavourites, useGame, useGroups } from "../../data";
+import { t, type Key } from "../../i18n";
 import { Chip, Skeleton } from "../../ui/Bits";
 import { Button, IconButton } from "../../ui/Button";
 import { OffOrNumberField, Switch } from "../../ui/controls";
-import { ConfirmDialog, Dialog } from "../../ui/Dialog";
+import { Dialog } from "../../ui/Dialog";
 import { Field, Input, Select } from "../../ui/Field";
 import { Icon } from "../../ui/Icon";
 import { Collapse, riseIn, useFlip, useFreshItems } from "../../ui/motion";
@@ -15,12 +16,12 @@ import { MenuItem, MenuSeparator, Popover } from "../../ui/Popover";
 import { RANGES } from "../../ui/ranges";
 import { friendly, toast, toastError } from "../../ui/Toast";
 import { reordered } from "../dashboard/homeLayout";
+import { KEYS, PRESETS, same } from "../performance/presets";
 import { useGridDrag } from "../dashboard/useGridDrag";
 import { AccountPicker } from "./AccountPicker";
 import { copyRoaltLink, roaltLink, targetPlace } from "./target";
 import "./launch.css";
 
-/** A favourite's game icon; the star while RoALT doesn't know its game (or it names none). */
 export function FavIcon({ target, size }: { target: LaunchTarget; size: number }) {
   const url = useGame(targetPlace(target)).data?.iconUrl;
   return url ? (
@@ -30,7 +31,6 @@ export function FavIcon({ target, size }: { target: LaunchTarget; size: number }
   );
 }
 
-/** The ways a favourite's accounts spread over servers, as Play names them. */
 const SPREADS: readonly (readonly [SameServer, Key])[] = [
   ["ownPrivate", "launch.spreadOwn"],
   ["randomPublic", "launch.spreadRandom"],
@@ -40,10 +40,10 @@ const SPREADS: readonly (readonly [SameServer, Key])[] = [
 ];
 
 const MENU = "fav-menu";
+const shortcut = (id: number, place: ShortcutPlace) =>
+  api.favouriteShortcut(id, place).then((path) => toast(t("launch.fav.shortcutMade", { path })), toastError);
 const menu = () => document.getElementById(MENU);
 
-/** Favourites as pills (Play, a Home tab): a click fills the target. Drag one, or Alt and the arrows on
- * it, to move it; its ⋯ (or a right-click) renames or deletes it. */
 export function FavouritesRow({ accounts, active, onPick }: {
   accounts: AccountSummary[];
   active: number | null;
@@ -57,23 +57,22 @@ export function FavouritesRow({ accounts, active, onPick }: {
   const [menuFor, setMenuFor] = useState<Favourite | null>(null);
   const [editing, setEditing] = useState<Favourite | null>(null);
   const [editOpen, setEditOpen] = useState(false);
-  const [deleting, setDeleting] = useState<Favourite | null>(null);
   const removed = useRef(false);
 
-  const remove = useMutation({
-    mutationFn: (f: Favourite) => api.favouriteRemove(f.id),
-    onSuccess: (_, f) => {
-      removed.current = true;
-      qc.setQueryData<Favourite[]>(qk.favourites, (l) => l?.filter((x) => x.id !== f.id));
-      toast(t("launch.fav.deleted", { name: f.name }));
-    },
-    onSettled: () => setDeleting(null),
-  });
-  // Drawn in the new order now, not when the query next tells React: the glide needs this render, and
-  // Alt and the arrows give the moved one its focus back on the next frame.
+  const remove = (f: Favourite) => {
+    removed.current = true;
+    removeLater("favourites", [f.id], t("launch.fav.deleted", { name: f.name }), () =>
+      api.favouriteRemove(f.id).then(() => qc.setQueryData<Favourite[]>(qk.favourites, (l) => l?.filter((x) => x.id !== f.id))),
+    );
+  };
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const reorder = (next: number[]) => {
-    qc.setQueryData<Favourite[]>(qk.favourites, (l) => l?.map((f) => ({ ...f, sortOrder: next.indexOf(f.id) })));
+    qc.setQueryData<Favourite[]>(qk.favourites, (l) =>
+      l?.map((f) => {
+        const i = next.indexOf(f.id);
+        return { ...f, sortOrder: i < 0 ? next.length : i };
+      }),
+    );
     rerender();
     api.favouritesReorder(next).catch((e) => {
       toastError(e);
@@ -82,7 +81,6 @@ export function FavouritesRow({ accounts, active, onPick }: {
   };
 
   const drag = useGridDrag((from, over) => reorder(reordered(ids, ids, from, over)));
-  // A deleted one's neighbours glide into its room; a move is glided by useGridDrag itself.
   useFlip(drag.grid, {
     skip: () => {
       const was = removed.current;
@@ -90,14 +88,13 @@ export function FavouritesRow({ accounts, active, onPick }: {
       return !was;
     },
   });
-  // A new one (just saved, or the list arriving) rises in.
   const fresh = useFreshItems(ids);
   useLayoutEffect(() => {
     fresh.forEach((id, i) => {
       const el = drag.grid.current?.querySelector(`[data-fav="${id}"]`);
       if (el) riseIn(el, i);
     });
-  }, [fresh.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fresh.join()]);
 
   const openMenu = (f: Favourite) => {
     setMenuFor(f);
@@ -124,7 +121,6 @@ export function FavouritesRow({ accounts, active, onPick }: {
       ) : list.length === 0 ? (
         <p className="text-[13px] text-fg-3">{t("launch.fav.empty")}</p>
       ) : null}
-      {/* Mounted through loading too: useGridDrag and useFlip hold on to this element. */}
       <ul ref={drag.grid as RefObject<HTMLUListElement>} aria-labelledby={labelId} className="sort-row launch-favs empty:hidden">
         {list.map((f) => (
           <li
@@ -174,21 +170,13 @@ export function FavouritesRow({ accounts, active, onPick }: {
         {menuFor && roaltLink(menuFor.target) && (
           <MenuItem icon="link" onSelect={() => copyRoaltLink(menuFor.target)}>{t("share.copyLink")}</MenuItem>
         )}
+        <MenuItem icon="download" onSelect={() => menuFor && shortcut(menuFor.id, "desktop")}>{t("launch.fav.shortcutDesktop")}</MenuItem>
+        <MenuItem icon="download" onSelect={() => menuFor && shortcut(menuFor.id, "start")}>{t("launch.fav.shortcutStart")}</MenuItem>
         <MenuSeparator />
-        <MenuItem icon="trash" danger disabled={remove.isPending} onSelect={() => setDeleting(menuFor)}>
+        <MenuItem icon="trash" danger onSelect={() => menuFor && remove(menuFor)}>
           {t("launch.fav.deleteConfirm")}
         </MenuItem>
       </Popover>
-
-      <ConfirmDialog
-        open={!!deleting}
-        onClose={() => !remove.isPending && setDeleting(null)}
-        onConfirm={() => deleting && remove.mutate(deleting)}
-        busy={remove.isPending}
-        title={t("launch.fav.deleteTitle")}
-        text={tx("launch.fav.deleteText", { name: <span className="text-fg font-medium">{deleting?.name}</span> })}
-        confirmLabel={t("launch.fav.deleteConfirm")}
-      />
 
       {editing && (
         <FavouriteDialog
@@ -203,13 +191,13 @@ export function FavouritesRow({ accounts, active, onPick }: {
   );
 }
 
-/** The accounts a favourite launches: its own, then the members of its groups as they are now, each
- * once (as the backend's `favourite_accounts`). */
 export const favouriteAccountIds = (f: Favourite, accounts: AccountSummary[]) => [
   ...new Set([...f.accountIds, ...accounts.filter((a) => a.groupIds.some((g) => f.options.groupIds.includes(g))).map((a) => a.id)]),
 ];
 
-/** Saves a new favourite (no `initial.id`) or edits one; the target comes from `resolve`. */
+const presetIn = (p: Profile) => PRESETS.find((x) => KEYS.every((k) => same(x.profile[k] ?? null, p[k] ?? null)));
+const choiceOf = (p: Profile | null | undefined) => (p ? (presetIn(p)?.id ?? "saved") : "");
+
 export function FavouriteDialog({ open, onClose, accounts, initial, resolve, onSaved }: {
   open: boolean;
   onClose: () => void;
@@ -224,10 +212,11 @@ export function FavouriteDialog({ open, onClose, accounts, initial, resolve, onS
   const groups = useGroups().data ?? [];
   const [groupIds, setGroupIds] = useState<number[]>([]);
   const [tray, setTray] = useState(false);
-  // How it launches: "" is as a favourite always did (no particular way), 0 no cap of its own.
   const [servers, setServers] = useState<SameServer | "">("");
   const [fps, setFps] = useState(0);
   const [hotkey, setHotkey] = useState("");
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [choice, setChoice] = useState("");
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -241,9 +230,27 @@ export function FavouriteDialog({ open, onClose, accounts, initial, resolve, onS
     setServers(initial.options?.sameServer ?? "");
     setFps(initial.options?.fpsCap ?? 0);
     setHotkey(initial.options?.hotkey ?? "");
+    setProfile(initial.options?.profile ?? null);
+    setChoice(choiceOf(initial.options?.profile));
     setNameError(null);
     setError(null);
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  async function pickProfile(v: string) {
+    setChoice(v);
+    setError(null);
+    if (v === "current") {
+      try {
+        const p = JSON.parse(await api.performanceProfile(0)).settings as Profile;
+        delete p.previewFps;
+        setProfile(p);
+      } catch (err) {
+        setError(friendly(asError(err)));
+        setChoice(choiceOf(profile));
+      }
+    } else if (v === "saved") setProfile(initial.options?.profile ?? null);
+    else setProfile(PRESETS.find((x) => x.id === v)?.profile ?? null);
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -255,8 +262,7 @@ export function FavouriteDialog({ open, onClose, accounts, initial, resolve, onS
     try {
       const target = await resolve();
       const accountIds = accounts.filter((a) => ids.includes(a.id)).map((a) => a.id);
-      // A group deleted since isn't kept.
-      const options: FavouriteOptions = { groupIds: groupIds.filter((id) => groups.some((g) => g.id === id)), hotkey: hotkey.trim(), sameServer: servers || null, fpsCap: fps || null };
+      const options: FavouriteOptions = { groupIds: groupIds.filter((id) => groups.some((g) => g.id === id)), hotkey: hotkey.trim(), sameServer: servers || null, fpsCap: fps || null, profile: profile ?? undefined };
       const f = await api.favouriteSave({ id: initial.id, name: n, target, accountIds, inTray: tray, options });
       qc.invalidateQueries({ queryKey: qk.favourites });
       toast(initial.id ? t("launch.fav.saved", { name: f.name }) : t("launch.fav.added", { name: f.name }));
@@ -307,7 +313,6 @@ export function FavouriteDialog({ open, onClose, accounts, initial, resolve, onS
               <span className="text-xs text-fg-3">{t("launch.fav.groupsHint")}</span>
             </div>
           )}
-          {/* What a click on Home, the tray or its key launches it with; picking it in Play sets them there. */}
           <label className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
             <span>{t("launch.findServer")}</span>
             <Select
@@ -324,6 +329,23 @@ export function FavouriteDialog({ open, onClose, accounts, initial, resolve, onS
           <div className="flex items-center justify-between gap-3">
             <span aria-hidden="true">{t("settings.fpsCap")}</span>
             <OffOrNumberField label={t("settings.fpsCap")} value={fps} range={RANGES.fpsCap} unit={t("accounts.detail.fpsUnit")} short="FPS" onCommit={setFps} />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+              <span>{t("launch.fav.performance")}</span>
+              <Select
+                aria-label={t("launch.fav.performance")}
+                value={choice}
+                onChange={(v) => void pickProfile(v)}
+                options={[
+                  { value: "", label: t("launch.fav.keepSettings") },
+                  ...PRESETS.map((x) => ({ value: x.id, label: t(x.label) })),
+                  { value: "current", label: t("launch.fav.currentSettings") },
+                  ...(choiceOf(initial.options?.profile) === "saved" ? [{ value: "saved", label: t("launch.fav.savedSetup") }] : []),
+                ]}
+              />
+            </label>
+            <span className="text-xs text-fg-3">{t("launch.fav.performanceHint")}</span>
           </div>
           <div className="flex items-center justify-between gap-3">
             <span aria-hidden="true">{t("launch.fav.showInTray")}</span>

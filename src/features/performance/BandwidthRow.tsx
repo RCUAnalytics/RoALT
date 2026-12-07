@@ -15,7 +15,6 @@ import { SettingRow } from "../settings/kit/SettingRow";
 
 const KBPS = "kbit/s";
 
-/** Off, in force, or set but lapsed (Windows restarted since): shape and words. */
 function State({ status }: { status: BandwidthStatus }) {
   const [tone, shape, text] = !status.kbps
     ? (["neutral", "ring", t("settings.bandwidthStateOff")] as const)
@@ -32,8 +31,6 @@ function State({ status }: { status: BandwidthStatus }) {
   );
 }
 
-/** Off, or a limit in range, as every such field; but a choice here is only a draft until its button,
- * which has Windows ask for admin rights. The button shows while there is something to apply. */
 function Controls({ status }: { status: BandwidthStatus }) {
   const row = useRow();
   const qc = useQueryClient();
@@ -45,7 +42,7 @@ function Controls({ status }: { status: BandwidthStatus }) {
     setDraft(status.kbps);
   }
   const [busy, setBusy] = useState(false);
-  // A new limit, none, or the same one again once Windows has dropped it.
+  // Windows drops the policy on restart: the same limit may need applying again.
   const pending = draft !== status.kbps || (draft > 0 && !status.active);
 
   const apply = () => {
@@ -55,7 +52,6 @@ function Controls({ status }: { status: BandwidthStatus }) {
     api
       .bandwidthApply(draft)
       .then((st) => {
-        // The button goes once it is done: the focus stays in the row, on the switch.
         if (document.activeElement === button.current) button.current?.closest(".set-control")?.querySelector<HTMLElement>("[role=switch]")?.focus();
         qc.setQueryData(qk.bandwidth, st);
         void qc.invalidateQueries({ queryKey: qk.settings });
@@ -63,8 +59,6 @@ function Controls({ status }: { status: BandwidthStatus }) {
       .finally(() => setBusy(false));
   };
 
-  // The button comes in before the field, so the switch stays where it was. Its own Morph beside the
-  // field's, not around it: nested, the outer spring chases the inner.
   return (
     <span className="flex items-center justify-end">
       <Morph>
@@ -81,7 +75,6 @@ function Controls({ status }: { status: BandwidthStatus }) {
         unit={KBPS}
         short={KBPS}
         onCommit={(n) => {
-          // A new draft: the last attempt's error is about another.
           row.setError(null);
           setDraft(n);
         }}
@@ -91,7 +84,6 @@ function Controls({ status }: { status: BandwidthStatus }) {
   );
 }
 
-/** Roblox's upload limit, a Windows QoS policy: what is in force now, and the limit to apply. */
 export function BandwidthRow() {
   const status = useQuery({ queryKey: qk.bandwidth, queryFn: api.bandwidthStatus, staleTime: 0 });
   const s = status.data;

@@ -27,8 +27,6 @@ function QrSvg({ value, size = 200 }: { value: string; size?: number }) {
   );
 }
 
-/** How the request was made (a typed code has a check code, a scanned QR code has none), who it
- * claims to be, and the check code to compare. */
 function PairRequest({ pending }: { pending: RemotePairPending }) {
   return (
     <>

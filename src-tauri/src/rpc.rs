@@ -1,12 +1,3 @@
-//! Discord rich presence (`Settings.discord_presence` + `Settings.discord_rpc`): "Playing RoALT",
-//! idling or with the game and how many alts run, plus optional Get RoALT / Join Discord buttons.
-//! Everything it shows can be changed: the verb, the lines (idle ones too), the picture, the buttons.
-//!
-//! Spoken to the Discord app on this PC over its local IPC pipe `\\.\pipe\discord-ipc-N`: each
-//! frame is an opcode and a length (u32 LE each), then JSON. Every read and write uses overlapped
-//! I/O with a 3 s timeout so a stalled Discord client can never hang this thread. Nothing goes
-//! over the network from RoALT, and nothing happens while Discord isn't running.
-
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -24,21 +15,17 @@ use crate::App;
 use crate::commands::{cached_game, now_ms};
 use crate::model::{DiscordRpc, Instance, InstanceState, RpcActivity, RpcImage, RpcPreview, RpcStatusText};
 
-/// The "RoALT" application on Discord's Developer Portal; its art asset `roalt` is the logo.
 const CLIENT_ID: &str = "1565066775752741165";
 const DOWNLOAD: &str = "https://github.com/inspectsoftware/RoALT/releases/latest";
-/// The same invite as the app's (`src/features/donate/links.ts`).
 const INVITE: &str = "https://discord.gg/roaltdev";
-/// Discord allows about 5 activity updates per 20 s; one is sent only when it changed.
+// Discord allows about 5 activity updates per 20 s.
 const TICK: Duration = Duration::from_secs(5);
-/// Per-operation timeout on the local Discord IPC pipe (ms).
 const IO_TIMEOUT_MS: u32 = 3_000;
 
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
 const CLOSE: u32 = 2;
 
-/// One IPC frame (pure).
 fn frame(op: u32, body: &Value) -> Vec<u8> {
     let json = body.to_string();
     let mut b = Vec::with_capacity(8 + json.len());
@@ -48,12 +35,9 @@ fn frame(op: u32, body: &Value) -> Vec<u8> {
     b
 }
 
-/// Runs one overlapped pipe read or write with `IO_TIMEOUT_MS`, cancelling it on timeout so the
-/// stack buffer is never touched after returning.
 fn overlapped_io(pipe: &File, op: impl FnOnce(HANDLE, *mut OVERLAPPED) -> windows::core::Result<()>) -> io::Result<usize> {
     let h = HANDLE(pipe.as_raw_handle());
-    // SAFETY: manual-reset event closed before returning; `CancelIoEx` + `GetOverlappedResult(wait=true)`
-    // ensures the kernel is done with `ov` and the caller's buffer before this stack frame unwinds.
+    // SAFETY: `CancelIoEx` + `GetOverlappedResult(wait=true)` leave the kernel done with `ov` and the buffer before this frame unwinds; the event is closed before returning.
     unsafe {
         let ev = CreateEventW(None, true, false, None).map_err(|e| io::Error::other(e.to_string()))?;
         let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
@@ -103,7 +87,6 @@ fn read_exact_timeout(pipe: &File, mut buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads one frame's opcode and JSON; a CLOSE (or anything unreadable) is an error.
 fn read_frame(pipe: &File) -> io::Result<(u32, Value)> {
     let mut head = [0u8; 8];
     read_exact_timeout(pipe, &mut head)?;
@@ -124,7 +107,6 @@ fn read_frame(pipe: &File) -> io::Result<(u32, Value)> {
     Ok((op, v))
 }
 
-/// The first Discord pipe that takes our handshake.
 fn connect() -> Option<File> {
     (0..10).find_map(|n| {
         let pipe = OpenOptions::new()
@@ -143,7 +125,6 @@ fn connect() -> Option<File> {
     })
 }
 
-/// Sets (or, with `Value::Null`, clears) the activity and reads Discord's answer.
 fn send(pipe: &File, activity: &Value, nonce: u64) -> io::Result<()> {
     let cmd = json!({
         "cmd": "SET_ACTIVITY",
@@ -158,8 +139,6 @@ fn send(pipe: &File, activity: &Value, nonce: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// What a custom line can say: `{game}`, `{count}` (clients open), `{ingame}` (clients in a game)
-/// and `{games}` (games being played).
 struct Vars<'a> {
     game: &'a str,
     count: usize,
@@ -167,7 +146,6 @@ struct Vars<'a> {
     games: usize,
 }
 
-/// A custom line with its placeholders filled, capped at Discord's 128 chars (pure).
 fn render(template: &str, v: &Vars) -> String {
     template
         .trim()
@@ -180,30 +158,25 @@ fn render(template: &str, v: &Vars) -> String {
         .collect()
 }
 
-/// A link Discord takes for a picture or a button (pure).
 pub fn is_link(url: &str) -> bool {
     url.starts_with("https://") && url.len() <= 512 && !url.contains(char::is_whitespace)
 }
 
-/// What the profile shows (pure), respecting `DiscordRpc` options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Presence {
     activity: RpcActivity,
     status_text: RpcStatusText,
     details: String,
     state: Option<String>,
-    /// The asset key `roalt` or a link; None: no picture.
     image: Option<String>,
     image_text: String,
     show_elapsed: bool,
     buttons: Vec<(String, String)>,
 }
 
-/// The presence for `instances`, None when nothing is to show (`only_in_game` while idling).
-/// `game`: a place's cached name and icon link.
 fn status(instances: &[Instance], cfg: &DiscordRpc, game: impl Fn(i64) -> Option<(String, Option<String>)>) -> Option<Presence> {
     let live: Vec<&Instance> = instances.iter().filter(|i| i.state != InstanceState::Exited).collect();
-    let mut games: Vec<(i64, usize, i64)> = Vec::new(); // place, clients, first start
+    let mut games: Vec<(i64, usize, i64)> = Vec::new();
     for i in live.iter().filter(|i| i.state == InstanceState::InGame) {
         let Some(p) = i.place_id else { continue };
         match games.iter_mut().find(|g| g.0 == p) {
@@ -248,7 +221,6 @@ fn status(instances: &[Instance], cfg: &DiscordRpc, game: impl Fn(i64) -> Option
             n => trn!(live.len(), "{n} alt · {games} games", "{n} alts · {games} games", games = n),
         })
     };
-    // While idling the idle lines win, else the custom ones; blank ones leave the automatic text.
     let line = |idle: &str, custom: &str| {
         let t = if top.is_none() && !idle.trim().is_empty() { idle } else { custom };
         (!t.trim().is_empty()).then(|| render(t, &vars))
@@ -281,8 +253,7 @@ fn status(instances: &[Instance], cfg: &DiscordRpc, game: impl Fn(i64) -> Option
     Some(Presence { activity: cfg.activity, status_text: cfg.status_text, details, state, image, image_text, show_elapsed: cfg.show_elapsed, buttons })
 }
 
-/// The full activity for `Presence`, with the time that status began. The type and the status
-/// display only when not Discord's defaults, so a Discord that doesn't know them shows the rest.
+// The type and status display only when not Discord's defaults, so a Discord that doesn't know them shows the rest.
 fn activity(p: &Presence, since_ms: i64) -> Value {
     let mut obj = json!({ "details": p.details });
     if let Some(image) = &p.image {
@@ -317,7 +288,6 @@ fn activity(p: &Presence, since_ms: i64) -> Value {
     obj
 }
 
-/// What Discord shows now for the saved settings and the running clients (the Discord page's preview).
 pub fn preview(s: &App) -> crate::error::Result<RpcPreview> {
     let v = s.db.settings()?;
     let cfg = &v.discord_rpc;
@@ -346,16 +316,13 @@ pub fn preview(s: &App) -> crate::error::Result<RpcPreview> {
     }))
 }
 
-/// A place's cached name and icon link (`commands::cached_game`).
 fn game_of(s: &App, place_id: i64) -> Option<(String, Option<String>)> {
     cached_game(s, place_id).map(|g| (g.name, g.icon_url))
 }
 
-/// Keeps the presence in step on its own thread (pipe I/O is bounded by `IO_TIMEOUT_MS`).
 pub fn spawn(app: AppHandle) {
     std::thread::spawn(move || {
         let mut pipe: Option<File> = None;
-        // What Discord shows now: None when cleared or not connected.
         let mut shown: Option<Presence> = None;
         let mut since = now_ms();
         let mut nonce = 0u64;
@@ -391,7 +358,6 @@ pub fn spawn(app: AppHandle) {
                     }
                 }
                 if want.is_none() {
-                    // Off: cleared above, then let go of Discord.
                     pipe = None;
                     shown = None;
                 }
@@ -404,34 +370,17 @@ pub fn spawn(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{LaunchTarget, Limits};
+    use crate::model::LaunchTarget;
 
     fn inst(state: InstanceState, place: Option<i64>, started_at: i64) -> Instance {
         Instance {
             id: started_at.to_string(),
-            account_id: 1,
             pid: 1,
             state,
             target: LaunchTarget::Place { place_id: place.unwrap_or(1), launch_data: None },
             place_id: place,
-            job_id: None,
             started_at,
-            ended_at: None,
-            via_bootstrapper: false,
-            note: None,
-            rejoins: 0,
-            limits: Limits::default(),
-            anti_afk: true,
-            afk_at: None,
-            throttled: false,
-            micro: false,
-            fps_cap: None,
-            relaunching: false,
-            relaunch_problem: None,
-            sign_in_problem: false,
-            micro_size: None,
-            applied_limits: Limits::default(),
-            held: false,
+            ..Instance::sample()
         }
     }
 

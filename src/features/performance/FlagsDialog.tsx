@@ -1,16 +1,15 @@
 import { useRef, useState, type FormEvent } from "react";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { asError } from "../../api";
 import { t } from "../../i18n";
 import { Button, IconButton } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { Input } from "../../ui/Field";
-import { friendly, toast, toastError } from "../../ui/Toast";
+import { copyText, friendly } from "../../ui/Toast";
 
 export type Flags = Record<string, string>;
 type Row = { key: number; name: string; value: string };
 
-/** JSON values as Roblox's file holds them: strings, `true` as "True" (as Bloxstrap writes it). */
+// Roblox's file holds `true` as "True", as Bloxstrap writes it.
 function fromJson(text: string): Flags | string {
   let v: unknown;
   try {
@@ -29,7 +28,6 @@ function fromJson(text: string): Flags | string {
   return out;
 }
 
-/** The rows as flags; blank rows are dropped. A message when one can't be a flag. */
 function fromRows(rows: Row[]): Flags | string {
   const out: Flags = {};
   for (const r of rows) {
@@ -46,8 +44,6 @@ const json = (f: Flags) => JSON.stringify(f, null, 2);
 let nextKey = 0;
 const rowsOf = (f: Flags): Row[] => Object.entries(f).map(([name, value]) => ({ key: nextKey++, name, value }));
 
-/** Custom FFlags as name and value rows, or the same as JSON (Bloxstrap's format) to paste or
- * copy. Save hands them to `onSave`; a refusal stays in the dialog. */
 export function FlagsDialog({ open, onClose, title, flags, onSave }: {
   open: boolean;
   onClose: () => void;
@@ -60,7 +56,6 @@ export function FlagsDialog({ open, onClose, title, flags, onSave }: {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const list = useRef<HTMLDivElement>(null);
-  // Each opening starts from what is saved.
   const [wasOpen, setWasOpen] = useState(false);
   if (wasOpen !== open) {
     setWasOpen(open);
@@ -80,7 +75,6 @@ export function FlagsDialog({ open, onClose, title, flags, onSave }: {
     setRows((rs) => [...rs, { key: nextKey++, name: "", value: "" }]);
     requestAnimationFrame(() => list.current?.querySelector<HTMLInputElement>(".flag-row:last-child input")?.focus());
   };
-  // Switching keeps what is typed: a mistake stops it, and is shown.
   const toggle = () => {
     const f = current();
     if (typeof f === "string") return setError(f);
@@ -94,7 +88,7 @@ export function FlagsDialog({ open, onClose, title, flags, onSave }: {
   const copy = () => {
     const f = current();
     if (typeof f === "string") return setError(f);
-    writeText(json(f)).then(() => toast(t("flags.copied")), toastError);
+    copyText(json(f), t("flags.copied"));
   };
 
   async function submit(e: FormEvent) {

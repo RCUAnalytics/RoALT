@@ -1,8 +1,3 @@
-//! What each client uses: CPU from `GetProcessTimes` deltas, memory from
-//! `K32GetProcessMemoryInfo`, IO from `GetProcessIoCounters`, GPU from `gpu`. Each sample opens a short-lived
-//! `PROCESS_QUERY_LIMITED_INFORMATION` handle checked against the client's start time; nothing
-//! reads the client's memory (no VM_READ).
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,66 +10,49 @@ use windows::Win32::System::Threading::{
 };
 
 use super::gpu::{Gpu, Usage};
-use super::process::{open, started};
-use crate::model::{ClientMetrics, Limits, SystemUsage};
+use super::process::{descendants, open, start_time, started};
+use crate::model::{CheckLevel, ClientMetrics, Limits, OwnUsage, SystemUsage};
 
-/// Samples are reused for this long, so several views polling don't add up. A little under the
-/// views' 2 s, so a poll arriving a hair early gets a new sample instead of waiting for the next.
 const CACHE: Duration = Duration::from_millis(1900);
 const MB: f64 = 1024.0 * 1024.0;
-/// GPU use is read this seldom once it has values: the PC-wide counters (every engine of every
-/// process) cost a weak PC real CPU time, and a 10 s average is as telling.
 const GPU_CACHE: Duration = Duration::from_secs(10);
 
-/// How long a sample that took `read` is reused: many clients make the counters slow, and this
-/// keeps them from reading all the time.
 fn ttl(read: Duration) -> Duration {
     CACHE.max(read * 3)
 }
 
-/// One reading of a process.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
-    /// Kernel + user time, 100 ns ticks.
     pub cpu: u64,
-    /// Private working set: Task Manager's Memory column, what a trim lowers.
     pub memory: u64,
-    /// The whole working set, shared pages too.
     pub working_set: u64,
-    /// Private bytes: Task Manager's Commit size, what a leak grows and the memory limits watch.
     pub private: u64,
     pub read: u64,
     pub write: u64,
 }
 
-/// The previous reading of each client, for the deltas.
 struct Last {
     at: Instant,
     t0: u64,
     r: Reading,
 }
 
-/// The PC's last sample: when, what, and its CPU times (idle, kernel + user).
 type SystemSample = (Instant, SystemUsage, (u64, u64));
 
 pub struct Sampler {
     last: Mutex<HashMap<String, Last>>,
-    /// The last sample and when it stops being reused.
     cache: Mutex<Option<(Instant, Vec<ClientMetrics>)>>,
-    /// Opened on the first sample; stays None where Windows has no such counters.
     gpu: Mutex<Option<Option<Gpu>>>,
-    /// The last GPU reading and when, for `GPU_CACHE`.
     gpu_read: Mutex<Option<(Instant, Usage)>>,
-    /// For `system`.
     system: Mutex<Option<SystemSample>>,
+    own: Mutex<Option<(Instant, HashMap<(u32, u64), u64>, OwnUsage)>>,
 }
 
 impl Sampler {
     pub fn new() -> Sampler {
-        Sampler { last: Mutex::new(HashMap::new()), cache: Mutex::new(None), gpu: Mutex::new(None), gpu_read: Mutex::new(None), system: Mutex::new(None) }
+        Sampler { last: Mutex::new(HashMap::new()), cache: Mutex::new(None), gpu: Mutex::new(None), gpu_read: Mutex::new(None), system: Mutex::new(None), own: Mutex::new(None) }
     }
 
-    /// How busy the whole PC is, reused for `CACHE`; None if Windows doesn't say.
     pub fn system(&self) -> Option<SystemUsage> {
         let mut last = self.system.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, usage, _)) = last.as_ref()
@@ -89,10 +67,33 @@ impl Sampler {
         Some(usage)
     }
 
-    /// Metrics of the running clients (id, pid, start time, limits as `Tracker::clients`);
-    /// a client whose process can't be read is left out.
+    pub fn own(&self) -> OwnUsage {
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, _, usage)) = own.as_ref()
+            && at.elapsed() < CACHE
+        {
+            return *usage;
+        }
+        let root = std::process::id();
+        let procs = start_time(root).map(|t0| (root, t0)).into_iter().chain(descendants(root).into_iter().map(|p| (p.pid, p.start_time)));
+        let readings: HashMap<(u32, u64), Reading> = procs.filter_map(|(pid, t0)| Some(((pid, t0), read(pid, t0)?))).collect();
+        let now = Instant::now();
+        let cpu_pct = own.as_ref().and_then(|(at, before, _)| {
+            let secs = now.duration_since(*at).as_secs_f64();
+            let ticks: u64 = readings.iter().filter_map(|(k, r)| Some(r.cpu.saturating_sub(*before.get(k)?))).sum();
+            (secs > 0.0).then(|| (ticks as f64 / 1e7 / secs / cores() * 100.0).min(100.0))
+        });
+        let usage = OwnUsage {
+            cpu_pct,
+            memory_mb: readings.values().map(|r| r.memory as f64).sum::<f64>() / MB,
+            private_mb: readings.values().map(|r| r.private as f64).sum::<f64>() / MB,
+            processes: readings.len() as u32,
+        };
+        *own = Some((now, readings.into_iter().map(|(k, r)| (k, r.cpu)).collect(), usage));
+        usage
+    }
+
     pub fn sample(&self, clients: &[(String, u32, u64, Limits)]) -> Vec<ClientMetrics> {
-        // Home and Monitor poll every 2 s: with no client, no PC-wide GPU counter read for nothing.
         if clients.is_empty() {
             return Vec::new();
         }
@@ -104,19 +105,13 @@ impl Sampler {
         {
             return m.clone();
         }
-        let cores = std::thread::available_parallelism()
-            .inspect_err(|e| log::debug!("metrics: core count unknown, using 1: {e}"))
-            .map_or(1, |n| n.get()) as f64;
+        let cores = cores();
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         last.retain(|id, _| clients.iter().any(|c| c.0 == *id));
         let mut gpu = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         let gpu = gpu.get_or_insert_with(Gpu::open);
-        // After opening the GPU counters, which can take seconds once: the cache lasts from here.
-        // Not from the end of the read: a poll every 2 s would then keep finding it still fresh.
         let began = Instant::now();
         let mut gpu_read = self.gpu_read.lock().unwrap_or_else(|e| e.into_inner());
-        // Until it has values (the first read has no rate yet), as often as the rest; at once for a
-        // client it doesn't know, which would read as using no GPU.
         let known = |u: &Usage| u.pct.as_ref().is_some_and(|m| clients.iter().all(|c| m.contains_key(&c.1)));
         if !gpu_read.as_ref().is_some_and(|(at, u)| at.elapsed() < if known(u) { GPU_CACHE } else { CACHE }) {
             let usage = match gpu {
@@ -126,9 +121,8 @@ impl Sampler {
             *gpu_read = Some((Instant::now(), usage));
         }
         let usage = &gpu_read.as_ref().expect("read above").1;
-        // What the rates are measured from: when these values were read.
         let now = Instant::now();
-        // A process using nothing has no counter instance: 0, when the counters answered at all.
+        // A process using nothing has no counter instance.
         let of = |m: &Option<HashMap<u32, f64>>, pid: u32| m.as_ref().map(|m| m.get(&pid).copied().unwrap_or(0.0));
         let mut out = Vec::new();
         for (id, pid, t0, _) in clients {
@@ -163,7 +157,12 @@ impl Default for Sampler {
     }
 }
 
-/// All cores' CPU time so far, 100 ns ticks: idle, and kernel (which includes idle) + user.
+fn cores() -> f64 {
+    std::thread::available_parallelism()
+        .inspect_err(|e| log::debug!("metrics: core count unknown, using 1: {e}"))
+        .map_or(1, |n| n.get()) as f64
+}
+
 fn cpu_times() -> Option<(u64, u64)> {
     let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
     // SAFETY: three local FILETIMEs to write to.
@@ -173,24 +172,49 @@ fn cpu_times() -> Option<(u64, u64)> {
     Some((ticks(idle), ticks(kernel) + ticks(user)))
 }
 
-/// Physical memory in use and in all, bytes.
-pub(super) fn memory() -> Option<(u64, u64)> {
+fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a local MEMORYSTATUSEX whose dwLength says its size.
     unsafe { GlobalMemoryStatusEx(&mut m) }
         .inspect_err(|e| log::debug!("metrics: memory status unreadable: {e}"))
         .ok()?;
+    Some(m)
+}
+
+pub(crate) fn memory() -> Option<(u64, u64)> {
+    let m = memory_status()?;
     Some((m.ullTotalPhys.saturating_sub(m.ullAvailPhys), m.ullTotalPhys))
 }
 
-/// The share of time not idle between two `cpu_times` (pure); None without any time passing.
+pub(crate) struct Pressure {
+    pub commit_mb: u64,
+    pub limit_mb: u64,
+    pub avail_mb: u64,
+}
+
+pub(crate) fn pressure() -> Option<Pressure> {
+    let m = memory_status()?;
+    Some(Pressure {
+        commit_mb: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile) >> 20,
+        limit_mb: m.ullTotalPageFile >> 20,
+        avail_mb: m.ullAvailPhys >> 20,
+    })
+}
+
+pub(crate) fn commit_level(used: u64, limit: u64) -> Option<CheckLevel> {
+    match used.checked_mul(100)?.checked_div(limit)? {
+        95.. => Some(CheckLevel::Fail),
+        85.. => Some(CheckLevel::Warn),
+        _ => None,
+    }
+}
+
 fn busy_pct(before: (u64, u64), now: (u64, u64)) -> Option<f64> {
     let total = now.1.checked_sub(before.1).filter(|&t| t > 0)?;
     let idle = now.0.saturating_sub(before.0).min(total);
     Some((total - idle) as f64 / total as f64 * 100.0)
 }
 
-/// One reading of `pid`, only while it is still the process started at `t0`.
 pub fn read(pid: u32, t0: u64) -> Option<Reading> {
     let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)?;
     if started(*h) != Some(t0) {
@@ -201,9 +225,7 @@ pub fn read(pid: u32, t0: u64) -> Option<Reading> {
     let mut mem = PROCESS_MEMORY_COUNTERS_EX2 { cb: ex2, ..Default::default() };
     let counters = (&raw mut mem).cast::<PROCESS_MEMORY_COUNTERS>();
     let mut io = IO_COUNTERS::default();
-    // SAFETY: `h` is live with PROCESS_QUERY_LIMITED_INFORMATION (all these need); `mem` is a
-    // local PROCESS_MEMORY_COUNTERS_EX2, which is as long as the sizes given and starts with the
-    // shorter forms; `io` is a local.
+    // SAFETY: `h` is live with PROCESS_QUERY_LIMITED_INFORMATION; `mem` is a local EX2 as long as the sizes given, starting with the shorter forms; `io` is a local.
     unsafe {
         // Older Windows only knows the shorter form.
         if !K32GetProcessMemoryInfo(*h, counters, ex2).as_bool() {
@@ -216,7 +238,7 @@ pub fn read(pid: u32, t0: u64) -> Option<Reading> {
     }
     Some(Reading {
         cpu,
-        // Zero on that older Windows, which can only say the whole working set.
+        // Zero on older Windows, which only says the whole working set.
         memory: if mem.PrivateWorkingSetSize > 0 { mem.PrivateWorkingSetSize } else { mem.WorkingSetSize } as u64,
         working_set: mem.WorkingSetSize as u64,
         private: mem.PrivateUsage as u64,
@@ -239,14 +261,10 @@ fn ticks(f: FILETIME) -> u64 {
     (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)
 }
 
-/// How many 10 s memory samples in a row a client has been over the limit, after one more
-/// sample of `private_mb` (pure). 0 when the limit is off.
 pub fn mem_strikes(prev: u32, private_mb: u64, limit_mb: u32) -> u32 {
     if limit_mb > 0 && private_mb > u64::from(limit_mb) { prev.saturating_add(1) } else { 0 }
 }
 
-/// Whether a client is held by the memory throttle after a sample of `private_mb` (pure): on
-/// over `limit_mb`, off again under 90 % of it, else as it was (`prev`). Never with 0 (off).
 pub fn mem_throttled(prev: bool, private_mb: u64, limit_mb: u32) -> bool {
     let limit = u64::from(limit_mb);
     match limit_mb {
@@ -257,7 +275,6 @@ pub fn mem_throttled(prev: bool, private_mb: u64, limit_mb: u32) -> bool {
     }
 }
 
-/// Samples over the limit in a row that restart a client.
 pub const MEM_STRIKES: u32 = 3;
 
 #[cfg(test)]
@@ -267,6 +284,16 @@ mod tests {
 
     use super::*;
     use crate::instances::process::start_time;
+
+    #[test]
+    fn commit_warns_at_85_and_fails_at_95() {
+        assert_eq!(commit_level(84, 100), None);
+        assert_eq!(commit_level(85, 100), Some(CheckLevel::Warn));
+        assert_eq!(commit_level(94, 100), Some(CheckLevel::Warn));
+        assert_eq!(commit_level(95, 100), Some(CheckLevel::Fail));
+        assert_eq!(commit_level(120, 100), Some(CheckLevel::Fail));
+        assert_eq!(commit_level(50, 0), None);
+    }
 
     #[test]
     fn reads_a_running_process() {
@@ -299,6 +326,18 @@ mod tests {
     }
 
     #[test]
+    fn reads_its_own_cost() {
+        let s = Sampler::new();
+        let first = s.own();
+        assert!(first.memory_mb > 0.0 && first.private_mb > 0.0 && first.processes >= 1, "{first:?}");
+        assert_eq!(first.cpu_pct, None, "no delta yet");
+        assert_eq!(s.own(), first, "cached");
+        s.own.lock().unwrap().as_mut().unwrap().0 -= CACHE;
+        let second = s.own();
+        assert!(second.cpu_pct.is_some_and(|c| (0.0..=100.0).contains(&c)), "{second:?}");
+    }
+
+    #[test]
     fn a_slow_read_is_reused_for_longer() {
         assert_eq!(ttl(Duration::from_millis(10)), CACHE);
         assert_eq!(ttl(Duration::from_secs(2)), Duration::from_secs(6));
@@ -315,6 +354,8 @@ mod tests {
         assert!(first.mem_total_mb > first.mem_used_mb && first.mem_used_mb > 0.0, "{first:?}");
         assert_eq!(first.cpu_pct, None, "nothing to compare with yet");
         assert_eq!(s.system(), Some(first), "cached");
+        let p = pressure().expect("Windows says how much is committed");
+        assert!(p.limit_mb >= p.commit_mb && p.commit_mb > 0 && p.avail_mb > 0, "{} {} {}", p.commit_mb, p.limit_mb, p.avail_mb);
     }
 
     #[test]

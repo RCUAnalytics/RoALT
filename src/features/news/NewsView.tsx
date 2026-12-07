@@ -18,13 +18,10 @@ import "./news.css";
 type Source = FeedItem["source"];
 const SOURCES: Source[] = ["roalt", "devforum", "newsroom", "client"];
 const LABEL = { roalt: "news.src.roalt", devforum: "news.src.devforum", newsroom: "news.src.newsroom", client: "news.src.client" } as const;
-/** Lines a release shows before "All notes". */
 const SHORT = 6;
 const DAY = 24 * 60 * 60_000;
-/** Leaving News marks what it showed as read (`NewsView`). */
 let leaving = 0;
 
-/** "3 h ago" within a week, else the date; a month alone (the newsroom) as month and year. */
 function when(published: string, now: number) {
   if (!published) return "";
   const ms = Date.parse(published);
@@ -38,7 +35,6 @@ function open(item: FeedItem) {
   if (item.url) openUrl(item.url).catch(toastError);
 }
 
-/** The newest RoALT release: its notes, and the update when this is the version on offer. */
 function Lead({ item, now }: { item: FeedItem; now: number }) {
   const offer = useUpdateOffer();
   const update = useUpdateInstall(offer);
@@ -95,7 +91,6 @@ function Lead({ item, now }: { item: FeedItem; now: number }) {
   );
 }
 
-/** Who sponsors RoALT, said to be so; it opens RoALT's own page that sends on to them. */
 function SponsorCard({ sponsor }: { sponsor: Sponsor }) {
   return (
     <button type="button" className="panel news-sponsor" onClick={() => openUrl(SPONSOR_LINK).catch(toastError)}>
@@ -123,7 +118,6 @@ function Row({ item, now }: { item: FeedItem; now: number }) {
       </span>
     </>
   );
-  // The client update has nowhere to go: RoALT already uses it.
   if (!item.url) return <div className="news-row" data-unread={item.unread || undefined}>{body}</div>;
   return (
     <button type="button" className="news-row" data-unread={item.unread || undefined} data-tip={t("news.open")} onClick={() => open(item)}>
@@ -132,12 +126,8 @@ function Row({ item, now }: { item: FeedItem; now: number }) {
   );
 }
 
-/** Home's News tab: RoALT's newest release up front, then everything, newest first, by source.
- * Leaving it marks what it showed as read. */
 export function NewsView() {
   const { items, unread, failed, query, off } = useNewsFeed();
-  // Asked for only while the switch is on; no sponsor (or none read) shows nothing. Off hides one
-  // already read too: Settings › About asks for the supporters' names with the same answer.
   const showSponsor = useSettings().data?.showSponsor ?? false;
   const extras = useExtras(showSponsor).data;
   const sponsor = showSponsor ? extras?.sponsor : null;
@@ -145,7 +135,7 @@ export function NewsView() {
   const now = Date.now();
   const shownIds = useRef<string[]>([]);
   shownIds.current = items.map((i) => i.id);
-  // A tick late, and called off by a mount in between: a remount (React's dev double mount) isn't leaving.
+  // A tick late: React's dev double mount isn't leaving.
   useEffect(() => {
     clearTimeout(leaving);
     return () => {

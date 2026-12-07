@@ -1,11 +1,3 @@
-//! Strict allowlist command dispatcher for RoALT Remote Dashboard.
-//!
-//! Security invariants:
-//! - Only commands explicitly listed in `RemoteCommand` can ever execute.
-//! - Cookies, vault passwords, recovery codes, cookie exports, and account add/remove are never exposed.
-//! - `RemoteRole::Readonly` devices are rejected before any mutating command runs.
-//! - Vault lock state is enforced by the underlying `commands::*` functions and checked upfront.
-
 use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
@@ -42,8 +34,6 @@ fn bulk_first_page(progress: &BulkProgress, more: &mut Pages) -> RemoteBulk {
     bulk
 }
 
-/// A full snapshot of RoALT's state for an authenticated remote viewer, then the rest of each of
-/// its lists. Only what the dashboard shows: never cookies, vault secrets, notes or link codes.
 pub fn build_snapshot(app: &AppHandle, pc_name: &str, role: RemoteRole) -> Vec<RemoteEvent> {
     let s = app.state::<App>();
     let vault_locked = s.vault.is_locked();
@@ -51,7 +41,6 @@ pub fn build_snapshot(app: &AppHandle, pc_name: &str, role: RemoteRole) -> Vec<R
     let mut more = Pages::default();
     let accounts = accounts_first_page(app, &mut more);
     let groups = groups_first_page(app, &mut more);
-    // Favourites contain encrypted link targets: empty while vault is locked.
     let favourites = if vault_locked {
         Vec::new()
     } else {
@@ -85,7 +74,6 @@ pub fn build_snapshot(app: &AppHandle, pc_name: &str, role: RemoteRole) -> Vec<R
     more.after(|batch| RemoteEvent::Snapshot { batch, data })
 }
 
-/// `AccountsUpdated` with the first pages of accounts and groups, then the rest.
 pub fn accounts_events(app: &AppHandle) -> Vec<RemoteEvent> {
     let mut more = Pages::default();
     let accounts = accounts_first_page(app, &mut more);
@@ -93,14 +81,12 @@ pub fn accounts_events(app: &AppHandle) -> Vec<RemoteEvent> {
     more.after(|batch| RemoteEvent::AccountsUpdated { batch, accounts, groups })
 }
 
-/// `InstancesUpdated` with the first page of clients, then the rest.
 pub fn instances_events(app: &AppHandle) -> Vec<RemoteEvent> {
     let mut more = Pages::default();
     let instances = instances_first_page(app, &mut more);
     more.after(|batch| RemoteEvent::InstancesUpdated { batch, instances })
 }
 
-/// `MetricsUpdated` with the first page of client metrics, then the rest.
 pub fn metrics_events(app: &AppHandle) -> Vec<RemoteEvent> {
     let s = app.state::<App>();
     let mut more = Pages::default();
@@ -110,7 +96,6 @@ pub fn metrics_events(app: &AppHandle) -> Vec<RemoteEvent> {
     more.after(|batch| RemoteEvent::MetricsUpdated { batch, metrics, system_usage, windows_locked, vault_locked, shutdown_at })
 }
 
-/// `BulkProgress` with the first page of its items, then the rest.
 pub fn bulk_events(progress: &BulkProgress) -> Vec<RemoteEvent> {
     let mut more = Pages::default();
     let progress = bulk_first_page(progress, &mut more);
@@ -144,7 +129,6 @@ fn parse_show(raw: &str) -> Option<Show> {
     }
 }
 
-/// Validates role/vault permissions and executes one allowlisted `RemoteCommand`.
 pub async fn execute(
     app: &AppHandle,
     device_label: &str,
@@ -158,8 +142,11 @@ pub async fn execute(
 
     match cmd {
         RemoteCommand::Ping => ok_res(req_id, json!({ "pong": true })),
-        RemoteCommand::RequestSnapshot | RemoteCommand::SubscribePreviews { .. } | RemoteCommand::PreviewAck { .. } => {
-            // Handled directly by the session loop in `remote::mod`.
+        RemoteCommand::RequestSnapshot
+        | RemoteCommand::SubscribePreviews { .. }
+        | RemoteCommand::PreviewAck { .. }
+        | RemoteCommand::PushSubscribe { .. }
+        | RemoteCommand::PushUnsubscribe => {
             ok_res(req_id, json!({ "ok": true }))
         }
         RemoteCommand::TargetParse { input } => {
@@ -323,6 +310,9 @@ async fn launch_favourite(app: &AppHandle, favourite_id: i64, account_ids: Vec<i
     let fav = commands::favourite_of(&s, row)?;
     let ids = if account_ids.is_empty() { commands::favourite_accounts(&s, &fav)? } else { account_ids };
     let fps_cap = fps_cap.or(fav.options.fps_cap);
+    if !ids.is_empty() {
+        commands::apply_favourite_profile(app, fav.options.profile.as_ref())?;
+    }
     match ids.as_slice() {
         [] => Err(AppError::Invalid("This favourite has no accounts. Select accounts first.".into())),
         [one] => Ok(json!({ "launch": commands::launch(app.clone(), app.state::<App>(), *one, fav.target, fps_cap).await? })),
@@ -347,11 +337,6 @@ pub fn is_release(cmd: &RemoteCommand) -> bool {
     }
 }
 
-/// A finger into one client from session `owner` of paired `device`. Run straight from the session loop, not spawned:
-/// the input worker gets events in the order they came, so a lift never overtakes its touch. A
-/// release passes even while Windows is locked (on its own budget, `DeviceBudget::releases`), and
-/// only lets go of what that session holds; a view-only session holds nothing, so its releases do
-/// nothing.
 pub fn input(app: &AppHandle, owner: uuid::Uuid, device: uuid::Uuid, role: RemoteRole, req_id: u32, cmd: RemoteCommand) -> RemoteEvent {
     use crate::instances::remote_input::{self as ri, Phase};
     let release = is_release(&cmd);
@@ -398,7 +383,6 @@ pub fn input(app: &AppHandle, owner: uuid::Uuid, device: uuid::Uuid, role: Remot
     queued(req_id, sent)
 }
 
-/// The client a press goes to; a lift goes through even once the tracker lost the client's window.
 fn input_client(tracker: &crate::instances::Tracker, id: &str, release: bool) -> Option<crate::instances::remote_input::Client> {
     if release { Some(crate::instances::remote_input::Client::NONE) } else { tracker.window_client(id) }
 }
@@ -420,6 +404,10 @@ mod tests {
         assert!(RemoteCommand::Ping.is_readonly());
         assert!(RemoteCommand::RequestSnapshot.is_readonly());
         assert!(RemoteCommand::SubscribePreviews { targets: vec![] }.is_readonly());
+        assert!(RemoteCommand::PushUnsubscribe.is_readonly());
+        assert!(
+            RemoteCommand::PushSubscribe { endpoint: String::new(), p256dh: String::new(), auth: String::new(), vapid: String::new() }.is_readonly()
+        );
         assert!(RemoteCommand::PreviewAck { instance_id: String::new(), seq: 0 }.is_readonly());
         assert!(RemoteCommand::TargetParse { input: "123".into() }.is_readonly());
 

@@ -2,15 +2,4 @@
 import type { Suggestion } from "./Suggestion";
 import type { Tier } from "./Tier";
 
-/**
- * The projection for `n` clients like the measured ones, and what to turn on for it.
- */
-export type Advice = { n: number, tier: Tier, 
-/**
- * Projected share of the RAM and of the CPU (1: all of it).
- */
-ramRatio: number, cpuRatio: number, 
-/**
- * How many such clients stay under 85 % (`TIGHT_BELOW`) of both; None: nothing to go by.
- */
-room: number | null, suggestions: Array<Suggestion>, };
+export type Advice = { n: number, tier: Tier, ramRatio: number, cpuRatio: number, room: number | null, suggestions: Array<Suggestion>, };

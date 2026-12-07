@@ -4,14 +4,9 @@ import { FOCUSABLE } from "../a11y";
 import { DUR, EASE, Morph, SPRING, TWEEN, useReducedMotionFlag } from "../motion";
 import { useAnchor } from "../Popover";
 
-/** A live activity growing out of the island (a launch, running clients, a notice). It opens its
- * sheet below; the sheet's keys and focus are the popover's own, and focus comes back here when it
- * closes. `show` false: it shrinks back into the island. */
 export function Capsule({ show, label, layoutId, sheetLabel, sheet, children }: {
   show: boolean;
-  /** The capsule's accessible name (its contents are visual). */
   label: string;
-  /** For a shared element that flies in (the launch: `live:launch`). */
   layoutId?: string;
   sheetLabel: string;
   sheet: (close: () => void) => ReactNode;
@@ -19,14 +14,12 @@ export function Capsule({ show, label, layoutId, sheetLabel, sheet, children }: 
 }) {
   const anchor = useAnchor();
   const [open, setOpen] = useState(false);
-  // While its button flies in from elsewhere (a layout handoff), the clip that lets it grow out of
-  // the island would hide the flight. Not while leaving: an exiting child keeps its old callbacks.
+  // Not while leaving: an exiting child keeps its old callbacks, so they read a ref.
   const [flying, setFlying] = useState(false);
   const showing = useRef(show);
   showing.current = show;
   const reduced = useReducedMotionFlag();
   const id = anchor.name.slice(2);
-  // The sheet is a dialog: opening it takes the focus in (closing gives it back, natively).
   useEffect(() => {
     if (!open) return;
     const raf = requestAnimationFrame(() => {
@@ -47,20 +40,17 @@ export function Capsule({ show, label, layoutId, sheetLabel, sheet, children }: 
           style={{ overflow: flying ? "visible" : "clip", overflowClipMargin: 6 }}
           initial={{ width: 0, opacity: 0 }}
           animate={{ width: "auto", opacity: 1, transition: { width: reduced ? { duration: 0 } : SPRING.size, opacity: TWEEN.fade } }}
-          // Leaving is shorter than arriving: a short tween, a little past the fade.
           exit={{ width: 0, opacity: 0, transition: { width: reduced ? { duration: 0 } : { duration: DUR.exit / 1000 + 0.06, ease: EASE.in }, opacity: TWEEN.exit } }}
         >
           <span className="island-sep" aria-hidden="true" />
           <motion.button
             type="button"
             layoutId={layoutId}
-            // Measured only when it mounts (the fly-in), never as its text changes: a layout
-            // animation would scale the button, squashing its text and ends at every step. Unique
-            // per capsule: motion skips a handoff between two elements with the same dependency.
+            // Not as its text changes: a layout animation would scale the button and squash its text.
+            // Unique per capsule: motion skips a handoff between two elements with the same dependency.
             layoutDependency={anchor.name}
             onLayoutAnimationStart={() => showing.current && setFlying(true)}
             onLayoutAnimationComplete={() => setFlying(false)}
-            // The fly-in travels on the gentle spring (the only layout animation it runs).
             transition={{ layout: SPRING.gentle }}
             className="island-capsule"
             data-rove
@@ -71,8 +61,6 @@ export function Capsule({ show, label, layoutId, sheetLabel, sheet, children }: 
             popoverTarget={id}
             style={anchor.style}
           >
-            {/* Its words change as it goes (a count, a step): the width springs, so the centred
-                island glides rather than jumps. */}
             <Morph axis="width" innerClassName="gap-2">
               {children}
             </Morph>
@@ -95,8 +83,8 @@ export function Capsule({ show, label, layoutId, sheetLabel, sheet, children }: 
   );
 }
 
-/** A progress ring for a capsule (a batch's share done). */
-export function Ring({ value, size = 16 }: { value: number; size?: number }) {
+export function Ring({ value }: { value: number }) {
+  const size = 16;
   const r = (size - 3) / 2;
   const c = 2 * Math.PI * r;
   return (

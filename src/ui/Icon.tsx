@@ -1,8 +1,7 @@
 import { useId } from "react";
 import { isRtl } from "../i18n";
 
-// 16px outline icons: 1.5px strokes with round caps and joins, one consistent set. Dots are drawn as
-// zero-length strokes (round caps make them circles).
+// Dots are zero-length strokes: round caps draw them as circles.
 const paths = {
   search: <><circle cx="7" cy="7" r="4.5" /><path d="M10.4 10.4 14 14" /></>,
   sun: <><circle cx="8" cy="8" r="2.9" /><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" /></>,
@@ -63,7 +62,6 @@ const paths = {
       <circle cx="6" cy="12" r="1.1" /><circle cx="10" cy="12" r="1.1" />
     </g>
   ),
-  // New in the island redesign.
   tools: <path d="M10.3 2.6a3.2 3.2 0 0 0-3.9 4.1L2.9 10.2a1.45 1.45 0 0 0 2.05 2.05l3.5-3.5a3.2 3.2 0 0 0 4.1-3.9l-1.95 1.95-1.85-.4-.4-1.85z" />,
   terminal: <><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2" /><path d="M4.6 6.4 6.6 8.2l-2 1.8M8.6 10h3" /></>,
   shield: <path d="M8 1.8 13 3.6v4.1c0 3.1-2.1 5.4-5 6.5-2.9-1.1-5-3.4-5-6.5V3.6z" />,
@@ -81,7 +79,6 @@ const paths = {
   layoutTop: <><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2" /><path d="M1.8 6.4h12.4" /></>,
   back: <path d="M10 3.5 5.5 8l4.5 4.5" />,
   clock: <><circle cx="8" cy="8" r="6" /><path d="M8 4.8V8l2.2 1.4" /></>,
-  // Discord's mark (a brand glyph, filled; drawn on 24 units and scaled to 16).
   discord: (
     <path
       fill="currentColor"
@@ -94,7 +91,6 @@ const paths = {
 
 export type IconName = keyof typeof paths;
 
-/** Icons that point along the reading direction mirror right to left. */
 const MIRRORED = new Set<IconName>(["back", "signin"]);
 
 export function Icon({ name, size = 16, fill = false, className }: { name: IconName; size?: number; fill?: boolean; className?: string }) {
@@ -118,7 +114,6 @@ export function Icon({ name, size = 16, fill = false, className }: { name: IconN
   );
 }
 
-/** Window caption glyphs (10px, as Windows draws them). */
 export function CaptionGlyph({ name }: { name: "minimize" | "maximize" | "restore" | "close" }) {
   return (
     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" aria-hidden="true">
@@ -135,14 +130,12 @@ export function CaptionGlyph({ name }: { name: "minimize" | "maximize" | "restor
   );
 }
 
-/** The RoALT mark: an accent square under the tilted tile (src-tauri/icons/app-icon.svg); with
- * `snowflake`, the seasonal mark's icy flake in place of the square. */
-export function Logo({ size = 18, snowflake = false }: { size?: number; snowflake?: boolean }) {
+export function Logo({ snowflake = false }: { snowflake?: boolean }) {
   const id = useId();
   const hole = `${id}hole`;
   const ice = `${id}ice`;
   return (
-    <svg width={size} height={size} viewBox="0 0 18 18" aria-hidden="true">
+    <svg width={18} height={18} viewBox="0 0 18 18" aria-hidden="true">
       {snowflake ? (
         <>
           <linearGradient id={ice} gradientUnits="userSpaceOnUse" x1="192" y1="162" x2="572" y2="602">
@@ -164,7 +157,6 @@ export function Logo({ size = 18, snowflake = false }: { size?: number; snowflak
       )}
       <mask id={hole}>
         <rect width="18" height="18" fill="#fff" />
-        {/* In the tile's own (rotated) space. */}
         <rect x="10.3" y="10.3" width="2.4" height="2.4" rx="0.5" fill="#000" />
       </mask>
       <rect transform="rotate(15 11.5 11.5)" x="7.5" y="7.5" width="8" height="8" rx="1.6" fill="var(--fg-3)" mask={`url(#${hole})`} />

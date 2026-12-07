@@ -1,6 +1,3 @@
-/**
- * Multiplexed multi-PC E2EE WebSocket transport and QR/Manual pairing flows.
- */
 import {
   buildHandshake,
   bytesToUuid,
@@ -125,14 +122,10 @@ function inFlight(t: PreviewTargets, now: number): boolean {
   return now - t.changedAt < (t.confirmed ? PREVIEW_GRACE_MS : PREVIEW_ASK_MS);
 }
 
-/** Full-jitter exponential backoff: 0.5 s plus a random share of a cap that doubles from 2 s up to 60 s. */
 export function reconnectDelay(attempt: number, random = Math.random): number {
   return Math.round(500 + random() * Math.min(60_000, 2_000 * 2 ** Math.min(attempt, 5)));
 }
 
-/** The backoff step after a socket closed that stayed open `upMs`: as the PC does, only a
- * connection that lasted `STABLE_MS` starts over, and then at a wider step, so a relay that
- * accepts and drops sockets doesn't keep every dashboard retrying every second. */
 export function backoffAfterClose(attempt: number, upMs: number): number {
   return upMs >= STABLE_MS ? AFTER_STABLE_ATTEMPT : attempt;
 }
@@ -147,7 +140,6 @@ function randomReqId(): number {
   return crypto.getRandomValues(new Uint32Array(1))[0];
 }
 
-/** Manages 1 multiplexed WebSocket per unique relay URL across all paired PCs. */
 export class RemoteManager {
   private sockets = new Map<string, WebSocket>();
   private reconnectTimers = new Map<string, number>();
@@ -161,9 +153,7 @@ export class RemoteManager {
   private closed = false;
   private upgradeRequired = false;
   private relayIssue: RelayIssue | null = null;
-  /** Each PC's relay messages run in order (its handshake or first snapshot must not race the `pc_online` that set its session up), apart from every other PC's. */
   private inbound = new Map<string, InboundQueue>();
-  /** Each PC's seals and sends go out one at a time, so frames reach it in sequence-number order; PCs don't wait on each other. */
   private outbound = new Map<string, Promise<void>>();
   private strikes = new Map<string, Strikes>();
   private pendingAcks = new Map<string, PendingAck>();
@@ -185,8 +175,6 @@ export class RemoteManager {
   private frames = new Map<string, { jpeg: Blob; seq: number }>();
   private watchers = new Map<string, PreviewWatcher>();
   private previewTargets = new Map<string, PreviewTargets>();
-  /** The PC lets one device in from `TABS_PER_PC` sessions at once, so this browser's tabs share
-   * that many slots per PC and a tab without one never subscribes, instead of evicting another. */
   private tabSlots = new Map<string, TabSlot>();
   private livenessTimer: number;
 
@@ -631,7 +619,6 @@ export class RemoteManager {
     this.handshakeTimers.delete(pcId);
   }
 
-  /** Counts a frame the PC should not have sent; too many in a short time end its session. */
   private strike(pcId: string) {
     const now = Date.now();
     const s = this.strikes.get(pcId);
@@ -956,7 +943,6 @@ export class RemoteManager {
 
     const key = `${rt.pc.pcId}/${instanceId}`;
     const prev = rt.previews[instanceId];
-    // A frame without a picture only updates the status; a minimized window keeps its last picture.
     const picture = jpeg.length > 0 || (status === 1 && !!prev?.picture);
     if (jpeg.length === 0 && !picture) this.frames.delete(key);
     if (!prev || prev.status !== status || prev.picture !== picture) {
@@ -987,9 +973,6 @@ export class RemoteManager {
     watcher.busy = false;
   }
 
-  /** Acks each picture right away while the PC's `PREVIEW_ACKS_PER_SEC` budget lasts (the PC never
-   * sends more pictures than that), else once a token frees up, for the newest picture (it covers
-   * the older ones), so a PC flooding tiny frames can't make this tab flood the relay with acks. */
   private ackPreview(pcId: string, instanceId: string, seq: number) {
     const key = `${pcId}/${instanceId}`;
     const pending = this.pendingAcks.get(key);
@@ -1012,7 +995,6 @@ export class RemoteManager {
     this.pendingAcks.set(key, ack);
   }
 
-  /** Takes an ack token for `pcId` (0) or says how many ms until one is free. */
   private ackWait(pcId: string): number {
     const now = Date.now();
     const b = this.ackBudgets.get(pcId) ?? { tokens: PREVIEW_ACKS_PER_SEC, at: now };
@@ -1028,7 +1010,6 @@ export class RemoteManager {
     for (const key of this.frames.keys()) if (key.startsWith(`${pcId}/`)) this.frames.delete(key);
   }
 
-  /** Calls `draw` with each new picture of the instance (the newest one first, if any); returns the unsubscribe. */
   watchPreview(pcId: string, instanceId: string, draw: (jpeg: Blob) => Promise<void>): () => void {
     const key = `${pcId}/${instanceId}`;
     const watcher: PreviewWatcher = { draw, busy: false, next: null };
@@ -1040,7 +1021,6 @@ export class RemoteManager {
     };
   }
 
-  /** Sends an encrypted RPC command to `pcId` and awaits its `RpcResult` from that same PC. */
   async rpc<T = unknown>(pcId: string, cmd: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
     this.channel(pcId);
     let reqId = randomReqId();
@@ -1084,9 +1064,6 @@ export class RemoteManager {
     await sent;
   }
 
-  /** Updates live preview subscriptions for a PC (retried until the PC confirms them); frames for
-   * any other instance are dropped. Those of instances asked for before are struck once they are
-   * no longer in flight (`inFlight`): asking again before the PC confirmed keeps the first ask's time. */
   setPreviewTargets(pcId: string, targets: RemotePreviewTarget[]) {
     const keep = new Set(targets.map((t) => t.instanceId));
     const prev = this.previewTargets.get(pcId);
@@ -1150,14 +1127,11 @@ const MAX_PC_NAME = 64;
 
 type PairOuter = { mode?: unknown; pairId?: unknown; pcEphemPubB64?: unknown; blob?: unknown };
 type PairJoin = (pairId: string, msg: Record<string, unknown>) => void;
-/** A verified ack, and the message that accepts it. */
 type PairAccepted = { pc: PairedPc; pairId: string; pairKey: CryptoKey; done: () => Promise<Record<string, unknown>> };
 export type PairFlow = {
   first: { pairId: string; msg: Record<string, unknown> };
   step: (outer: PairOuter, join: PairJoin) => Promise<PairAccepted | null>;
 };
-/** A PC whose ack checked out. Nothing is stored and the PC enrolls nothing until `confirm`, which
- * the dashboard calls only after the user said yes (for a manual code: that both codes match). */
 export type PairOffer = { pc: PairedPc; sas: string | null; confirm: () => Promise<PairedPc> };
 export type PairTask = { promise: Promise<PairOffer>; cancel: () => void };
 
@@ -1175,7 +1149,6 @@ function pairErrText(code: string | undefined, texts: PairTexts): string {
   return texts.notFound;
 }
 
-/** Validates the PC's sealed ack and its signature over this pairing's transcript before anything is stored. */
 export async function readPairAck(
   pairKey: CryptoKey,
   pairId: string,
@@ -1210,8 +1183,6 @@ export async function readPairAck(
   };
 }
 
-/** Whether `blob` is the PC's `{mode:"enrolled"}` sealed under this pairing's key (`enrolled_msg` in
- * mod.rs): only that saves the pairing, so the relay can't make this browser replace a working one. */
 export async function isEnrolledBlob(pairKey: CryptoKey, pairId: string, blob: unknown): Promise<boolean> {
   if (typeof blob !== "string") return false;
   try {
@@ -1228,8 +1199,6 @@ async function sealDeviceBinding(pairKey: CryptoKey, pairId: string, transcript:
   return sealPairBlob(pairKey, DIR_VIEWER_TO_PC, pairId, enc.encode(JSON.stringify(body)));
 }
 
-/** The `done` message accepting `pc`. Re-pairing a PC this browser already has, it carries each old
- * device's signature over this transcript, so the PC drops those devices instead of keeping dead ones. */
 async function doneMessage(pairKey: CryptoKey, pairId: string, transcript: Uint8Array, pc: PairedPc): Promise<Record<string, unknown>> {
   const stored = await loadPairedPcs();
   const refusal = whyNotStored(stored, pc);
@@ -1349,8 +1318,6 @@ function pairOverRelay(relayUrl: string, texts: PairTexts, prepare: () => Promis
   };
 }
 
-/** The QR flow's messages: it answers only an ack sealed under the QR key and signed over its own
- * transcript, never a manual-code challenge. The pairId must be a real one (never a manual code). */
 export async function qrPairFlow(relayUrl: string, pairId: string, secretB64: string, label: string): Promise<PairFlow> {
   if (!PAIR_ID_RE.test(pairId) || !QR_SECRET_RE.test(secretB64)) throw new Error("This QR link is not valid. Open a fresh QR code in RoALT.");
   const pairKey = await deriveQrPairKey(fromB64Url(secretB64), pairId);
@@ -1368,7 +1335,6 @@ export async function qrPairFlow(relayUrl: string, pairId: string, secretB64: st
   };
 }
 
-/** QR-code pairing (`#pair=<pairId>.<secretB64>`): the relay never sees the secret, and the PC still has to approve. */
 export function pairWithQr(relayUrl: string, pairId: string, secretB64: string, label: string): PairTask {
   return pairOverRelay(
     relayUrl,
@@ -1378,11 +1344,6 @@ export function pairWithQr(relayUrl: string, pairId: string, secretB64: string, 
   );
 }
 
-/**
- * Manual 8-char code pairing (`ABCD-1234`): commits to the browser's ephemeral key before the PC
- * reveals its own, then shows the 6-digit SAS (over the full transcript) for the user to compare.
- * The ack only becomes an offer: the user must confirm here that both codes match.
- */
 export function pairWithManualCode(relayUrl: string, manualCode: string, label: string, onSas: (sas: string) => void): PairTask {
   let shownSas: string | null = null;
   return pairOverRelay(

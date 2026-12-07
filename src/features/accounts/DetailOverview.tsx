@@ -1,31 +1,29 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, asError, type AccountInfo, type AccountPatch, type AccountSummary, type Group, type Instance, type Presence, type ServerVisit } from "../../api";
 import { browseAs } from "../../app/navigation";
-import { groupColor, qk, useAccountInfo, useBulk, useInstances, useMultiStatus, useUpdateAccount } from "../../data";
+import { groupColor, qk, useAccountInfo, useBulk, useInstances, useMultiStatus, useSettings, useUpdateAccount } from "../../data";
 import { fmtDate, fmtList, t, type Key } from "../../i18n";
 import { Chip, Disclosure, Skeleton } from "../../ui/Bits";
 import { Button } from "../../ui/Button";
 import { Switch } from "../../ui/controls";
 import { Morph } from "../../ui/motion";
 import { num, StatGrid, type Stat } from "../../ui/StatGrid";
-import { friendly, toast, toastError } from "../../ui/Toast";
+import { copyText, friendly, toastError } from "../../ui/Toast";
 import { launchBlocked, launchOne, useLaunchStep } from "../launch/launchQueue";
 import { STATES } from "../launch/Running";
 import { Limiteds } from "./Limiteds";
-import { accountAge, ago, formatDate, PresenceStatus, Status, SWATCHES } from "./shared";
+import { checkup, type Check, type CheckState } from "./checkup";
+import { accountAge, ago, formatDate, PresenceStatus, StandingTag, Status, SWATCHES } from "./shared";
+import { signInAgain } from "./SignInAgainDialog";
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const NO_ANSWER: Key = "accounts.detail.noAnswer";
-/** A client's stage by shape too, as elsewhere: on its way a ring, in game a dot, dropped a diamond. */
 const STAGE_SHAPE: Record<Instance["state"], "ring" | "dot" | "diamond"> = { starting: "ring", joining: "ring", inGame: "dot", disconnected: "diamond", exited: "ring" };
 
-export const clip = (text: string, done: string) => writeText(text).then(() => toast(done), toastError);
 const openLink = (url: string) => openUrl(url).catch(toastError);
 
-/** A block of the detail panel; blocks are parted by a hairline. */
 export function Section({ label, children }: { label?: string; children: ReactNode }) {
   return (
     <section className="acc-sec">
@@ -35,7 +33,6 @@ export function Section({ label, children }: { label?: string; children: ReactNo
   );
 }
 
-/** A setting's words on one side, its control on the other (under them when there is no room). */
 export function Row({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
@@ -48,17 +45,17 @@ export function Row({ label, hint, children }: { label: string; hint?: ReactNode
   );
 }
 
-/** The sign-in status, when it was last checked, and a re-check (none without `onValidate`). */
 export function StatusLine({ account: a, checking, onValidate }: { account: AccountSummary; checking: boolean; onValidate?: () => void }) {
   return (
     <div className="flex items-center justify-between gap-3 min-h-7">
       <span className="flex items-center gap-2 min-w-0">
-        {/* The status keeps its word; only the time beside it gives way. */}
         <span className="flex-none">
           <Status status={a.status} checking={checking} swap />
         </span>
+        <StandingTag account={a} />
         <span className="meta truncate">
           {a.statusCheckedAt ? t("accounts.detail.checked", { when: ago(a.statusCheckedAt) }) : t("accounts.notValidated")}
+          {a.refreshedAt ? ` · ${t("accounts.detail.refreshed", { when: ago(a.refreshedAt) })}` : ""}
         </span>
       </span>
       {onValidate && (
@@ -70,20 +67,16 @@ export function StatusLine({ account: a, checking, onValidate }: { account: Acco
   );
 }
 
-/** The account at a glance: its sign-in and what to do about it, where it is, where it was, and how
- * it is organised. Roblox's own details fold away. */
 export function DetailOverview({ account: a, groups, checking, instance, onValidate, onLaunch, onRemove }: {
   account: AccountSummary;
   groups: Group[];
   checking: boolean;
-  /** Its client, while one is on its way or in a game. */
   instance?: Instance;
   onValidate: () => void;
   onLaunch: () => void;
   onRemove: () => void;
 }) {
   const info = useAccountInfo(a.id);
-  // Only info that belongs to this Roblox user (local ids can be reused after a removal).
   const d = info.data?.userId === a.userId ? info.data : undefined;
   const infoError = info.isError && !d && (
     <div className="flex flex-col items-start gap-3">
@@ -111,7 +104,6 @@ export function DetailOverview({ account: a, groups, checking, instance, onValid
             </Button>
           </div>
         ) : a.status === "valid" ? (
-          // Secondary: the header pill holds the screen's one primary.
           <Button icon="play" block onClick={onLaunch}>
             {t("common.playEllipsis")}
           </Button>
@@ -120,8 +112,13 @@ export function DetailOverview({ account: a, groups, checking, instance, onValid
             {t("accounts.menu.validate")}
           </Button>
         ) : (
-          <Button icon="signin" block onClick={() => browseAs(a.id, "login")}>
+          <Button icon="signin" block onClick={() => signInAgain([a.id])}>
             {t("accounts.detail.signInAgain")}
+          </Button>
+        )}
+        {a.standing === "warned" && (
+          <Button size="md" iconEnd="external" onClick={() => browseAs(a.id, "not-approved")}>
+            {t("accounts.standing.open")}
           </Button>
         )}
       </Section>
@@ -132,6 +129,12 @@ export function DetailOverview({ account: a, groups, checking, instance, onValid
 
       <RecentServers account={a} playing={!!instance} />
       <Organise account={a} groups={groups} />
+
+      {a.main && d && (
+        <Section label={t("accounts.checkup.title")}>
+          <Checkup account={a} d={d} />
+        </Section>
+      )}
 
       <Section>
         <Disclosure summary={t("accounts.detail.more")}>
@@ -169,7 +172,7 @@ export function PresenceBlock({ p }: { p: Presence | null }) {
             </Button>
           )}
           {job && (
-            <Button size="md" icon="copy" onClick={() => clip(job, t("accounts.detail.jobIdCopied"))}>
+            <Button size="md" icon="copy" onClick={() => copyText(job, t("accounts.detail.jobIdCopied"))}>
               {t("accounts.detail.copyJobId")}
             </Button>
           )}
@@ -179,15 +182,11 @@ export function PresenceBlock({ p }: { p: Presence | null }) {
   );
 }
 
-/** The servers this account's clients reached, newest first; a public one can be joined again. */
 export function RecentServers({ account: a, playing }: { account: AccountSummary; playing: boolean }) {
-  // instances://changed refreshes it; the slow poll catches a visit saved without an instance change (a teleport's end).
   const history = useQuery({ queryKey: qk.serverHistory(a.id), queryFn: () => api.serverHistory(a.id), staleTime: 0, refetchInterval: 60_000 });
-  // With multi-instance off a launch would end the client that runs.
   const multi = useMultiStatus().data;
   const batch = useBulk().data;
   const others = (useInstances().data ?? []).some((i) => i.state !== "exited" && i.accountId !== a.id);
-  // Launches go one at a time: the one under way says what it is doing.
   const step = useLaunchStep();
   const blocked = playing ? t("play.already") : (step ?? launchBlocked(others, multi, batch));
   const [joining, setJoining] = useState<string | null>(null);
@@ -254,7 +253,6 @@ function ServerName({ visit: v }: { visit: ServerVisit }) {
   );
 }
 
-/** What the user calls it, its groups and colour, and how it is treated. Text saves on blur or Enter. */
 function Organise({ account: a, groups }: { account: AccountSummary; groups: Group[] }) {
   const update = useUpdateAccount();
   const save = (patch: AccountPatch) => update.mutate({ id: a.id, patch });
@@ -265,7 +263,6 @@ function Organise({ account: a, groups }: { account: AccountSummary; groups: Gro
   const colourId = useId();
 
   const hexBad = hex.trim() !== "" && !HEX.test(hex.trim());
-  // A bad value stays, with its error, until it is fixed or cleared.
   const commitHex = () => {
     const v = hex.trim();
     if (v === (a.color ?? "") || hexBad) return;
@@ -362,14 +359,12 @@ function Organise({ account: a, groups }: { account: AccountSummary; groups: Gro
   );
 }
 
-/** What Roblox says about the account, as of the last ask; Refresh asks again. */
 function RobloxDetails({ account: a, d, loading, failed, fetching }: { account: AccountSummary; d?: AccountInfo; loading: boolean; failed: boolean; fetching: boolean }) {
   const qc = useQueryClient();
   const refresh = useMutation({
     mutationFn: () => api.accountInfo(a.id, true),
     onSuccess: (fresh) => {
       qc.setQueryData(qk.info(a.id), fresh);
-      // account_info just cached the new avatar URL; the list reads it from there.
       qc.invalidateQueries({ queryKey: qk.headshots });
     },
   });
@@ -383,6 +378,12 @@ function RobloxDetails({ account: a, d, loading, failed, fetching }: { account: 
       </div>
       {d && d.unavailable.length > 0 && <p className="meta">{t("accounts.detail.unavailable", { parts: fmtList(d.unavailable.map(partName)) })}</p>}
       {d ? <Info d={d} /> : loading && <InfoSkeleton />}
+      {d && !a.main && (
+        <div className="flex flex-col gap-1.5">
+          <span className="label text-fg-2">{t("accounts.checkup.title")}</span>
+          <Checkup account={a} d={d} />
+        </div>
+      )}
       <Limiteds account={a} />
       <p className="meta">{t("accounts.detail.addedOn", { date: formatDate(a.createdAt) })}</p>
     </div>
@@ -390,6 +391,7 @@ function RobloxDetails({ account: a, d, loading, failed, fetching }: { account: 
 }
 
 function Info({ d }: { d: AccountInfo }) {
+  const streamer = useSettings().data?.streamerMode ?? false;
   const joined = d.created ? new Date(d.created) : null;
   const when = joined && !Number.isNaN(joined.getTime()) ? joined : null;
   const stats: Stat[] = [
@@ -400,49 +402,79 @@ function Info({ d }: { d: AccountInfo }) {
     ["accounts.detail.joined", when ? fmtDate(when, { month: "short", year: "numeric" }) : null, when ? fmtDate(when, { dateStyle: "long" }) : undefined],
     ["accounts.detail.age", d.created ? accountAge(d.created) : null],
   ];
+  const b = badges(d);
   return (
     <>
-      <div className="flex flex-wrap gap-1.5">
-        {badges(d).map((b) => (
-          <span key={b.label} className="tag" style={b.tone ? { color: TONE[b.tone] } : undefined} title={b.title}>
-            {b.label}
-          </span>
-        ))}
-      </div>
-      <StatGrid stats={stats} />
+      {b.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {b.map((x) => (
+            <span key={x.label} className="tag" style={x.tone ? { color: TONE[x.tone] } : undefined}>
+              {x.label}
+            </span>
+          ))}
+        </div>
+      )}
+      <StatGrid stats={stats} privates={streamer ? ["accounts.detail.robux"] : []} />
       {d.description.trim() && <About text={d.description} />}
     </>
   );
 }
 
 const TONE = { on: "var(--fg)", warn: "var(--attention)" } as const;
-type Badge = { label: string; tone?: keyof typeof TONE; title?: string };
+type Badge = { label: string; tone?: keyof typeof TONE };
 
 function badges(d: AccountInfo): Badge[] {
   const out: Badge[] = [];
   if (d.isBanned) out.push({ label: t("accounts.badge.banned"), tone: "warn" });
   if (d.subscription === "plus") out.push({ label: t("accounts.badge.plus"), tone: "on" });
   if (d.subscription === "premium") out.push({ label: t("accounts.badge.premium"), tone: "on" });
-  const m = d.twoStepMethods;
-  out.push(
-    m === null
-      ? { label: t("accounts.badge.twoStepUnknown"), title: t(NO_ANSWER) }
-      : m.length
-        ? { label: t("accounts.badge.twoStepOn"), tone: "on", title: fmtList(m) }
-        : { label: t("accounts.badge.twoStepOff") },
-  );
-  out.push(
-    d.emailVerified === null
-      ? { label: t("accounts.badge.emailUnknown"), title: t(NO_ANSWER) }
-      : d.emailVerified
-        ? { label: t("accounts.badge.emailVerified"), tone: "on" }
-        : { label: t("accounts.badge.emailNotVerified") },
-  );
   if (d.verifiedBadge) out.push({ label: t("accounts.badge.verified"), tone: "on" });
+  if (d.ageChecked !== null) out.push(d.ageChecked ? { label: t("accounts.badge.ageChecked"), tone: "on" } : { label: t("accounts.badge.ageNotChecked") });
   return out;
 }
 
-/** Three lines, with "Show more" only when the text is actually cut. */
+const CHECK_LABEL: Record<Check["id"], Key> = {
+  twoStep: "accounts.checkup.twoStep",
+  recovery: "accounts.checkup.recovery",
+  email: "accounts.checkup.email",
+  pin: "accounts.checkup.pin",
+};
+const CHECK_MARK: Record<CheckState, ["dot" | "diamond" | "ring", string, Key]> = {
+  ok: ["dot", "var(--ok)", "accounts.checkup.ok"],
+  missing: ["diamond", "var(--attention)", "accounts.checkup.missing"],
+  unknown: ["ring", "var(--fg-3)", "accounts.checkup.unknown"],
+};
+
+function Checkup({ account: a, d }: { account: AccountSummary; d: AccountInfo }) {
+  return (
+    <div className="flex flex-col gap-2.5">
+      {a.main && <p className="meta">{t("accounts.checkup.recommended")}</p>}
+      {checkup(d).map((c) => {
+        const [shape, color, word] = CHECK_MARK[c.state];
+        return (
+          <div key={c.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+            <span className="flex-[1_1_150px] min-w-0 flex items-center gap-2">
+              <span aria-hidden="true" className="status-mark" data-shape={shape} style={{ color }} />
+              <span className="min-w-0 flex flex-col break-words">
+                <span>{t(CHECK_LABEL[c.id])}</span>
+                {c.id === "recovery" && <span className="text-[13px] text-fg-3">{t("accounts.checkup.recoveryHint")}</span>}
+              </span>
+            </span>
+            <span className="ms-auto flex flex-none items-center gap-2">
+              <span className="text-fg-2" title={c.state === "unknown" ? t(NO_ANSWER) : undefined}>{t(word)}</span>
+              {c.state === "missing" && (
+                <Button size="sm" iconEnd="external" onClick={() => browseAs(a.id, c.fix)}>
+                  {t("accounts.checkup.fix")}
+                </Button>
+              )}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function About({ text }: { text: string }) {
   const p = useRef<HTMLParagraphElement>(null);
   const [cut, setCut] = useState(false);
@@ -483,7 +515,6 @@ function InfoSkeleton() {
   );
 }
 
-/** The UI name of an AccountInfo part Roblox didn't answer for (ids from `account_info`). */
 const PARTS: Record<string, Key> = {
   profile: "accounts.part.profile",
   avatar: "accounts.part.avatar",
@@ -493,5 +524,8 @@ const PARTS: Record<string, Key> = {
   email: "accounts.part.email",
   "2-step": "accounts.part.twoStep",
   subscription: "accounts.part.subscription",
+  pin: "accounts.part.pin",
+  phone: "accounts.part.phone",
+  age: "accounts.part.age",
 };
 const partName = (id: string) => (PARTS[id] ? t(PARTS[id]) : id);

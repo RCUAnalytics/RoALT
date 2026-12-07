@@ -13,20 +13,16 @@ import { friendly, toast } from "../../ui/Toast";
 
 export type Tab = "login" | "cookie" | "many";
 
-/** The start of every .ROBLOSECURITY value: lines holding one are cookie imports. */
 const COOKIE_MARK = "_|WARNING:-DO-NOT-SHARE-THIS.";
 type Login = { username: string; password: string };
 
-/** The `user:pass` lines of pasted text (pure): split at the first ":" (a password may hold more),
- * both parts trimmed, cookie lines and lines without both parts left out, each username once. */
-export function parseLogins(text: string): Login[] {
+function parseLogins(text: string): Login[] {
   const seen = new Set<string>();
   const out: Login[] = [];
   for (const line of text.split(/\r?\n/)) {
     const at = line.indexOf(":");
     if (line.includes(COOKIE_MARK) || at < 0) continue;
     const username = line.slice(0, at).trim();
-    // Trimmed: stray spaces around pasted lines are far likelier than a password's own.
     const password = line.slice(at + 1).trim();
     if (!username || !password || seen.has(username.toLowerCase())) continue;
     seen.add(username.toLowerCase());
@@ -38,9 +34,6 @@ export function parseLogins(text: string): Login[] {
 const TABS: Tab[] = ["login", "cookie", "many"];
 const RAM_FILTER = [{ name: "Roblox Account Manager", extensions: ["json"] }];
 
-/** One step of a DialogSteps flow. It puts the focus on its own [data-first] control (else its first
- * field) as it arrives. Two frames late on purpose: DialogSteps focuses the first [data-autofocus] it
- * finds a frame after the change, and that can be in the step still leaving. */
 export function Step({ className = "", children }: { className?: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -57,9 +50,6 @@ export function Step({ className = "", children }: { className?: string; childre
   );
 }
 
-/** `group`: the group open in Accounts, offered as the one new accounts go into. `onAdded` is told
- * the group the account was put in (null: none). `firstRun`: hides the advanced cookie/bulk tabs
- * behind a toggle when opened on the default Sign-in tab so new users aren't met with cookie jargon. */
 export function AddAccountDialog({ open, startOn = "login", firstRun = false, group = null, onClose, onAdded }: {
   open: boolean;
   startOn?: Tab;
@@ -70,18 +60,13 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
 }) {
   const qc = useQueryClient();
   const groups = useGroups().data ?? [];
-  // "": no group. A group deleted meanwhile is none.
   const [into, setInto] = useState("");
   const gid = groups.some((g) => String(g.id) === into) ? Number(into) : null;
-  /** Puts `a` into the picked group, keeping the ones it has; its failure is a toast, the account stays added. */
   const file = async (a: AccountSummary) => {
     if (gid === null || a.groupIds.includes(gid)) return;
     await api.accountUpdate(a.id, { groupIds: [...a.groupIds, gid] }).catch((e) => toast(friendly(asError(e)), "error"));
   };
-  /** The accounts there are now, asked of the backend (not the page's copy, which may not be read
-   * yet: every account would then count as new). Null with no group picked: nothing to file. */
   const known = async () => (gid === null ? null : new Set((await api.accountsList()).map((a) => a.id)));
-  /** Puts every account an import added (those not in `had`) into the picked group. */
   const fileNew = async (had: Set<number> | null) => {
     if (had === null) return;
     for (const a of await api.accountsList()) if (!had.has(a.id)) await file(a);
@@ -91,7 +76,6 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
   const [direction, setDirection] = useState<1 | -1>(1);
   const [error, setError] = useState<string | null>(null);
   const [failures, setFailures] = useState<string[]>([]);
-  // While rendering, not in an effect: Dialog focuses a field of the panel that shows when it opens.
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) {
     setWasOpen(open);
@@ -103,14 +87,12 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
       setInto(group === null ? "" : String(group));
     }
   }
-  // Closed while its request ran: the account is still added, but the app stays where it is.
   const stillOpen = useRef(open);
   stillOpen.current = open;
   const [waiting, setWaiting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cookie, setCookie] = useState("");
   const [many, setMany] = useState("");
-  // The sign-in under way of a `user:pass` import; `stop` is true unless one runs (or once it should end).
   const [queue, setQueue] = useState<{ n: number; total: number; name: string } | null>(null);
   const stop = useRef(true);
 
@@ -120,7 +102,6 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
     setMany("");
     setError(null);
     setFailures([]);
-    // Closed mid-import: no more sign-in windows, and the open one goes.
     if (!stop.current) {
       stop.current = true;
       void api.accountLoginCancel().catch(() => {});
@@ -161,7 +142,7 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
   async function paste(e: FormEvent) {
     e.preventDefault();
     const value = cookie;
-    setCookie(""); // the field never keeps a submitted cookie
+    setCookie("");
     if (!value.trim() || busy) return;
     setError(null);
     setBusy(true);
@@ -188,14 +169,12 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
       toast(text);
       onClose();
     } else {
-      // Keep the dialog open whenever any entry failed so the user can see which lines failed.
       if (r.added + r.updated > 0) toast(text);
       setError(text);
       setFailures(r.failures ?? []);
     }
   };
 
-  /** Pasted lists and Roblox Account Manager files both go one cookie at a time. */
   async function runImport(run: () => Promise<ImportReport>) {
     setError(null);
     setFailures([]);
@@ -215,18 +194,15 @@ export function AddAccountDialog({ open, startOn = "login", firstRun = false, gr
   function pasteMany(e: FormEvent) {
     e.preventDefault();
     const value = many;
-    setMany(""); // as with one cookie, the field never keeps what was submitted
+    setMany("");
     if (!value.trim() || busy) return;
     const logins = parseLogins(value);
     runImport(async () => {
-      // Cookies first (also what says "nothing found" when there is neither), then the sign-ins.
       const r = value.includes(COOKIE_MARK) || !logins.length ? await api.accountsImportCookies(value) : { added: 0, updated: 0, skipped: 0, failed: 0, settings: null, failures: [] };
       return logins.length ? signInEach(logins, r) : r;
     });
   }
 
-  /** One Roblox sign-in window after another, each filled in from its line; the user finishes each
-   * (captcha, Log In) or closes it to skip. Stop ends it after the open one. */
   async function signInEach(logins: Login[], r: ImportReport) {
     const had = new Set((qc.getQueryData<AccountSummary[]>(qk.accounts) ?? []).map((a) => a.id));
     const list = [...(r.failures ?? [])];

@@ -5,24 +5,29 @@ import { api, asError, type AccountSummary, type Favourite, type GameInfo, type 
 import { qk, useInstances, useSetSettings, useSettings } from "../../data";
 import { fmtList, t } from "../../i18n";
 import { Skeleton } from "../../ui/Bits";
+import { overlayOpen } from "../../ui/a11y";
 import { Button } from "../../ui/Button";
 import { DUR, riseIn, STAGGER, staggerDelay, Swap, useFlip, useFreshItems } from "../../ui/motion";
 import { friendly, toastError } from "../../ui/Toast";
 import { Counted } from "../accounts/AccountsToolbar";
 import { isRunning, useNow } from "../launch/Running";
 import { AccountTabs } from "./AccountTabs";
-import { cardFlex, ClientCard, clientName, type GripProps } from "./ClientCard";
+import { cardFlex, ClientCard, clientName, type CardActions, type GripProps } from "./ClientCard";
 import { ClientMenu, closeKey, type MenuAt } from "./ClientMenu";
 import { EndedPanel } from "./Ended";
 import { homeSorted, reordered, useHomeDetailed, useHomeSizes, type HomeTabs } from "./homeLayout";
 import { HomeToolbar, type Fold } from "./HomeToolbar";
 import { LimitsDialog } from "./LimitsDialog";
 import { usePreviewFps } from "./previewFps";
-import { Trouble } from "./Trouble";
+import { AwayCard } from "./AwayCard";
+import { NeedsYou } from "./NeedsYou";
+import { Preflight } from "./Preflight";
+import { pick, pruned } from "./selection";
+import { SelectionBar } from "./SelectionBar";
+import { MultiBroken, Trouble } from "./Trouble";
 import { useGridDrag } from "./useGridDrag";
 import { Welcome } from "./Welcome";
 
-/** True once `on` has lasted `ms`: a quick load shows no placeholder at all. */
 function useLate(on: boolean, ms: number) {
   const [late, setLate] = useState(false);
   useEffect(() => {
@@ -33,14 +38,11 @@ function useLate(on: boolean, ms: number) {
   return late;
 }
 
-/** How far the header's width folds its pill (HomeToolbar's `fold`), kept current; null until
- * measured. Only a change of step renders. */
 function useFold(ref: RefObject<HTMLElement | null>) {
   const [fold, setFold] = useState<Fold | null>(null);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    // Steps with room to spare for longer languages; the full pill is about 1100 px in English.
     const measure = () => {
       const w = el.offsetWidth;
       setFold(w < 900 ? 3 : w < 1080 ? 2 : w < 1250 ? 1 : 0);
@@ -53,7 +55,6 @@ function useFold(ref: RefObject<HTMLElement | null>) {
   return fold;
 }
 
-/** The client list hasn't come yet: the header and three cards at their real size. */
 function Loading({ detailed }: { detailed: boolean }) {
   return (
     <div aria-busy="true" className="flex flex-col gap-6">
@@ -90,8 +91,6 @@ function LoadError({ error, busy, onRetry }: { error: unknown; busy: boolean; on
   );
 }
 
-/** The running clients: the header with its pill, what waits to come back, and the cards. The cards
- * glide when others come, go or move (useFlip), and rise in as they arrive. */
 function Clients({ accounts, home, list, running, detailed, setDetailed, extra }: {
   accounts: AccountSummary[];
   home: HomeTabs;
@@ -122,10 +121,15 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
   const fold = useFold(head);
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
-  // The key that opened the menu closes it again: the click already dismissed the popover.
+  // The popover's light dismiss already closed it on this press.
   const openMenu = (at: MenuAt) => setMenu((m) => (at.beside !== undefined && m?.from === at.from ? null : at));
   const [limitsFor, setLimitsFor] = useState<string | null>(null);
   const [closingOne, setClosingOne] = useState<ReadonlySet<string>>(new Set());
+  const [sel, setSel] = useState<ReadonlySet<string>>(new Set());
+  const anchor = useRef<string | null>(null);
+  const live = pruned(sel, ids);
+  const picked = shown.filter((i) => live.has(i.id));
+  const [limitsAlso, setLimitsAlso] = useState<string[]>([]);
   const afkOn = settings?.antiAfk.enabled ?? false;
   const inGame = running.filter((i) => i.state === "inGame").length;
   const coming = running.some((i) => i.state === "starting" || i.state === "joining" || (i.relaunching && i.state === "disconnected"));
@@ -133,7 +137,6 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
   const sub = [games.length > 0 && t("home.in", { games: fmtList(games) }), settings?.autoRejoin ? t("home.autoRejoinOn") : t("home.autoRejoinOff")].filter(Boolean).join(" ");
   const limited = list.find((i) => i.id === limitsFor);
 
-  // The first paint's cards rise one after another; later ones as they come. Glides wait till they're up.
   const fresh = useFreshItems(ids);
   const painted = useRef(false);
   useLayoutEffect(() => {
@@ -142,9 +145,8 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
     painted.current = true;
     rise.forEach((el, n) => riseIn(el, n));
     if (rise.length) hold(DUR.base + 140 + staggerDelay(rise.length - 1) * 1000);
-  }, [ids.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ids.join()]);
 
-  // Another density: every card changes size, so the grid fades and rises in instead of gliding.
   const density = (on: boolean) => {
     hold(DUR.base + 140);
     setDetailed(on);
@@ -156,7 +158,6 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
     if (grid.current) riseIn(grid.current);
   }, [detailed]);
 
-  // A drag that glides back home moves its tile too.
   const grip = (name: string): GripProps => {
     const g = drag.grip(name);
     return {
@@ -164,6 +165,62 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
       onPointerUp: (e) => (g.onPointerUp(e), hold()),
       onPointerCancel: () => (g.onPointerCancel(), hold()),
     };
+  };
+  const clearSel = () => {
+    setSel(new Set());
+    anchor.current = null;
+  };
+  const onPick = (id: string, range: boolean) => {
+    setSel(pick(live, ids, id, anchor.current, range));
+    if (!range || !ids.includes(anchor.current ?? "")) anchor.current = id;
+  };
+  const latest = useRef({ setSize, hold, openMenu, onPick, grips: new Map<string, GripProps>() });
+  const steady = useRef(new Map<string, GripProps>());
+  useLayoutEffect(() => {
+    latest.current = { setSize, hold, openMenu, onPick, grips: new Map(shown.map((i) => [i.id, grip(nameOf(i))])) };
+    for (const id of steady.current.keys()) if (!latest.current.grips.has(id)) steady.current.delete(id);
+  });
+  const [actions] = useState<CardActions>(() => {
+    const on = (id: string) => latest.current.grips.get(id);
+    return {
+      size: (accountId, w) => latest.current.setSize(accountId, w),
+      sizing: () => latest.current.hold(),
+      menu: (at) => latest.current.openMenu(at),
+      pick: (id, range) => latest.current.onPick(id, range),
+      grip: (id) => {
+        let g = steady.current.get(id);
+        if (!g) {
+          g = {
+            onPointerDown: (e) => on(id)?.onPointerDown(e),
+            onPointerMove: (e) => on(id)?.onPointerMove(e),
+            onPointerUp: (e) => on(id)?.onPointerUp(e),
+            onPointerCancel: () => on(id)?.onPointerCancel(),
+            onKeyDown: (e) => on(id)?.onKeyDown(e),
+          };
+          steady.current.set(id, g);
+        }
+        return g;
+      },
+    };
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || overlayOpen()) return;
+      if (e.target instanceof HTMLElement && e.target.matches("input:not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable]")) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setSel(new Set(ids));
+      } else if (e.key === "Escape" && live.size > 0) {
+        e.preventDefault();
+        clearSel();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+  const limitPicked = () => {
+    setLimitsAlso(picked.slice(1).map((i) => i.id));
+    setLimitsFor(picked[0].id);
   };
   const closeOne = (i: Instance, force: boolean) => {
     const key = closeKey(i);
@@ -181,11 +238,9 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
   return (
     <>
       <header ref={head} className="home-head">
-        {/* At its full width: the pill goes under it rather than cut its line short. */}
         <div className="min-w-0 flex-auto">
           <h1 className="page-title relative">
             <Swap k={inGame ? "playing" : coming ? "coming" : "none"}>
-              {/* One inline box: as a flex item of its own, the count's space would collapse. */}
               <span>{inGame ? <Counted k="home.playing" n={inGame} /> : coming ? t("home.gettingIn") : t("home.noneInGame")}</span>
             </Swap>
           </h1>
@@ -199,12 +254,15 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
           </p>
         </div>
         <div className="home-head-end">
-          {/* Once the header is measured: the pill's first size is its folded one, with no spring. */}
           {fold !== null && <HomeToolbar running={running.length} fold={fold} detailed={detailed} onDetailed={density} />}
           {extra}
         </div>
       </header>
+      <NeedsYou accounts={accounts} />
       <Trouble list={list} byId={byId} />
+      <MultiBroken />
+      <Preflight />
+      <SelectionBar picked={picked} onLimits={limitPicked} onClose={(i) => closeOne(i, false)} onClear={clearSel} />
       <span className="sr-only" aria-live="polite">{drag.moved}</span>
       <section ref={setGrid} aria-label={t("launch.running.title")} className="home-grid">
         {shown.map((i) => (
@@ -215,26 +273,33 @@ function Clients({ accounts, home, list, running, detailed, setDetailed, extra }
             detailed={detailed}
             width={sizes[i.accountId]}
             menuOpen={menu?.inst.id === i.id}
-            onSize={(w) => setSize(i.accountId, w)}
-            onSizing={hold}
-            grip={grip(nameOf(i))}
-            onMenu={openMenu}
+            actions={actions}
             closing={closingOne.has(closeKey(i))}
             afkOn={afkOn}
             defaultFps={settings?.fpsCap ?? 0}
             fps={fps}
             now={now}
+            selected={live.has(i.id)}
           />
         ))}
       </section>
-      <ClientMenu at={menu} account={menu ? byId.get(menu.inst.accountId) : undefined} onClose={closeMenu} afkOn={afkOn} closing={closingOne} onLimits={setLimitsFor} onCloseClient={closeOne} />
-      <LimitsDialog instanceId={limitsFor} name={limited ? nameOf(limited) : ""} onClose={() => setLimitsFor(null)} />
+      <ClientMenu at={menu} account={menu ? byId.get(menu.inst.accountId) : undefined} onClose={closeMenu} afkOn={afkOn} closing={closingOne} onLimits={(id) => {
+          setLimitsAlso([]);
+          setLimitsFor(id);
+        }} onCloseClient={closeOne} />
+      <LimitsDialog
+        instanceId={limitsFor}
+        name={limited ? nameOf(limited) : ""}
+        alsoIds={limitsAlso}
+        onClose={() => {
+          setLimitsFor(null);
+          setLimitsAlso([]);
+        }}
+      />
     </>
   );
 }
 
-/** Home without a tab open: the running clients, or with none the way to a first game; how the
- * client list is loading or why it failed; then what recently closed. */
 function Overview({ accounts, home, extra, onAdd, onImport, onAccounts, onPickFavourite }: {
   accounts: AccountSummary[];
   home: HomeTabs;
@@ -253,7 +318,7 @@ function Overview({ accounts, home, extra, onAdd, onImport, onAccounts, onPickFa
   const running = list.filter(isRunning);
   return (
     <>
-      {/* A refresh failed: what was there stays, with the way to ask again. */}
+      <AwayCard accounts={accounts} />
       {failed}
       {running.length > 0 ? (
         <Clients accounts={accounts} home={home} list={list} running={running} detailed={detailed} setDetailed={setDetailed} extra={extra} />
@@ -262,8 +327,13 @@ function Overview({ accounts, home, extra, onAdd, onImport, onAccounts, onPickFa
           accounts={accounts}
           toolbar={<HomeToolbar running={0} fold={0} detailed={detailed} onDetailed={setDetailed} />}
           extra={extra}
-          // A client that ended can still be waiting to come back (a crash restart, a rejoin's relaunch).
-          notice={<Trouble list={list} byId={new Map(accounts.map((a) => [a.id, a]))} />}
+          notice={
+            <>
+              <NeedsYou accounts={accounts} />
+              <Trouble list={list} byId={new Map(accounts.map((a) => [a.id, a]))} />
+              <MultiBroken />
+            </>
+          }
           onAdd={onAdd}
           onImport={onImport}
           onAccounts={onAccounts}
@@ -275,15 +345,12 @@ function Overview({ accounts, home, extra, onAdd, onImport, onAccounts, onPickFa
   );
 }
 
-/** Every running client at a glance, with a picture of its window, and the window tools; with
- * nothing running, the way to the first game. Home's tabs (News, Overview, accounts) sit above it. */
 export function DashboardView({ accounts, home, onAdd, onImport, onAccounts, onPickFavourite }: {
   accounts: AccountSummary[];
   home: HomeTabs;
   onAdd: () => void;
   onImport: () => void;
   onAccounts: () => void;
-  /** Opens Play with this favourite's target and accounts. */
   onPickFavourite?: (f: Favourite) => void;
 }) {
   return (

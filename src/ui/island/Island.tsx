@@ -8,14 +8,8 @@ import { IconSwap, Morph, prefersReducedMotion, SPRING, staggerDelay, Swap, TWEE
 import type { Box } from "../motion/liquid";
 import type { IslandGroup, IslandLeaf, IslandModel } from "./model";
 
-/** Inflated once per page life (a remount, a StrictMode double effect, a lock and unlock don't). */
 let inflated = false;
 
-/** The island: RoALT's one living control, in the title bar. Places are tiles; the current one is a
- * solid tile wearing its label (its width springs). A gray ghost glides under the pointer. A group
- * opens in place as an inset pill (✕, then its children); picking a child folds it back and the
- * group's tile turns into the child. `live` capsules (launch progress, running clients) sit at the
- * end. One Tab stop: arrows move, Alt and the arrows reorder, Esc folds an open group. */
 export function Island({ model, live }: { model: IslandModel; live?: ReactNode }) {
   const [open, setOpen] = useState<string | null>(null);
   const nav = useRef<HTMLElement>(null);
@@ -23,7 +17,6 @@ export function Island({ model, live }: { model: IslandModel; live?: ReactNode }
   const reduced = useReducedMotionFlag();
   const [first] = useState(() => !inflated);
 
-  // A new place on screen folds any open group, as does a press outside the island.
   const current = [...model.main, ...model.groups.flatMap((g) => g.children), ...model.end].find((l) => l.current)?.id;
   useEffect(() => setOpen(null), [current]);
   useEffect(() => {
@@ -48,12 +41,9 @@ export function Island({ model, live }: { model: IslandModel; live?: ReactNode }
       close(true);
       return;
     }
-    // Keys inside a capsule's open sheet (a DOM child of the island) are the sheet's own.
     if ((e.target as HTMLElement).matches("[data-rove]")) rovingKeys(e, "[data-rove]");
   };
-  // One Tab stop: the tile last focused, the current place again after each navigation, and a new
-  // one when the tile holding it goes away (a capsule ending, a group folding). Kept by hand: every
-  // tile renders tabIndex -1, and React only writes tabIndex when that prop changes.
+  // Tab stop kept by hand: React only writes tabIndex when that prop changes.
   const tiles = () => [...(nav.current?.querySelectorAll<HTMLElement>("[data-rove]") ?? [])];
   const stopOn = (stop: HTMLElement | undefined) => {
     for (const el of tiles()) {
@@ -68,8 +58,7 @@ export function Island({ model, live }: { model: IslandModel; live?: ReactNode }
   useEffect(() => {
     const root = nav.current;
     if (!root) return;
-    // Whether the focus was last in the island (a tile, a capsule's sheet). Removing the focused
-    // element moves no focus, so this outlives a capsule that shrinks away with the focus on it.
+    // Removing the focused element moves no focus, so this outlives a capsule that shrinks away with it.
     let inside = false;
     const track = (e: globalThis.FocusEvent) => void (inside = root.contains(e.target as Node));
     // A real blur (a click elsewhere) leaves the element on the page; a removal does not.
@@ -81,7 +70,6 @@ export function Island({ model, live }: { model: IslandModel; live?: ReactNode }
     document.addEventListener("focusout", left);
     const repair = new MutationObserver(() => {
       if (!tiles().some((el) => el.tabIndex === 0)) stopOn(home());
-      // The focused tile went away: the focus goes to the island's Tab stop, not to nowhere.
       if (inside && document.activeElement === document.body) tiles().find((el) => el.tabIndex === 0)?.focus();
     });
     repair.observe(root, { childList: true, subtree: true });
@@ -101,7 +89,6 @@ export function Island({ model, live }: { model: IslandModel; live?: ReactNode }
       ref={nav}
       className="island"
       aria-label={model.label}
-      // The title bar is left to right; the island runs in the app's language (arrows, reordering).
       dir={isRtl() ? "rtl" : "ltr"}
       data-tauri-drag-region="false"
       data-group-open={open ? "" : undefined}
@@ -150,7 +137,6 @@ export function Island({ model, live }: { model: IslandModel; live?: ReactNode }
   );
 }
 
-/** The label of a tile, revealed while it is current: width and opacity spring together. */
 function Label({ shown, children }: { shown: boolean; children: ReactNode }) {
   const reduced = useReducedMotionFlag();
   return (
@@ -166,7 +152,6 @@ function Label({ shown, children }: { shown: boolean; children: ReactNode }) {
   );
 }
 
-/** A tile entering as the island inflates. */
 const enterProps = (i: number | null) =>
   i === null
     ? {}
@@ -175,10 +160,8 @@ const enterProps = (i: number | null) =>
         animate: { opacity: 1, scale: 1, transition: { ...SPRING.snappy, delay: 0.12 + staggerDelay(i) } },
       };
 
-/** A tile's name with the numbers it shows (its count, its badge): those are aria-hidden. */
 const named = (leaf: IslandLeaf) => [leaf.label, leaf.count, leaf.badge || undefined].filter((x) => x !== undefined).join(", ");
 
-/** `drag`: none for a tile with a fixed place. */
 function Item({ leaf, drag, enter }: { leaf: IslandLeaf; drag?: DragProps; enter: number | null }) {
   return (
     <motion.button
@@ -217,7 +200,6 @@ function Group({ group, open, enter, onOpen, onClose }: {
   const current = group.children.find((c) => c.current);
   const icon = current?.icon ?? group.icon;
 
-  // Opened: the focus goes to the current child, else the first.
   useEffect(() => {
     if (!open) return;
     const id = requestAnimationFrame(() => {
@@ -317,9 +299,6 @@ function Child({ leaf, i, drag, onPick }: { leaf: IslandLeaf; i: number; drag?: 
   );
 }
 
-/** The island's liquid layer, under its tiles: the current place's light (a drop that flows from tile
- * to tile, `useLiquid`), the gray hover drop, and an open group's pill. A goo filter melts them
- * together where they touch; an open group that touches the light turns light too (data-linked). */
 function Drops({ row, nav }: { row: RefObject<HTMLDivElement | null>; nav: RefObject<HTMLElement | null> }) {
   const drop = useRef<HTMLSpanElement>(null);
   const group = useRef<HTMLSpanElement>(null);
@@ -329,11 +308,10 @@ function Drops({ row, nav }: { row: RefObject<HTMLDivElement | null>; nav: RefOb
   const [link] = useState(() => (which: "drop" | "group") => (box: Box | null) => {
     boxes.current[which] = box;
     const { drop: d, group: g } = boxes.current;
-    // Side by side (not the light inside the group, on a child), with no more than a hair between.
     const gap = d && g ? Math.max(g.l - d.r, d.l - g.r) : Infinity;
-    nav.current?.toggleAttribute("data-linked", gap > -1 && gap < 10);
+    const linked = gap > -1 && gap < 10;
+    if (nav.current && nav.current.hasAttribute("data-linked") !== linked) nav.current.toggleAttribute("data-linked", linked);
   });
-  // The row is the parent of this layer's parent: measured and searched through the DOM (see useLiquid).
   useLiquid(rowOf, drop, ".island-item[aria-current=page], .island-child[aria-current=page]", link("drop"));
   useLiquid(rowOf, group, ".island-group", link("group"));
   return (
@@ -352,7 +330,6 @@ function Drops({ row, nav }: { row: RefObject<HTMLDivElement | null>; nav: RefOb
   );
 }
 
-/** One gray tile that glides to whatever top-level tile the pointer (or keyboard focus) is on. */
 function HoverGhost({ row }: { row: RefObject<HTMLDivElement | null> }) {
   const x = useMotionValue(0);
   const width = useMotionValue(36);
@@ -410,7 +387,6 @@ function HoverGhost({ row }: { row: RefObject<HTMLDivElement | null> }) {
     el.addEventListener("pointerout", out);
     el.addEventListener("focusin", focus);
     el.addEventListener("focusout", hide);
-    // The island resizes as labels and groups spring: the ghost stays under its tile.
     const ro = new ResizeObserver(() => on?.isConnected && place(on, true));
     ro.observe(el);
     return () => {

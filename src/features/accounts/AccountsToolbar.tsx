@@ -7,12 +7,10 @@ import { ListPresence, Num, Swap } from "../../ui/motion";
 import { PillLabel, PillSeparator, PillToolbar } from "../../ui/PillToolbar";
 import { MenuItem, MenuLabel, MenuSeparator, Popover, useAnchor } from "../../ui/Popover";
 
-/** Same as `BEFRIEND_MAX` in src-tauri/src/commands.rs, which refuses more. */
 const BEFRIEND_MAX = 20;
 const GROUP_MENU = "acc-group-menu";
 const MORE_MENU = "acc-more-menu";
 
-/** A counted phrase ("12 selected") whose number tweens to each new count. */
 export function Counted({ k, n }: { k: Key; n: number }) {
   const text = t(k, { count: n });
   const num = fmtNum(n);
@@ -27,19 +25,13 @@ export function Counted({ k, n }: { k: Key; n: number }) {
   );
 }
 
-/** The header's one pill. At rest: check, export, add. With rows ticked it morphs into what applies to
- * them; reasons for what won't work show in the line under it, never in a tooltip alone. */
 export function AccountsToolbar({ total, selected, groups, playable, friendable, mainSkipped, checking, befriending, onCheckAll, onCheck, onExport, onAdd, onPlay, onBefriend, onAddToGroup, onEdit, onRemove, onClear }: {
   total: number;
-  /** Ticked account ids. */
   selected: number[];
   groups: Group[];
-  /** How many of the ticked can launch now, and how many are signed in (Make friends). */
   playable: number;
   friendable: number;
-  /** Select-all left the MAIN account out. */
   mainSkipped: boolean;
-  /** A sign-in check runs (one at a time: the others wait for it). */
   checking: boolean;
   befriending: boolean;
   onCheckAll: () => void;
@@ -49,7 +41,6 @@ export function AccountsToolbar({ total, selected, groups, playable, friendable,
   onPlay: () => void;
   onBefriend: () => void;
   onAddToGroup: (g: Group) => void;
-  /** The ticked accounts' overrides, all at once. */
   onEdit: () => void;
   onRemove: () => void;
   onClear: () => void;
@@ -59,15 +50,11 @@ export function AccountsToolbar({ total, selected, groups, playable, friendable,
   const moreMenu = useAnchor();
   const root = useRef<HTMLDivElement>(null);
   const set = useRef<HTMLSpanElement>(null);
-  // The pill changed sets under the keyboard: the focus moves to the new set's first control (the
-  // old set is still there, leaving, so it is found by its own marker).
   useEffect(() => {
     const el = root.current;
     if (el?.contains(document.activeElement)) el.querySelector<HTMLElement>(n > 0 ? "[data-sel]" : "[data-rest]")?.focus();
-  }, [n > 0]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [n > 0]);
 
-  // Make friends, the groups and Export go into "…" while the whole selection is wider than the
-  // header (German needs far more than English); folded, they come back once that width fits.
   const [fold, setFold] = useState(false);
   const unfolded = useRef(0);
   const [, resized] = useReducer((x: number) => x + 1, 0);
@@ -84,7 +71,6 @@ export function AccountsToolbar({ total, selected, groups, playable, friendable,
       if (header.clientWidth >= unfolded.current) setFold(false);
       return;
     }
-    // The set's own width, whatever the pill's spring shows of it now, plus the pill's padding.
     const need = set.current.offsetWidth + pill.offsetWidth - (pill.firstElementChild as HTMLElement).offsetWidth;
     if (need > header.clientWidth) {
       unfolded.current = need;
@@ -102,7 +88,6 @@ export function AccountsToolbar({ total, selected, groups, playable, friendable,
 
   const groupItems =
     groups.length === 0 ? (
-      // An item, not bare text: a menu holds items only, and the keyboard lands on it and reads it.
       <div role="menuitem" aria-disabled="true" tabIndex={-1} className="menu-item max-w-64 whitespace-normal text-[13px] text-fg-3">
         {t("accounts.noGroupsMenu")}
       </div>
@@ -192,7 +177,6 @@ export function AccountsToolbar({ total, selected, groups, playable, friendable,
   return (
     <div ref={root} className="ms-auto flex flex-col items-end gap-1.5 min-w-0 max-w-full">
       <PillToolbar label={t("accounts.menu.actions")}>
-        {/* Positioned: the leaving set is lifted out over the arriving one while the pill springs. */}
         <span ref={set} className="relative inline-flex items-center gap-0.5">
           <Swap k={n > 0 ? "selection" : "rest"} variant="rise">
             {n > 0 ? selection : resting}

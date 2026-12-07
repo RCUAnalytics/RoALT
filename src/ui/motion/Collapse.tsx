@@ -3,9 +3,6 @@ import { AnimatePresence, motion } from "motion/react";
 import { useReducedMotionFlag } from "./reduced";
 import { SPRING, TWEEN } from "./tokens";
 
-/** Content that opens to its own height on a spring and closes faster, fading as it goes: a row that
- * depends on a switch, a disclosure's body, a notice. Reduced motion: the content fades, then the
- * height jumps (jumping first would leave a clip-margin sliver fading). Unmounted while closed. */
 export function Collapse({ open, className, children }: { open: boolean; className?: string; children: ReactNode }) {
   const reduced = useReducedMotionFlag();
   const height = reduced ? { duration: 0 } : SPRING.size;
