@@ -2207,5 +2207,9 @@
   "palette.kind.favourite": "즐겨찾기",
   "palette.kind.recent": "최근 게임",
   "palette.kind.client": "클라이언트",
-  "palette.show": "{name} 보기"
+  "palette.show": "{name} 보기",
+  "settings.rejoinGame": "게임에 다시 참여",
+  "settings.rejoinGameShort": "재참여와 재시작은 이 게임의 공개 서버로 들어갑니다.",
+  "settings.rejoinGameHint": "게임 링크나 플레이스 ID를 붙여넣으세요. 자동 재참여, 그리고 충돌이나 멈춤 후 자동 재시작이 실행된 서버나 링크 대신 그 게임의 공개 서버로 계정을 보냅니다. 비워 두면 원래 있던 곳으로 돌아갑니다.",
+  "settings.rejoinGamePlaceholder": "실행할 때와 같음"
 }

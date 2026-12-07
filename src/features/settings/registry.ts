@@ -99,6 +99,10 @@ const SETTINGS_ENTRIES: readonly Entry[] = [
   },
   { id: "autoRejoin", place: launching, label: "settings.autoRejoin", hint: "settings.autoRejoinHint", field: "autoRejoin", control: SWITCH, aliases: ["reconnect", "disconnect", "kick"] },
   { id: "autoRestart", place: launching, label: "settings.autoRestart", hint: "settings.autoRestartShort", more: "settings.autoRestartHint", field: "autoRestartOnCrash", control: SWITCH, aliases: ["crash", "hang", "relaunch"] },
+  {
+    id: "rejoinGame", place: launching, label: "settings.rejoinGame", hint: "settings.rejoinGameShort", more: "settings.rejoinGameHint", field: "rejoinGame",
+    control: { kind: "text", placeholder: "settings.rejoinGamePlaceholder", size: "lg" }, aliases: ["rejoin", "public", "game", "place", "server"],
+  },
   { id: "breaker", place: launching, label: "settings.breaker", more: "settings.breakerHint", field: ["breakerMax", "breakerWindowMin"], control: CUSTOM, aliases: ["breaker", "retries", "tries"] },
   {
     id: "restartEvery", place: launching, label: "settings.restartEvery", hint: "settings.restartEveryShort", more: "settings.restartEveryHint", field: "restartEveryH",

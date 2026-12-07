@@ -2343,5 +2343,9 @@
   "palette.kind.favourite": "Ulubione",
   "palette.kind.recent": "Ostatnia gra",
   "palette.kind.client": "Klient",
-  "palette.show": "Pokaż {name}"
+  "palette.show": "Pokaż {name}",
+  "settings.rejoinGame": "Ponowne dołączanie do gry",
+  "settings.rejoinGameShort": "Ponowne dołączenia i restarty trafiają na publiczny serwer tej gry.",
+  "settings.rejoinGameHint": "Wklej link do gry lub ID miejsca. Automatyczne ponowne dołączanie i restart po awarii lub zawieszeniu wyślą wtedy konto na publiczny serwer tej gry zamiast na serwer lub link, z którym zostało uruchomione. Zostaw puste, aby wracać tam, gdzie było.",
+  "settings.rejoinGamePlaceholder": "jak przy uruchomieniu"
 }

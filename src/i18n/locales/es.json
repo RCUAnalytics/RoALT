@@ -2275,5 +2275,9 @@
   "palette.kind.favourite": "Favorito",
   "palette.kind.recent": "Juego reciente",
   "palette.kind.client": "Cliente",
-  "palette.show": "Mostrar {name}"
+  "palette.show": "Mostrar {name}",
+  "settings.rejoinGame": "Volver a unirse a un juego",
+  "settings.rejoinGameShort": "Las reconexiones y reinicios van a un servidor público de este juego.",
+  "settings.rejoinGameHint": "Pega un enlace de juego o un ID de lugar. La reconexión automática y el reinicio tras un cierre o bloqueo enviarán la cuenta a un servidor público de ese juego en lugar del servidor o enlace con el que se inició. Déjalo vacío para volver a donde estaba.",
+  "settings.rejoinGamePlaceholder": "igual que al iniciar"
 }

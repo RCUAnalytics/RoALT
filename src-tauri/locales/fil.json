@@ -525,5 +525,6 @@
   "Windows wouldn't make the shortcut: {why}": "Hindi ginawa ng Windows ang shortcut: {why}",
   "Unlock RoALT, then use the shortcut again.": "I-unlock ang RoALT, saka gamitin ulit ang shortcut.",
   "Too many wrong tries. Try again in {seconds} s.": "Sobrang daming maling subok. Subukan ulit sa loob ng {seconds} s.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Mga maling subok ng pangunahing password o code sa pagbawi bago ang pag-unlock na ito: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Mga maling subok ng pangunahing password o code sa pagbawi bago ang pag-unlock na ito: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Kailangan ng game link (roblox.com/games/...) o place ID para muling sumali."
 }

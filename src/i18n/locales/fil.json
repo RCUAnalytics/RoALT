@@ -2275,5 +2275,9 @@
   "palette.kind.favourite": "Paborito",
   "palette.kind.recent": "Kamakailang laro",
   "palette.kind.client": "Client",
-  "palette.show": "Ipakita ang {name}"
+  "palette.show": "Ipakita ang {name}",
+  "settings.rejoinGame": "Muling sumali sa isang game",
+  "settings.rejoinGameShort": "Ang muling pagsali at pag-restart ay pupunta sa isang pampublikong server ng game na ito.",
+  "settings.rejoinGameHint": "Mag-paste ng game link o place ID. Ang auto-rejoin, at ang auto-restart pagkatapos ng crash o hang, ay magpapadala sa account sa isang pampublikong server ng game na iyon sa halip na sa server o link kung saan ito inilunsad. Iwanang blangko para bumalik kung saan ito dati.",
+  "settings.rejoinGamePlaceholder": "pareho sa paglunsad"
 }

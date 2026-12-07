@@ -542,5 +542,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows не создала ярлык: {why}",
   "Unlock RoALT, then use the shortcut again.": "Разблокируйте RoALT, затем снова воспользуйтесь ярлыком.",
   "Too many wrong tries. Try again in {seconds} s.": "Слишком много неверных попыток. Повторите через {seconds} с.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Неверных попыток мастер-пароля или кода восстановления перед этой разблокировкой: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Неверных попыток мастер-пароля или кода восстановления перед этой разблокировкой: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Для перезахода нужна ссылка на игру (roblox.com/games/...) или ID плейса."
 }

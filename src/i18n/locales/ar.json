@@ -2547,5 +2547,9 @@
   "palette.kind.favourite": "مفضل",
   "palette.kind.recent": "لعبة حديثة",
   "palette.kind.client": "عميل",
-  "palette.show": "إظهار {name}"
+  "palette.show": "إظهار {name}",
+  "settings.rejoinGame": "إعادة الانضمام إلى لعبة",
+  "settings.rejoinGameShort": "تذهب إعادة الانضمام وإعادة التشغيل إلى خادم عام لهذه اللعبة.",
+  "settings.rejoinGameHint": "الصق رابط لعبة أو معرّف مكان. عندها ترسل إعادة الانضمام التلقائية، وإعادة التشغيل بعد التعطل أو التجمد، الحساب إلى خادم عام لتلك اللعبة بدلًا من الخادم أو الرابط الذي شُغّل به. اتركه فارغًا للعودة إلى حيث كان.",
+  "settings.rejoinGamePlaceholder": "كما عند التشغيل"
 }

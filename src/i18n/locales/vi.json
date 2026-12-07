@@ -2207,5 +2207,9 @@
   "palette.kind.favourite": "Yêu thích",
   "palette.kind.recent": "Trò chơi gần đây",
   "palette.kind.client": "Client",
-  "palette.show": "Hiện {name}"
+  "palette.show": "Hiện {name}",
+  "settings.rejoinGame": "Vào lại một trò chơi",
+  "settings.rejoinGameShort": "Việc vào lại và khởi động lại sẽ vào một máy chủ công khai của trò chơi này.",
+  "settings.rejoinGameHint": "Dán liên kết trò chơi hoặc ID place. Tự vào lại, và tự khởi động lại sau khi bị lỗi hoặc treo, sẽ đưa tài khoản vào một máy chủ công khai của trò chơi đó thay vì máy chủ hoặc liên kết đã dùng khi khởi chạy. Để trống để vào lại chỗ cũ.",
+  "settings.rejoinGamePlaceholder": "giống lúc khởi chạy"
 }

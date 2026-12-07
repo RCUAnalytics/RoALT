@@ -311,6 +311,9 @@ pub struct Settings {
     pub launch_delay_ms: u32,
     pub auto_rejoin: bool,
     pub auto_restart_on_crash: bool,
+    // Rejoins and crash/hang restarts go to a public server of this place (its ID, digits) instead
+    // of the launch target; "" for the usual target (`instances::rejoin::effective_target`).
+    pub rejoin_game: String,
     pub stay_awake: bool,
     pub stuck_detect: bool,
     pub breaker_max: u32,
@@ -842,6 +845,7 @@ impl Default for Settings {
             launch_delay_ms: 6_000,
             auto_rejoin: false,
             auto_restart_on_crash: false,
+            rejoin_game: String::new(),
             stay_awake: true,
             stuck_detect: false,
             breaker_max: 3,
@@ -954,6 +958,8 @@ pub struct SettingsPatch {
     pub auto_rejoin: Option<bool>,
     #[ts(optional)]
     pub auto_restart_on_crash: Option<bool>,
+    #[ts(optional)]
+    pub rejoin_game: Option<String>,
     #[ts(optional)]
     pub stay_awake: Option<bool>,
     #[ts(optional)]

@@ -593,5 +593,6 @@
   "Windows wouldn't make the shortcut: {why}": "لم يُنشئ Windows الاختصار: {why}",
   "Unlock RoALT, then use the shortcut again.": "افتح قفل RoALT، ثم استخدم الاختصار مرة أخرى.",
   "Too many wrong tries. Try again in {seconds} s.": "محاولات خاطئة كثيرة جدًا. حاول مرة أخرى بعد {seconds} ث.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "محاولات كلمة المرور الرئيسية أو رمز الاسترداد الخاطئة قبل فتح القفل هذا: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "محاولات كلمة المرور الرئيسية أو رمز الاسترداد الخاطئة قبل فتح القفل هذا: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "تحتاج إعادة الانضمام إلى رابط لعبة (roblox.com/games/...) أو معرّف مكان."
 }

@@ -508,5 +508,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows ไม่ได้สร้างทางลัด: {why}",
   "Unlock RoALT, then use the shortcut again.": "ปลดล็อก RoALT แล้วใช้ทางลัดอีกครั้ง",
   "Too many wrong tries. Try again in {seconds} s.": "ลองผิดหลายครั้งเกินไป ลองอีกครั้งใน {seconds} วินาที",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "จำนวนครั้งที่ใส่รหัสผ่านหลักหรือรหัสกู้คืนผิดก่อนการปลดล็อกครั้งนี้: {n}"
+  "Wrong master password or recovery code tries before this unlock: {n}.": "จำนวนครั้งที่ใส่รหัสผ่านหลักหรือรหัสกู้คืนผิดก่อนการปลดล็อกครั้งนี้: {n}",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "การกลับเข้าต้องใช้ลิงก์เกม (roblox.com/games/...) หรือ Place ID"
 }

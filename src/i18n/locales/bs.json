@@ -2343,5 +2343,9 @@
   "palette.kind.favourite": "Favorit",
   "palette.kind.recent": "Nedavna igra",
   "palette.kind.client": "Klijent",
-  "palette.show": "Prikaži {name}"
+  "palette.show": "Prikaži {name}",
+  "settings.rejoinGame": "Ponovno pridruživanje igri",
+  "settings.rejoinGameShort": "Ponovna pridruživanja i ponovna pokretanja idu na javni server ove igre.",
+  "settings.rejoinGameHint": "Zalijepi link igre ili ID mjesta. Automatsko ponovno pridruživanje i ponovno pokretanje nakon pada ili zamrzavanja tada šalju račun na javni server te igre umjesto na server ili link s kojim je pokrenut. Ostavi prazno da se vraća tamo gdje je bio.",
+  "settings.rejoinGamePlaceholder": "kao pri pokretanju"
 }

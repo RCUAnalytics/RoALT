@@ -525,5 +525,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows skapade inte genvägen: {why}",
   "Unlock RoALT, then use the shortcut again.": "Lås upp RoALT och använd sedan genvägen igen.",
   "Too many wrong tries. Try again in {seconds} s.": "För många felaktiga försök. Försök igen om {seconds} s.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Felaktiga försök med huvudlösenord eller återställningskod före den här upplåsningen: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Felaktiga försök med huvudlösenord eller återställningskod före den här upplåsningen: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "För att återansluta behövs en spellänk (roblox.com/games/...) eller ett place-ID."
 }

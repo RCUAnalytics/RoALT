@@ -508,5 +508,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows 未能创建快捷方式：{why}",
   "Unlock RoALT, then use the shortcut again.": "请先解锁 RoALT，然后再次使用该快捷方式。",
   "Too many wrong tries. Try again in {seconds} s.": "错误次数过多。请在 {seconds} 秒后重试。",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "本次解锁前输错主密码或恢复码的次数：{n}。"
+  "Wrong master password or recovery code tries before this unlock: {n}.": "本次解锁前输错主密码或恢复码的次数：{n}。",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "重新加入需要游戏链接（roblox.com/games/...）或地点 ID。"
 }

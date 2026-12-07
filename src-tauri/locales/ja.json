@@ -508,5 +508,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows がショートカットを作成しませんでした: {why}",
   "Unlock RoALT, then use the shortcut again.": "RoALT のロックを解除してから、もう一度ショートカットを使ってください。",
   "Too many wrong tries. Try again in {seconds} s.": "間違いが多すぎます。{seconds} 秒後にもう一度お試しください。",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "今回のロック解除の前にマスターパスワードまたはリカバリーコードを間違えた回数: {n}。"
+  "Wrong master password or recovery code tries before this unlock: {n}.": "今回のロック解除の前にマスターパスワードまたはリカバリーコードを間違えた回数: {n}。",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "再参加にはゲームのリンク（roblox.com/games/...）かプレイスIDが必要です。"
 }

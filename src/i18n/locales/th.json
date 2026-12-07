@@ -2207,5 +2207,9 @@
   "palette.kind.favourite": "รายการโปรด",
   "palette.kind.recent": "เกมล่าสุด",
   "palette.kind.client": "ไคลเอนต์",
-  "palette.show": "แสดง {name}"
+  "palette.show": "แสดง {name}",
+  "settings.rejoinGame": "กลับเข้าเกม",
+  "settings.rejoinGameShort": "การกลับเข้าและการรีสตาร์ทจะเข้าเซิร์ฟเวอร์สาธารณะของเกมนี้",
+  "settings.rejoinGameHint": "วางลิงก์เกมหรือ Place ID แล้วการกลับเข้าอัตโนมัติ และการรีสตาร์ทอัตโนมัติหลังแครชหรือค้าง จะส่งบัญชีไปยังเซิร์ฟเวอร์สาธารณะของเกมนั้นแทนเซิร์ฟเวอร์หรือลิงก์ที่ใช้ตอนเปิด เว้นว่างไว้เพื่อกลับไปที่เดิม",
+  "settings.rejoinGamePlaceholder": "เหมือนตอนเปิด"
 }

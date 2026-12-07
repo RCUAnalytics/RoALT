@@ -11,7 +11,7 @@ use crate::App;
 use crate::commands::{self, notice};
 use crate::error::AppError;
 use crate::launcher::bulk::{jittered, shown_name};
-use crate::model::{AccountStatus, AccountSummary, ActivityKind, CrashKind, Instance, InstanceState, LaunchTarget, Settings, Standing};
+use crate::model::{AccountStatus, AccountSummary, ActivityKind, CrashKind, Instance, InstanceState, LaunchTarget, ParsedInput, Settings, Standing};
 
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -313,7 +313,8 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
     if let Some(why) = crate::network::blocked(s) {
         return Some(why);
     }
-    let target = effective_target(r, account.as_ref().is_some_and(|a| a.rejoin_same_server));
+    let game = s.db.settings().ok().and_then(|v| rejoin_place(&v));
+    let target = effective_target(r, account.as_ref().is_some_and(|a| a.rejoin_same_server), game);
     if let LaunchTarget::Server { job_id, .. } = &target
         && r.last_server.as_ref() == Some(&target)
     {
@@ -504,7 +505,39 @@ fn fleet_or_hold(app: &AppHandle, s: &App, hold: String) -> String {
     }
 }
 
-fn effective_target(r: &Rejoin, same_server: bool) -> LaunchTarget {
+/// The place in `settings.rejoin_game`, when one is set.
+fn rejoin_place(v: &Settings) -> Option<i64> {
+    v.rejoin_game.parse::<i64>().ok().filter(|p| *p > 0)
+}
+
+/// What `settings.rejoin_game` keeps of the text typed in: "" for none, else the place ID of a game
+/// link, a game's server link or a bare place ID (`launcher::target::parse`). Private servers,
+/// share links, users and game (universe) IDs are refused: a rejoin goes to a public server of a
+/// place, and nothing here may ask Roblox.
+pub(crate) fn parse_game(text: &str) -> crate::error::Result<String> {
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    match crate::launcher::target::parse(text) {
+        ParsedInput::Target { target: LaunchTarget::Place { place_id, .. } | LaunchTarget::Server { place_id, .. } } if place_id > 0 => {
+            Ok(place_id.to_string())
+        }
+        ParsedInput::Invalid { reason } | ParsedInput::Unsupported { reason } => Err(AppError::Invalid(reason)),
+        _ => Err(AppError::Invalid(tr!("Rejoin into needs a game link (roblox.com/games/...) or a place ID."))),
+    }
+}
+
+/// The relaunch's target. An account opted into its same server keeps it on a disconnect; else
+/// with `game` (`settings.rejoin_game`) set, a disconnect, crash or hang goes to a public server of
+/// that place; memory, timed and stuck restarts and everything else go where they did.
+fn effective_target(r: &Rejoin, same_server: bool, game: Option<i64>) -> LaunchTarget {
+    let keeps_server = same_server && r.cause == CrashKind::Disconnect && r.last_server.is_some();
+    if let Some(place_id) = game
+        && !keeps_server
+        && matches!(r.cause, CrashKind::Disconnect | CrashKind::Crash | CrashKind::Hang)
+    {
+        return LaunchTarget::Place { place_id, launch_data: None };
+    }
     if let Some(rescue) = &r.rescue {
         return rescue.clone();
     }
@@ -806,21 +839,46 @@ mod tests {
             rescue: None,
             outage: false,
         };
-        assert_eq!(effective_target(&r(&srv, false), false), srv);
-        assert_eq!(effective_target(&r(&srv, true), true), LaunchTarget::Place { place_id: 1818, launch_data: None });
+        assert_eq!(effective_target(&r(&srv, false), false, None), srv);
+        assert_eq!(effective_target(&r(&srv, true), true, None), LaunchTarget::Place { place_id: 1818, launch_data: None });
         let place = LaunchTarget::Place { place_id: 1818, launch_data: Some("hi".into()) };
-        assert_eq!(effective_target(&r(&place, true), false), place, "non-Server targets stay untouched");
+        assert_eq!(effective_target(&r(&place, true), false, None), place, "non-Server targets stay untouched");
 
         let last = LaunchTarget::Server { place_id: 1818, job_id: "job-2".into() };
         let lost = Rejoin { last_server: Some(last.clone()), ..r(&place, true) };
-        assert_eq!(effective_target(&lost, true), last, "the account opted in");
-        assert_eq!(effective_target(&lost, false), place);
-        assert_eq!(effective_target(&Rejoin { cause: CrashKind::Crash, ..lost.clone() }, true), place, "a crash keeps its target");
+        assert_eq!(effective_target(&lost, true, None), last, "the account opted in");
+        assert_eq!(effective_target(&lost, false, None), place);
+        assert_eq!(effective_target(&Rejoin { cause: CrashKind::Crash, ..lost.clone() }, true, None), place, "a crash keeps its target");
 
         let siblings = LaunchTarget::Server { place_id: 1919, job_id: "job-3".into() };
         let rescued = Rejoin { rescue: Some(siblings.clone()), ..lost };
-        assert_eq!(effective_target(&rescued, true), siblings, "a failed teleport follows its siblings first");
-        assert_eq!(effective_target(&Rejoin { last_server: None, ..rescued }, false), siblings);
+        assert_eq!(effective_target(&rescued, true, None), siblings, "a failed teleport follows its siblings first");
+        assert_eq!(effective_target(&Rejoin { last_server: None, ..rescued.clone() }, false, None), siblings);
+
+        // A game set in `rejoin_game`: disconnects, crashes and hangs go there, rescue or not...
+        let game = LaunchTarget::Place { place_id: 606_849_621, launch_data: None };
+        for cause in [CrashKind::Disconnect, CrashKind::Crash, CrashKind::Hang] {
+            assert_eq!(effective_target(&Rejoin { cause, ..rescued.clone() }, false, Some(606_849_621)), game);
+        }
+        // ...except an account kept on its server (which still follows a rescue first), and memory
+        // or timed restarts.
+        assert_eq!(effective_target(&Rejoin { rescue: None, ..rescued.clone() }, true, Some(606_849_621)), last);
+        assert_eq!(effective_target(&rescued, true, Some(606_849_621)), siblings);
+        assert_eq!(effective_target(&Rejoin { cause: CrashKind::Mem, ..rescued.clone() }, false, Some(606_849_621)), siblings);
+        assert_eq!(effective_target(&Rejoin { cause: CrashKind::Timed, rescue: None, ..rescued }, false, Some(606_849_621)), place);
+    }
+
+    #[test]
+    fn rejoin_game_keeps_only_a_place_id() {
+        assert_eq!(parse_game("  ").unwrap(), "");
+        assert_eq!(parse_game("606849621").unwrap(), "606849621");
+        assert_eq!(parse_game("https://www.roblox.com/games/606849621/Jailbreak").unwrap(), "606849621");
+        assert_eq!(parse_game("roblox.com/games/606849621").unwrap(), "606849621");
+        for bad in ["https://www.roblox.com/games/606849621/x?privateServerLinkCode=12345678901234567890123456", "@builderman", "https://example.com/games/1", "Brookhaven"] {
+            assert!(parse_game(bad).is_err(), "{bad}");
+        }
+        assert_eq!(rejoin_place(&Settings { rejoin_game: "606849621".into(), ..Settings::default() }), Some(606_849_621));
+        assert_eq!(rejoin_place(&Settings::default()), None);
     }
 
     #[test]

@@ -542,5 +542,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows nie utworzył skrótu: {why}",
   "Unlock RoALT, then use the shortcut again.": "Odblokuj RoALT, a potem użyj skrótu ponownie.",
   "Too many wrong tries. Try again in {seconds} s.": "Za dużo błędnych prób. Spróbuj ponownie za {seconds} s.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Błędne próby hasła głównego lub kodu odzyskiwania przed tym odblokowaniem: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Błędne próby hasła głównego lub kodu odzyskiwania przed tym odblokowaniem: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Do ponownego dołączenia potrzebny jest link do gry (roblox.com/games/...) lub ID miejsca."
 }

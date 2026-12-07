@@ -508,5 +508,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows tidak membuat pintasan: {why}",
   "Unlock RoALT, then use the shortcut again.": "Buka kunci RoALT, lalu gunakan pintasan itu lagi.",
   "Too many wrong tries. Try again in {seconds} s.": "Terlalu banyak percobaan salah. Coba lagi dalam {seconds} dtk.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Percobaan kata sandi utama atau kode pemulihan yang salah sebelum pembukaan kunci ini: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Percobaan kata sandi utama atau kode pemulihan yang salah sebelum pembukaan kunci ini: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Gabung ulang memerlukan tautan game (roblox.com/games/...) atau ID place."
 }

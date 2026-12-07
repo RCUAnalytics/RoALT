@@ -2275,5 +2275,9 @@
   "palette.kind.favourite": "Favorit",
   "palette.kind.recent": "Zuletzt gespielt",
   "palette.kind.client": "Client",
-  "palette.show": "{name} zeigen"
+  "palette.show": "{name} zeigen",
+  "settings.rejoinGame": "In ein Spiel neu beitreten",
+  "settings.rejoinGameShort": "Neubeitritte und Neustarts gehen auf einen öffentlichen Server dieses Spiels.",
+  "settings.rejoinGameHint": "Füge einen Spiel-Link oder eine Place-ID ein. Auto-Rejoin und der Neustart nach Absturz oder Hänger schicken das Konto dann auf einen öffentlichen Server dieses Spiels statt auf den Server oder Link, mit dem es gestartet wurde. Leer lassen, um dorthin zurückzukehren, wo es war.",
+  "settings.rejoinGamePlaceholder": "wie beim Start"
 }

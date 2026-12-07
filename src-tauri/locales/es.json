@@ -525,5 +525,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows no creó el acceso directo: {why}",
   "Unlock RoALT, then use the shortcut again.": "Desbloquea RoALT y vuelve a usar el acceso directo.",
   "Too many wrong tries. Try again in {seconds} s.": "Demasiados intentos fallidos. Vuelve a intentarlo en {seconds} s.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Intentos fallidos de contraseña maestra o código de recuperación antes de este desbloqueo: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Intentos fallidos de contraseña maestra o código de recuperación antes de este desbloqueo: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Para volver a unirse se necesita un enlace de juego (roblox.com/games/...) o un ID de lugar."
 }

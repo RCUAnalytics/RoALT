@@ -525,5 +525,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows kısayolu oluşturmadı: {why}",
   "Unlock RoALT, then use the shortcut again.": "RoALT'ın kilidini aç, sonra kısayolu yeniden kullan.",
   "Too many wrong tries. Try again in {seconds} s.": "Çok fazla yanlış deneme. {seconds} sn sonra yeniden dene.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Bu kilit açmadan önceki yanlış ana parola veya kurtarma kodu denemeleri: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Bu kilit açmadan önceki yanlış ana parola veya kurtarma kodu denemeleri: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Yeniden katılmak için bir oyun bağlantısı (roblox.com/games/...) veya yer kimliği gerekir."
 }

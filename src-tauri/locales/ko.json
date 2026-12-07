@@ -508,5 +508,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows에서 바로 가기를 만들지 못했습니다: {why}",
   "Unlock RoALT, then use the shortcut again.": "RoALT 잠금을 해제한 뒤 바로 가기를 다시 사용하세요.",
   "Too many wrong tries. Try again in {seconds} s.": "잘못된 시도가 너무 많습니다. {seconds}초 후에 다시 시도하세요.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "이번 잠금 해제 전에 마스터 비밀번호 또는 복구 코드를 잘못 입력한 횟수: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "이번 잠금 해제 전에 마스터 비밀번호 또는 복구 코드를 잘못 입력한 횟수: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "다시 참여하려면 게임 링크(roblox.com/games/...)나 플레이스 ID가 필요합니다."
 }

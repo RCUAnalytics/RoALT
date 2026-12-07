@@ -2275,5 +2275,9 @@
   "palette.kind.favourite": "Favorit",
   "palette.kind.recent": "Senaste spel",
   "palette.kind.client": "Klient",
-  "palette.show": "Visa {name}"
+  "palette.show": "Visa {name}",
+  "settings.rejoinGame": "Återanslut till ett spel",
+  "settings.rejoinGameShort": "Återanslutningar och omstarter går till en offentlig server i det här spelet.",
+  "settings.rejoinGameHint": "Klistra in en spellänk eller ett place-ID. Automatisk återanslutning och omstart efter krasch eller häng skickar då kontot till en offentlig server i det spelet i stället för servern eller länken det startades med. Lämna tomt för att återansluta dit det var.",
+  "settings.rejoinGamePlaceholder": "som vid start"
 }

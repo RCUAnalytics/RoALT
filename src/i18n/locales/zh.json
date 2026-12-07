@@ -2207,5 +2207,9 @@
   "palette.kind.favourite": "收藏",
   "palette.kind.recent": "最近的游戏",
   "palette.kind.client": "客户端",
-  "palette.show": "显示 {name}"
+  "palette.show": "显示 {name}",
+  "settings.rejoinGame": "重新加入指定游戏",
+  "settings.rejoinGameShort": "重新加入和重启会进入该游戏的公共服务器。",
+  "settings.rejoinGameHint": "粘贴游戏链接或地点 ID。自动重新加入，以及崩溃或卡死后的自动重启，会把账号送到该游戏的公共服务器，而不是启动时的服务器或链接。留空则回到原来的位置。",
+  "settings.rejoinGamePlaceholder": "与启动时相同"
 }

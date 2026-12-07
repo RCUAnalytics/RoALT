@@ -508,5 +508,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows không tạo được lối tắt: {why}",
   "Unlock RoALT, then use the shortcut again.": "Mở khóa RoALT, rồi dùng lại lối tắt.",
   "Too many wrong tries. Try again in {seconds} s.": "Sai quá nhiều lần. Thử lại sau {seconds} giây.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Số lần nhập sai mật khẩu chính hoặc mã khôi phục trước lần mở khóa này: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Số lần nhập sai mật khẩu chính hoặc mã khôi phục trước lần mở khóa này: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Để vào lại cần liên kết trò chơi (roblox.com/games/...) hoặc ID place."
 }

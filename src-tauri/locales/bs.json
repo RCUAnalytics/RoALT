@@ -542,5 +542,6 @@
   "Windows wouldn't make the shortcut: {why}": "Windows nije napravio prečicu: {why}",
   "Unlock RoALT, then use the shortcut again.": "Otključaj RoALT, pa ponovo upotrijebi prečicu.",
   "Too many wrong tries. Try again in {seconds} s.": "Previše pogrešnih pokušaja. Pokušaj ponovo za {seconds} s.",
-  "Wrong master password or recovery code tries before this unlock: {n}.": "Pogrešni pokušaji glavne lozinke ili koda za oporavak prije ovog otključavanja: {n}."
+  "Wrong master password or recovery code tries before this unlock: {n}.": "Pogrešni pokušaji glavne lozinke ili koda za oporavak prije ovog otključavanja: {n}.",
+  "Rejoin into needs a game link (roblox.com/games/...) or a place ID.": "Za ponovno pridruživanje potreban je link igre (roblox.com/games/...) ili ID mjesta."
 }

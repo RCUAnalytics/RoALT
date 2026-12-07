@@ -2207,5 +2207,9 @@
   "palette.kind.favourite": "お気に入り",
   "palette.kind.recent": "最近のゲーム",
   "palette.kind.client": "クライアント",
-  "palette.show": "{name} を表示"
+  "palette.show": "{name} を表示",
+  "settings.rejoinGame": "ゲームに再参加",
+  "settings.rejoinGameShort": "再参加と再起動はこのゲームの公開サーバーに入ります。",
+  "settings.rejoinGameHint": "ゲームのリンクかプレイスIDを貼り付けてください。自動再参加と、クラッシュやフリーズ後の自動再起動で、起動時のサーバーやリンクではなく、そのゲームの公開サーバーにアカウントを送ります。空欄なら元の場所に戻ります。",
+  "settings.rejoinGamePlaceholder": "起動時と同じ"
 }

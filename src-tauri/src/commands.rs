@@ -4318,6 +4318,7 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     }
     if let Some(r) = patch.auto_rejoin { v.auto_rejoin = r }
     if let Some(r) = patch.auto_restart_on_crash { v.auto_restart_on_crash = r }
+    if let Some(g) = patch.rejoin_game { v.rejoin_game = crate::instances::rejoin::parse_game(&g)? }
     if let Some(a) = patch.stay_awake { v.stay_awake = a }
     if let Some(a) = patch.stuck_detect { v.stuck_detect = a }
     if let Some(n) = patch.breaker_max {
