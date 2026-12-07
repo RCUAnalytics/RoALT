@@ -38,6 +38,7 @@ struct Last {
 }
 
 type SystemSample = (Instant, SystemUsage, (u64, u64));
+type OwnSample = (Instant, HashMap<(u32, u64), u64>, OwnUsage);
 
 pub struct Sampler {
     last: Mutex<HashMap<String, Last>>,
@@ -45,7 +46,7 @@ pub struct Sampler {
     gpu: Mutex<Option<Option<Gpu>>>,
     gpu_read: Mutex<Option<(Instant, Usage)>>,
     system: Mutex<Option<SystemSample>>,
-    own: Mutex<Option<(Instant, HashMap<(u32, u64), u64>, OwnUsage)>>,
+    own: Mutex<Option<OwnSample>>,
 }
 
 impl Sampler {

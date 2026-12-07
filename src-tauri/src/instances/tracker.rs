@@ -2415,8 +2415,9 @@ mod tests {
         let picked = |now: i64| t.stuck_candidates(now).into_iter().map(|c| c.0).collect::<Vec<_>>();
         assert!(picked(start + 5 * MIN).is_empty(), "under 5 min in a game");
         let at = start + 6 * MIN;
-        assert_eq!(picked(at), [id.clone()]);
-        let skips: [(&str, fn(&mut Entry)); 4] = [
+        assert_eq!(picked(at), std::slice::from_ref(&id));
+        type Skip = (&'static str, fn(&mut Entry));
+        let skips: [Skip; 4] = [
             ("teleporting", |e| e.facts.teleporting = true),
             ("held", |e| e.inst.held = true),
             ("closing", |e| e.closing = true),
@@ -3089,7 +3090,7 @@ mod tests {
         let poll = |now: i64| t.poll(Some(&dir), &procs, &user_of, now);
         poll(start + 1_000);
         let teleport = "[FLog::UgcExperienceController] UgcExperienceController: doTeleport: joinScriptUrl = ...".to_string();
-        append(&log(100), &[teleport.clone()]);
+        append(&log(100), std::slice::from_ref(&teleport));
         append(&log(200), &[teleport, "[FLog::Output] ! Joining game 'bbbbbbbb-5b2a-4c1d-9e8f-7a6b5c4d3e2f' place 1919 at 10.9.2.91".into(), replicator()]);
         poll(start + 2_000);
         append(&log(100), &["[FLog::Network] Sending disconnect with reason: 277".into()]);

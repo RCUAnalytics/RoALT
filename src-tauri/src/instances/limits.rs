@@ -1149,7 +1149,7 @@ mod tests {
     fn the_load_shield_tightens_only_the_clients_that_are_not_free() {
         for (n, cores) in [(1, 1), (1, 4), (2, 4), (7, 4), (7, 16), (40, 64), (u32::MAX, 2)] {
             let s = shield_cap(n, cores);
-            assert!(s <= fair_cap(n, cores) && s >= 1 && s <= 100);
+            assert!(s <= fair_cap(n, cores) && (1..=100).contains(&s));
             assert!(u32::from(s) >= FLOOR.div_ceil(cores).min(100));
         }
         let v = Settings::default();

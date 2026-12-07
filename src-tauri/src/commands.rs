@@ -4025,7 +4025,7 @@ pub fn performance_parse(s: State<'_, App>, text: String) -> Result<crate::perfo
 #[tauri::command(async)]
 pub fn game_rules(s: State<'_, App>) -> Result<Vec<GameRule>> {
     let mut rules: Vec<_> = s.db.game_rules()?.into_values().collect();
-    rules.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    rules.sort_by_key(|a| a.name.to_lowercase());
     Ok(rules)
 }
 
