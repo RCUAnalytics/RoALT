@@ -32,12 +32,9 @@ import { draftFor, draftForUser, readDraft, resolveTarget, type Draft } from "./
 import "./launch.css";
 
 
-/** How long the layout preview stays on screen (`PREVIEW_FOR` in src-tauri/src/commands.rs). */
 const PREVIEW_MS = 6000;
-/** The composer's width that fits Who beside Where and Ready. */
 const WIDE = 880;
 
-/** Whether the composer has room for its two columns (its own width: the side layout's rail takes some). */
 function useWide(ref: RefObject<HTMLElement | null>) {
   const [wide, setWide] = useState(true);
   useLayoutEffect(() => {
@@ -51,7 +48,6 @@ function useWide(ref: RefObject<HTMLElement | null>) {
   return wide;
 }
 
-/** A step's number; once it is done it turns into a check (a shape, not only a fill). */
 function Step({ n, done = false }: { n: number; done?: boolean }) {
   return (
     <span aria-hidden="true" className={`num ${done ? "num-done" : ""}`}>
@@ -62,7 +58,6 @@ function Step({ n, done = false }: { n: number; done?: boolean }) {
   );
 }
 
-/** One option: its name with a one-line hint (or a longer "More about" behind a toggle), and its controls. */
 function Option({ id, label, hint, more, children, below }: { id: string; label: string; hint?: string; more?: string; children: ReactNode; below?: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
@@ -91,7 +86,6 @@ function Option({ id, label, hint, more, children, below }: { id: string; label:
 
 type Chip = { key: string; text: string; edit?: string };
 
-/** Play: who plays (left), where and the launch (right). Two columns when there is room, else stacked. */
 export function LaunchView({ accounts, picked, setPicked, sameServer, setSameServer, draft, setDraft, onAdd, onServers, onPickFavourite, onHome, onAccounts, onSettings }: {
   accounts: AccountSummary[];
   picked: number[];
@@ -101,7 +95,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
   draft: Draft;
   setDraft: Dispatch<SetStateAction<Draft>>;
   onAdd: () => void;
-  /** The whole Servers view (the drawer's way there). */
   onServers: () => void;
   onPickFavourite: (f: Favourite) => void;
   onHome: () => void;
@@ -124,9 +117,7 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [lastOpen, setLastOpen] = useState(false);
   const [fps, setFps] = useSessionFps();
-  // Open when one of them is set: it applies to the next launch, so it stays in sight.
   const [optionsOpen, setOptionsOpen] = useState(() => fps > 0 || sameServer !== "off");
-  // One choice, two switches: all in one server, or each in a different one.
   const together = sameServer === "pickFirst" || sameServer === "followFirst";
   const spread = sameServer !== "off" && !together;
   const [delayError, setDelayError] = useState<string | null>(null);
@@ -136,31 +127,24 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
   const wide = useWide(root);
 
   const instances = useInstances().data ?? [];
-  // In list order, which is also the bulk launch order. A playing account is only ever picked on its
-  // own (AccountPicker): launching it moves its client, asked first.
   const has = new Set(picked);
   const chosen = accounts.filter((a) => a.status === "valid" && has.has(a.id));
   const account = chosen[0] ?? null;
-  // Its own mark or its groups': such a client keeps its window and graphics.
   const groups = useGroups().data;
   const fullQuality = !!account && withGroupDefaults(account, groups ?? []).fullQuality;
   const move = useMoveConfirm();
-  // Who asks Roblox (friends to join, the signed-in sorts, private servers): the first one picked, else any signed in.
   const asker = account ?? accounts.find((a) => a.status === "valid") ?? null;
   const bulk = chosen.length > 1;
-  // An untracked Roblox already running (e.g. started from the browser) holds Roblox's singleton lock.
+  // An untracked Roblox holds Roblox's singleton lock.
   const untracked = !!multi && !multi.active && multi.blockedBy.length > 0;
-  // Without multi-instance active, one more client ends either a tracked running client or an untracked Roblox.
+  // Without multi-instance, Roblox ends the running client when another starts.
   const replaces = !bulk && !!account && (instances.some((i) => isRunning(i) && i.accountId !== account.id) || untracked);
-  // Stacked, a Who with picks folds into one line until opened, so Where and Play are in reach.
   const [whoOpen, setWhoOpen] = useState(() => chosen.length === 0);
   const folded = !wide && !whoOpen && chosen.length > 0;
   const openWho = () => {
     flushSync(() => setWhoOpen(true));
-    // The summary goes: the focus moves on into the picker it opened.
     root.current?.querySelector<HTMLElement>(".play-picker input")?.focus();
   };
-  // Folded, the picker's search isn't there for Ctrl+F (the shell would go to Accounts): it opens.
   useEffect(() => {
     if (!folded) return;
     const onKey = (e: KeyboardEvent) => {
@@ -171,27 +155,20 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [folded]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [folded]);
 
-  // A parse that hasn't caught up yet is launchable.
   const { parsed, look, usable: usableTarget, pending } = readDraft(draft);
   const fav = draft.favId === null ? undefined : favourites.data?.find((f) => f.id === draft.favId);
   const pub = publicBlock(network, settings);
-  // Turned on but held up by a Roblox already running: another client would still replace it.
   const blocked = pub ?? launchBlocked(bulk || (replaces && !!multi?.enabled), multi, batch);
-  // The button's own line says what no notice beside it already does (multi-instance and playing
-  // accounts have their notices, with the way out); pressing it says that too.
   const reason = pub ?? (batch && !batch.done ? t("launch.batchRunning") : null);
   const noted = !reason && blocked ? blocked : null;
   const canLaunch = !!account && (usableTarget || pending) && !blocked;
-  // A launch of several under way has the button's place; one account's shows under it.
   const inPlace = !!activity && !activity.done && activity.rows.length > 1;
 
-  // While the layout preview is on screen (it goes by itself after PREVIEW_MS, as the backend's timer).
   const [previewing, setPreviewing] = useState(false);
   const previewTimer = useRef(0);
   useEffect(() => () => clearTimeout(previewTimer.current), []);
-  /** The picked accounts' spots, in launch (list) order, drawn over the screen for a few seconds. */
   const previewLayout = () =>
     void api.layoutPreview(chosen.map((a) => a.id), t("launch.layoutPreviewRunning")).then(() => {
       setPreviewing(true);
@@ -204,7 +181,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
     void api.layoutPreviewStop().catch(toastError);
   };
 
-  // The FPS cap is read now: a value committed by this click's blur counts.
   const launch = () => {
     if (!account) return;
     const where = { draft, setDraft };
@@ -213,7 +189,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
     else void launchOne(account, where, sessionFps());
   };
 
-  // While the progress has the button's place, Ctrl+Enter still says why nothing starts.
   useEffect(() => {
     if (!inPlace) return;
     const onKey = (e: KeyboardEvent) => {
@@ -226,8 +201,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
     return () => window.removeEventListener("keydown", onKey);
   }, [inPlace]);
 
-  // The button and the launch's progress take turns at the foot, and the progress folds and goes: the
-  // focus goes with them (Cancel, else the button), unless it is somewhere else.
   const turn = inPlace ? "progress" : activity ? `${activity.done}` : "none";
   const lastTurn = useRef(turn);
   useEffect(() => {
@@ -237,7 +210,7 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
     const box = foot.current;
     const lost = !el || el === document.body || el.matches("main") || (!!box?.contains(el) && !!el.closest(".launch-slot, .launch-progress"));
     if (lost) box?.querySelector<HTMLElement>(inPlace ? ".launch-cancel" : ".launch-btn")?.focus();
-  }, [turn]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [turn]);
 
   const join = (c: JoinCandidate) => {
     setJoinOpen(false);
@@ -249,7 +222,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
     );
   };
 
-  // What this launch will do, each chip a way to the option it reads.
   const layoutOn = layout !== "off" && (bulk || !fullQuality);
   const chips = [
     usableTarget && look ? { key: "target", text: `${look.kind} · ${look.detail}`, edit: "#launch-target" } : null,
@@ -309,7 +281,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
                   <span className="flex flex-wrap gap-1">
                     <Button variant="ghost" size="md" icon="accounts" onClick={() => setJoinOpen(true)}>{t("launch.joinSomeone")}</Button>
                     <Button variant="ghost" size="md" icon="servers" onClick={() => setDrawerOpen(true)}>{t("play.browse")}</Button>
-                    {/* roblox.com as the account that asks: a Play or Join there comes back here as the target. */}
                     <Button variant="ghost" size="md" icon="globe" onClick={() => browseAs((asker ?? accounts[0])?.id ?? 0, "charts", true)}>{t("play.browseGames")}</Button>
                   </span>
                 </div>
@@ -448,7 +419,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
                             { value: "fit", label: t("launch.layoutFit") },
                             { value: "tiny", label: t("launch.layoutTiny") },
                           ]}
-                          // Picking Fit or Tiny shows where the windows will go right away.
                           onChange={(windowLayout) => setSettings.mutate({ windowLayout }, { onSuccess: () => windowLayout !== "off" && chosen.length > 0 && previewLayout() })}
                         />
                         {layout !== "off" && monitors && monitors.length > 1 && (
@@ -487,7 +457,6 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
             </div>
 
             <div ref={foot} className="play-go">
-              {/* Whatever stands in the launch's way, with the way out, right above the button. */}
               <Morph axis="height">
                 <div className="flex flex-col gap-2.5 has-[.notice,.alert]:pb-1">
                   <MultiNotice wanted={bulk} replaces={replaces} />
@@ -555,11 +524,9 @@ export function LaunchView({ accounts, picked, setPicked, sameServer, setSameSer
         accounts={accounts}
         initial={
           fav ?? {
-            // The game by its name once RoALT knows it, not "Game · place 1818".
             name: (seedGame ?? (look ? `${look.kind} · ${look.detail}`.replace(/ · [^·]*••••/, "") : "")).slice(0, 60),
             accountIds: accounts.filter((a) => a.status === "valid" && picked.includes(a.id)).map((a) => a.id),
             inTray: false,
-            // As Play is set now: what a click on Home or the tray launches it with later.
             options: { sameServer: sameServer === "off" ? null : sameServer, fpsCap: sessionFps() || null, groupIds: [], hotkey: "" },
           }
         }

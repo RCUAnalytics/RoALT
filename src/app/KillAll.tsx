@@ -8,9 +8,6 @@ import { toast, toastError } from "../ui/Toast";
 
 const HOLD_MS = 1000;
 
-/** The panic button: held for a second (pointer, Space or Enter), it cancels the batch, stops
- * rejoins and restarts, and terminates every Roblox client at once, RoALT's or not. In the app menu
- * and the island's running sheet. */
 export function KillAllButton({ role, onFired }: { role?: "menuitem"; onFired?: () => void }) {
   const qc = useQueryClient();
   const [held, setHeld] = useState(false);
@@ -45,13 +42,12 @@ export function KillAllButton({ role, onFired }: { role?: "menuitem"; onFired?: 
     <button
       ref={button}
       type="button"
-      // In a menu it is one of its items, so the menu's arrow keys reach it.
       role={role}
       className="btn btn-danger hold-btn relative overflow-hidden w-full whitespace-normal leading-tight py-1.5"
       style={{ "--hold": `${HOLD_MS}ms` } as CSSProperties}
       data-held={held || undefined}
       data-busy={busy || undefined}
-      // Not `disabled`: that would drop the focus of whoever pressed it (start and the click check busy).
+      // Not `disabled`: a disabled button drops the focus of whoever pressed it.
       aria-disabled={busy || undefined}
       data-tip={t("launch.kill.hint")}
       data-tip-side="top"

@@ -1,9 +1,9 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, asError, events, type InstallProgress, type RobloxClient } from "../../../api";
-import { qk, useMultiStatus } from "../../../data";
-import { fmtDate, t } from "../../../i18n";
+import { qk, useMultiStatus, useRobloxClient } from "../../../data";
+import { fmtClock, t, type Key } from "../../../i18n";
 import { Skeleton } from "../../../ui/Bits";
 import { Button } from "../../../ui/Button";
 import { NumberField, Switch } from "../../../ui/controls";
@@ -11,19 +11,16 @@ import { Checkbox, Field, Select } from "../../../ui/Field";
 import { Meter } from "../../../ui/Meter";
 import { Morph, Swap } from "../../../ui/motion";
 import { Popover, useAnchor } from "../../../ui/Popover";
-import { StatusPill, type Tone } from "../../../ui/Status";
+import { StatusPill, TONE_COLOR, TONE_SHAPE, type Tone } from "../../../ui/Status";
 import { friendly, toast } from "../../../ui/Toast";
 import { MultiNotice, useMultiToggle } from "../../launch/MultiNotice";
 import { useNow } from "../../launch/Running";
 import { useRow } from "../kit/rowError";
 import { SettingRow } from "../kit/SettingRow";
 
-/** Multi-instance goes through its own command; the first time on, Roblox's stance is shown first.
- * While it is on but held up, the notice under the row has the way out. */
 function MultiSwitch() {
   const { ctx, describedBy, setError } = useRow();
   const multi = useMultiStatus().data;
-  // A failed switch is told at the row, as every other write here.
   const { toggle, dialog } = useMultiToggle(() => setError(null), (e) => setError(friendly(asError(e))));
   return (
     <>
@@ -33,7 +30,6 @@ function MultiSwitch() {
   );
 }
 
-/** "[3] tries in [10] min": the crash breaker's two numbers. */
 function BreakerFields() {
   const { entry, ctx, write, setError, describedBy } = useRow();
   return (
@@ -65,9 +61,7 @@ function BreakerFields() {
 }
 
 const SHUTDOWN_PRESETS = [30, 60, 120, 240, 480];
-const clock = (ms: number) => fmtDate(ms, { hour: "2-digit", minute: "2-digit" });
 
-/** "1 h 05 min" style, for what is left. */
 function duration(secs: number) {
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
@@ -76,7 +70,6 @@ function duration(secs: number) {
   return h ? t("settings.durHours", { h, m: pad(m) }) : m ? t("settings.durMinutes", { m, s: pad(s) }) : t("settings.durSeconds", { s });
 }
 
-/** The next time the clock shows `hhmm` ("21:30"), as Unix ms. */
 function nextAt(hhmm: string) {
   const [h, m] = hhmm.split(":").map(Number);
   const at = new Date();
@@ -85,22 +78,25 @@ function nextAt(hhmm: string) {
   return at.getTime();
 }
 
-/** Ticks each second, digits only (no tween). */
-function Countdown({ at }: { at: number }) {
+function Countdown({ at, label }: { at: number; label: Key }) {
   const now = useNow(1000);
   return (
     <span className="mono text-[13px]" role="timer">
-      {t("settings.shutdownIn", { left: duration(Math.max(0, (at - now) / 1000)), time: clock(at) })}
+      {t(label, { left: duration(Math.max(0, (at - now) / 1000)), time: fmtClock(at) })}
     </span>
   );
 }
 
-/** Windows' own shutdown timer: Schedule… (a preset or a time, closing the clients first or not),
- * then a countdown and Cancel. "Close clients first" is a choice for this timer only: not saved. */
-function ShutdownControls({ status, closeClients, setCloseClients }: {
+type When = { atMs?: number; inSecs?: number };
+type TimerLabels = { title: Key; atLabel: Key; set: Key; off: Key; left: Key };
+
+function TimerControls({ status, queryKey, schedule, cancel, labels, children }: {
   status: UseQueryResult<number | null>;
-  closeClients: boolean;
-  setCloseClients: (v: boolean) => void;
+  queryKey: readonly string[];
+  schedule: (when: When) => Promise<number | null>;
+  cancel: () => Promise<number | null>;
+  labels: TimerLabels;
+  children?: ReactNode;
 }) {
   const row = useRow();
   const qc = useQueryClient();
@@ -114,19 +110,17 @@ function ShutdownControls({ status, closeClients, setCloseClients }: {
     row.setError(null);
     p.then(
       (at) => {
-        qc.setQueryData(qk.shutdown, at);
+        qc.setQueryData(queryKey, at);
         toast(done(at));
       },
       row.fail,
     ).finally(() => {
-      // Closed either way: a refusal shows at the row, which the popover would cover.
       document.getElementById(pop)?.hidePopover();
       setBusy(false);
-      // Refused too: the button that had the focus was disabled meanwhile, or swapped out.
-      row.refocus(qc.getQueryData(qk.shutdown) == null ? "[popovertarget]" : "[data-cancel]");
+      row.refocus(qc.getQueryData(queryKey) == null ? "[popovertarget]" : "[data-cancel]");
     });
   };
-  const schedule = (when: { atMs?: number; inSecs?: number }) => run(api.shutdownSchedule(when, closeClients), (at) => t("settings.shutdownAt", { time: clock(at ?? 0) }));
+  const set = (when: When) => run(schedule(when), (at) => t(labels.set, { time: fmtClock(at ?? 0) }));
 
   if (status.isError) return <Button size="md" onClick={() => void status.refetch()}>{t("common.tryAgain")}</Button>;
   if (status.data === undefined) return <Skeleton width={104} height={34} radius={999} />;
@@ -139,37 +133,36 @@ function ShutdownControls({ status, closeClients, setCloseClients }: {
             <Button size="md" popoverTarget={pop} style={anchor.style} aria-haspopup="dialog" aria-expanded={open} disabled={busy}>
               {t("settings.shutdownSchedule")}
             </Button>
-            <Popover id={pop} anchor={anchor.name} placement="below-end" role="dialog" label={t("settings.shutdown")} onToggle={(on) => {
+            <Popover id={pop} anchor={anchor.name} placement="below-end" role="dialog" label={t(labels.title)} onToggle={(on) => {
                 setOpen(on);
-                // Into the dialog, on its first preset.
                 if (on) requestAnimationFrame(() => document.getElementById(pop)?.querySelector<HTMLElement>("button:not(:disabled)")?.focus());
               }} className="w-[296px]">
               <div className="flex flex-col gap-4 p-2.5">
                 <div className="flex flex-wrap gap-1.5">
                   {SHUTDOWN_PRESETS.map((m) => (
-                    <Button key={m} size="sm" className="mono" disabled={busy} onClick={() => schedule({ inSecs: m * 60 })}>
+                    <Button key={m} size="sm" className="mono" disabled={busy} onClick={() => set({ inSecs: m * 60 })}>
                       {m < 60 ? t("settings.minutesShort", { n: m }) : t("settings.hoursShort", { n: m / 60 })}
                     </Button>
                   ))}
                 </div>
-                <Field label={t("settings.shutdownAtLabel")}>
+                <Field label={t(labels.atLabel)}>
                   {({ id }) => (
                     <span className="flex items-center gap-2">
                       <input id={id} className="field mono flex-1 min-w-0" type="time" value={time} onChange={(e) => setTime(e.target.value)} />
-                      <Button size="sm" disabled={busy || !time} onClick={() => schedule({ atMs: nextAt(time) })}>
+                      <Button size="sm" disabled={busy || !time} onClick={() => set({ atMs: nextAt(time) })}>
                         {t("settings.atThisTime")}
                       </Button>
                     </span>
                   )}
                 </Field>
-                <Checkbox checked={closeClients} onChange={setCloseClients} label={t("settings.closeClientsFirst")} />
+                {children}
               </div>
             </Popover>
           </>
         ) : (
           <>
-            <Countdown at={at} />
-            <Button size="md" busy={busy} disabled={busy} data-cancel onClick={() => run(api.shutdownCancel(), () => t("settings.shutdownOff"))}>
+            <Countdown at={at} label={labels.left} />
+            <Button size="md" busy={busy} disabled={busy} data-cancel onClick={() => run(cancel(), () => t(labels.off))}>
               {t("common.cancel")}
             </Button>
           </>
@@ -178,6 +171,9 @@ function ShutdownControls({ status, closeClients, setCloseClients }: {
     </Morph>
   );
 }
+
+const SHUTDOWN_LABELS: TimerLabels = { title: "settings.shutdown", atLabel: "settings.shutdownAtLabel", set: "settings.shutdownAt", off: "settings.shutdownOff", left: "settings.shutdownIn" };
+const CLOSE_AT_LABELS: TimerLabels = { title: "settings.closeAt", atLabel: "settings.closeAtLabel", set: "settings.closeAtSet", off: "settings.closeAtOff", left: "settings.closeAtIn" };
 
 export function ShutdownRow() {
   const [closeClients, setCloseClients] = useState(true);
@@ -188,7 +184,18 @@ export function ShutdownRow() {
       detail={status.isError && <span className="alert">{friendly(asError(status.error))}</span>}
       more={<p>{t(closeClients ? "settings.shutdownHintClose" : "settings.shutdownHint")}</p>}
     >
-      <ShutdownControls status={status} closeClients={closeClients} setCloseClients={setCloseClients} />
+      <TimerControls status={status} queryKey={qk.shutdown} schedule={(w) => api.shutdownSchedule(w, closeClients)} cancel={api.shutdownCancel} labels={SHUTDOWN_LABELS}>
+        <Checkbox checked={closeClients} onChange={setCloseClients} label={t("settings.closeClientsFirst")} />
+      </TimerControls>
+    </SettingRow>
+  );
+}
+
+export function CloseAtRow() {
+  const status = useQuery({ queryKey: qk.closeAt, queryFn: api.closeAtStatus, staleTime: 0 });
+  return (
+    <SettingRow id="closeAt" detail={status.isError && <span className="alert">{friendly(asError(status.error))}</span>} more={<p>{t("settings.closeAtHint")}</p>}>
+      <TimerControls status={status} queryKey={qk.closeAt} schedule={api.closeAtSchedule} cancel={api.closeAtCancel} labels={CLOSE_AT_LABELS} />
     </SettingRow>
   );
 }
@@ -201,7 +208,6 @@ function pill(c: RobloxClient): [Tone, string] {
   return c.outdated ? ["attention", t("settings.clientOutdatedBadge")] : ["ok", t("settings.clientDetected")];
 }
 
-/** The installed version against Roblox's latest; none for a bootstrapper, which updates itself. */
 function version(c: RobloxClient) {
   if (!c.path || c.bootstrapper) return null;
   if (c.outdated && c.latest) return t("settings.clientOutdated", { version: c.version ?? t("settings.versionUnknown"), latest: c.latest });
@@ -221,8 +227,6 @@ function installStep(p: InstallProgress | null) {
   }
 }
 
-/** Install, Update or Reinstall Roblox: a filling bar while it downloads, a running one while it is
- * checked and installed. A failure says why and offers roblox.com/download instead. */
 function Install({ client }: { client: RobloxClient }) {
   const row = useRow();
   const qc = useQueryClient();
@@ -259,7 +263,6 @@ function Install({ client }: { client: RobloxClient }) {
         {step ? (
           <span role="status" className="flex items-center gap-3 text-[13px] text-fg-2">
             {progress?.stage === "downloading" ? <Meter value={progress.percent} label={t("settings.installDownloadingStage")} className="w-28" /> : <span aria-hidden="true" className="live-bar w-28" />}
-            {/* Heard once per stage; the meter carries the percent. */}
             <span aria-hidden="true">{step}</span>
             <span className="sr-only">{progress?.stage === "downloading" ? t("settings.installDownloadingStage") : step}</span>
           </span>
@@ -280,12 +283,9 @@ function Install({ client }: { client: RobloxClient }) {
   );
 }
 
-/** Who opens Roblox's links: Roblox, a bootstrapper installed, or RoALT; RoALT launches through
- * it. Its own command (it changes Windows' link handler); the client card below follows it. */
 function LauncherControl() {
   const { describedBy, setError } = useRow();
   const qc = useQueryClient();
-  // Asked again each time: a bootstrapper may have been installed or taken the links meanwhile.
   const list = useQuery({ queryKey: qk.launchers, queryFn: api.robloxLaunchers, staleTime: 0 });
   const [busy, setBusy] = useState(false);
   if (list.isError) return <Button size="md" onClick={() => void list.refetch()}>{t("common.tryAgain")}</Button>;
@@ -325,10 +325,7 @@ export function LauncherRow() {
   );
 }
 
-/** The client RoALT starts: what it is (pill and version, under the group's "Roblox client"
- * heading), where it is, and Install or Update (never over a bootstrapper, as the pill says). */
 export function ClientCard() {
-  // Asked again each time: Roblox may have been installed meanwhile.
   const client = useQuery({ queryKey: qk.client, queryFn: api.robloxClient, staleTime: 0 });
   const c = client.data;
   const [tone, word] = c ? pill(c) : (["neutral", ""] as const);
@@ -363,9 +360,35 @@ export function ClientCard() {
   );
 }
 
+function BuildHealth() {
+  const c = useRobloxClient().data;
+  if (!c?.build) return null;
+  const version = c.build;
+  const [tone, text]: [Tone, string] =
+    c.multi.state === "ok"
+      ? ["ok", t("settings.multiBuildOk", { version, count: c.multi.clients })]
+      : c.multi.state === "broken"
+        ? ["attention", t("settings.multiBuildBroken", { version })]
+        : ["neutral", t("settings.multiBuildUntested", { version })];
+  return (
+    <p className="mt-2 flex items-center gap-2 text-[13px] text-fg-2">
+      <span aria-hidden="true" className="status-mark shrink-0" data-shape={TONE_SHAPE[tone]} style={{ color: TONE_COLOR[tone] }} />
+      <span className="min-w-0 truncate" data-tip={text}>{text}</span>
+    </p>
+  );
+}
+
 export function MultiRow() {
   return (
-    <SettingRow id="multi" below={<MultiNotice wanted={false} className="mt-3" />}>
+    <SettingRow
+      id="multi"
+      below={
+        <>
+          <BuildHealth />
+          <MultiNotice wanted={false} className="mt-3" />
+        </>
+      }
+    >
       <MultiSwitch />
     </SettingRow>
   );

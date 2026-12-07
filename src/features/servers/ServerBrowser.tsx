@@ -31,39 +31,27 @@ const ORDERS: { value: ServerOrder; label: Key }[] = [
   { value: "recommended", label: "servers.orderRecommended" },
 ];
 
-/** The server a browser has picked, for whoever joins it. */
 export type ServerChoice = {
-  /** What joining launches; null until a server is picked (a private one also needs its access code). */
   target: LaunchTarget | null;
-  /** Free slots in the picked server, when known. */
   free: number | null;
-  /** "1a2b3c4d…9f0e · 12 free", a private server's name, or "No server picked"; never an access code. */
   summary: string;
-  /** The asking account can't join the picked private server. */
   restricted: boolean;
 };
 
-/** New content (a game, a list) fades in where the old one was. */
 const FadeIn = ({ className, children }: { className?: string; children: ReactNode }) => (
   <motion.div className={className} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={TWEEN.fade}>
     {children}
   </motion.div>
 );
 
-/** Finds a server of a game, public or private, and reports the pick. Roblox rate-limits the list,
- * so pages load only when asked for. The Servers view and Play's server drawer share it and its
- * query keys: one cache, one rate limit. It fills its parent's height (a flex column). */
+// Roblox rate-limits the server list: pages load only when asked for.
 export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, variant = "page", onSubmit }: {
   accounts: AccountSummary[];
-  /** The account that asks Roblox (signed-in sorts, private servers); undefined: guest requests only. */
   asker: number | undefined;
   place: number | null;
   setPlace: (placeId: number) => void;
-  /** Called when the choice changes (not on every render), and once on mount. */
   onChoice: (c: ServerChoice) => void;
-  /** drawer: a compact header, ids suffixed "-drawer" (servers-game-drawer), no page-only chrome. */
   variant?: "page" | "drawer";
-  /** Ctrl+Enter inside the browser (Servers: join; the drawer: use this server). */
   onSubmit?: () => void;
 }) {
   const qc = useQueryClient();
@@ -75,18 +63,13 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   const [text, setText] = useState(place === null ? "" : String(place));
   const [textError, setTextError] = useState<string | null>(null);
   const [view, setView] = useState<"public" | "private">("public");
-  // null: the default, Fastest when an account asks.
   const [order, setOrder] = useState<ServerOrder | null>(null);
   const [hideFull, setHideFull] = useState(true);
   const [pick, setPick] = useState<Pick>(null);
   const [loading, setLoading] = useState(false);
   const [nudges, setNudges] = useState(0);
   const details = useGameDetails();
-  // Another game from outside (Play re-seeding its drawer) starts over: a server picked in one game
-  // must not travel to the next.
   const [shown, setShown] = useState(place);
-  // An account that starts asking switches the default sort to Fastest; a server already picked from
-  // the list keeps that list instead.
   const [asked, setAsked] = useState(asker !== undefined);
   if (place !== shown) {
     setShown(place);
@@ -104,11 +87,9 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   const askerName = asking ? accountName(asking) : "";
   const effOrder: ServerOrder = order ?? (asker !== undefined ? "bestLatency" : "occupancyDesc");
   const signedIn = SIGNED_IN.includes(effOrder);
-  // Recommended and Best ping need an account: without one, nothing is asked for.
   const needsAccount = asker === undefined && signedIn;
   const locked = (o: ServerOrder) => asker === undefined && SIGNED_IN.includes(o);
 
-  // A game without its icon (failed or still being made) is asked for again next time.
   const game = useQuery({
     queryKey: qk.game(place),
     queryFn: () => api.gameInfo(place!),
@@ -117,14 +98,10 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   });
   const g = game.data;
   const waiting = place !== null && game.isPending;
-  // Not gated on g.privateServers: that guest hint is false for games whose servers exist anyway.
-  // Signed-in sorts are per account, so the asker is in their key; guest sorts don't reload when
-  // other accounts are picked.
+  // Not gated on g.privateServers: Roblox reports it false for games whose private servers exist anyway.
   const pubKey = [...qk.servers, place, effOrder, hideFull, signedIn ? asker : null];
   const pub = useInfiniteQuery({
     queryKey: pubKey,
-    // Every fetch path (Load next, Try again, refetch) goes through here: no guest request for a
-    // signed-in sort.
     queryFn: ({ pageParam }) =>
       needsAccount
         ? Promise.reject({ kind: "invalid", message: t("servers.needAccountSort") })
@@ -143,7 +120,7 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   });
   const list = view === "public" ? pub : priv;
 
-  // Pages repeat servers as players come and go; the newest copy wins.
+  // Roblox's pages repeat servers as players come and go; the newest copy wins.
   const servers = [...new Map(pub.data?.pages.flatMap((p) => p.servers.map((s) => [s.id, s] as const)) ?? []).values()];
   const privates = priv.data?.pages.flatMap((p) => p.servers) ?? [];
   const count = view === "public" ? servers.length : privates.length;
@@ -164,13 +141,11 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   const choice: ServerChoice = { target, free, summary, restricted: !!privPick && joinRestricted };
   const report = useRef(onChoice);
   report.current = onChoice;
-  // A fresh object each render: reported only when what it says changes.
   const said = JSON.stringify(choice);
   useEffect(() => {
     report.current(choice);
   }, [said]);
 
-  // A lookup that finishes after a newer Load (or after leaving the view) is dropped.
   const loads = useRef(0);
   useEffect(() => () => void loads.current++, []);
 
@@ -185,12 +160,10 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
       setTextError(p && "reason" in p ? p.reason : t("servers.pasteLink"));
       return;
     }
-    // Universe and share links need a lookup (share links with the asking account).
     setLoading(true);
     try {
       const id = "placeId" in tgt ? tgt.placeId : await api.targetPlace(tgt, asker);
       if (mine !== loads.current) return;
-      // Loading the game already shown asks for its icon again if it was missing.
       if (id === place && g && !g.iconUrl) void game.refetch();
       setShown(id);
       setPlace(id);
@@ -204,7 +177,6 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
     }
   }
 
-  // Page 1 again, without asking for every page loaded so far.
   const refresh = () => {
     qc.setQueryData<InfiniteData<unknown>>(
       view === "public" ? pubKey : privKey,
@@ -216,7 +188,6 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
 
   const pickOrder = (o: ServerOrder) => {
     if (!locked(o)) return setOrder(o);
-    // Why it can't sort that way is already on screen: point at it.
     setNudges((n) => n + 1);
     announce(t("servers.needAccountSort"));
   };
@@ -224,7 +195,6 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   const submitKeys = (e: KeyboardEvent) => {
     if (!onSubmit || e.key !== "Enter" || !(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
-    // The view around it (Play) may have its own Ctrl+Enter.
     e.stopPropagation();
     onSubmit();
   };
@@ -237,7 +207,6 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   const listing =
     view === "public" ? (
       needsAccount && !pub.data ? (
-        // The sort picked needs the account that went away: why, and the way on without one.
         <div className="grid place-items-center gap-4 py-10 px-6 text-center">
           <p id={reasonId} className={`flex items-center gap-2 text-fg-2 ${shake}`}>
             <Icon name="lock" size={14} />
@@ -248,7 +217,6 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
             onClick={(e) => {
               const srv = e.currentTarget.closest(".srv")!;
               flushSync(() => setOrder("occupancyDesc"));
-              // This button goes with the reason: the focus moves to the sort it picked.
               [...srv.querySelectorAll<HTMLElement>(".srv-sorts [aria-pressed=true], .srv-sort-menu")].find((el) => el.checkVisibility())?.focus();
             }}
           >
@@ -285,12 +253,10 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
 
   return (
     <>
-      {/* As tall as the room it gets, never shorter than its header, toolbar and smallest table (servers.css). */}
       <div className="srv flex-1 flex flex-col gap-4" onKeyDown={submitKeys}>
         <div className="srv-head">
           <FadeIn key={g?.placeId ?? (waiting ? "wait" : "none")} className="flex-[1_1_320px] min-w-0">
             {g ? (
-              // Play's drawer has none: no drawer opens over a drawer.
               <GameHead game={g} drawer={drawer} onDetails={drawer ? undefined : () => details.open(g.placeId)} />
             ) : (
               <>
@@ -318,7 +284,7 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
                   setTextError(null);
                 }}
               />
-              {/* Busy buttons stay focusable (aria-disabled, and a guard): disabled would drop the focus of whoever pressed them. */}
+              {/* Not disabled while busy: that would drop the keyboard focus. */}
               <Button type="submit" busy={loading} aria-disabled={loading || undefined}>{t("servers.load")}</Button>
             </div>
             <Collapse open={!!textError}>
@@ -331,7 +297,6 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
           <div className="empty flex-1 content-center">
             <Icon name="servers" size={22} className="text-fg-3" />
             <p>{t("servers.pastePrompt")}</p>
-            {/* Or one of the games just played: its servers load at once. */}
             <RecentGames onPick={setPlace} />
           </div>
         ) : waiting ? (
@@ -446,14 +411,10 @@ export function ServerBrowser({ accounts, asker, place, setPlace, onChoice, vari
   );
 }
 
-/** The sorts: a segmented row, or a "Sort: …" menu where the browser is narrow (servers.css). A sort
- * that needs a signed-in account stays focusable but locked, and points at the reason shown under
- * the toolbar. */
 function Sorts({ value, locked, reasonId, fastestFor, onPick }: {
   value: ServerOrder;
   locked: (o: ServerOrder) => boolean;
   reasonId: string;
-  /** The asking account's username: Best ping reads "Fastest for @name". */
   fastestFor: string | undefined;
   onPick: (o: ServerOrder) => void;
 }) {
@@ -530,7 +491,7 @@ function GameHead({ game: g, drawer, onDetails }: { game: GameInfo; drawer: bool
   return (
     <div className="flex items-center gap-4 min-w-0">
       {g.iconUrl ? (
-        <img src={g.iconUrl} alt="" className="srv-icon object-cover" />
+        <img src={g.iconUrl} alt="" loading="lazy" className="srv-icon object-cover" />
       ) : (
         <span aria-hidden="true" className="srv-icon srv-icon-none">
           <Icon name="grid" size={20} />
@@ -565,7 +526,6 @@ function GameHead({ game: g, drawer, onDetails }: { game: GameInfo; drawer: bool
   );
 }
 
-/** GameHead's shape while the game loads. */
 function GameHeadGhost({ drawer }: { drawer: boolean }) {
   return (
     <div aria-hidden="true" className="flex items-center gap-4">

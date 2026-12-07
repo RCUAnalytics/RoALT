@@ -1,64 +1,39 @@
-//! Reading Roblox client logs (`%LOCALAPPDATA%\Roblox\logs\*_Player_*_last.log`) to tie a
-//! client to its launch and follow it. Line formats: the recorded samples in
-//! docs/research/fixtures/multiinstance-log-line-samples.json. Logs can contain the launch ticket
-//! (`gameinfo:`); lines are parsed and dropped, never stored or logged.
+// Logs can contain the launch ticket (`gameinfo:`): lines are parsed and dropped, never stored or logged.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// What a client's log has said so far (saved with a tracked client, `tracker::Saved`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct LogFacts {
-    /// From `web launch, websiteBTId is <id>` or `BTID is overriden to <id>`.
     pub browser_tracker_id: Option<i64>,
-    /// From `! Joining game '<job>' place <place> at <ip>` (latest).
     pub job_id: Option<String>,
     pub place_id: Option<i64>,
-    /// From `[FLog::GameJoinLoadTime] ... userid:<id>`.
     pub user_id: Option<i64>,
-    /// `Replicator created` after the latest join.
     pub in_game: bool,
-    /// In a game, Roblox started a teleport (`doTeleport`), until the next join. Its disconnect
-    /// line isn't trouble meanwhile (`tracker::state_of`; a teleport that fails times out).
     pub teleporting: bool,
-    /// Disconnect / lost connection / kick after the latest join.
     pub disconnected: bool,
-    /// That disconnect was the player's own (`client_initiated`: Leave, or signed in elsewhere).
     pub left: bool,
-    /// What the disconnect line said (`reason_of`: plain text only, no prefix).
     pub reason: Option<String>,
-    /// `challengedByGcs`.
     pub challenged: bool,
-    /// Roblox refused the client's sign-in before the game (`AUTH_FAILED`), until the next join.
     pub auth_failed: bool,
-    /// Closed because another client started (EventWaitResultUpdate then a close request).
     pub replaced: bool,
-    /// `EventWaitResultUpdate` seen: another client set the singleton event. A close request
-    /// after it is a replacement; before it, the user's own tray Exit (verify M11).
     signalled: bool,
 }
 
-/// Mtime slack for `find_log` (clocks and file-time granularity).
 const SINCE_SLACK: Duration = Duration::from_secs(5);
-/// The tracker id is logged near startup; 1 MiB covers noisy startup logs (FFlags/warnings).
 const HEAD_BYTES: u64 = 1024 * 1024;
-/// How far into a log `find_log_by_user` looks for `GameJoinLoadTime`'s `userid:`.
 const USER_HEAD_BYTES: u64 = 4 * 1024 * 1024;
 
 const JOINING: &str = "! Joining game '";
-/// A log line holding one of these (lowercase) is never reported or shared.
 pub const SENSITIVE: [&str; 7] = ["gameinfo", "ticket", "placelauncher", "roblosecurity", "cookie", "accesscode", "linkcode"];
-/// As Bloxstrap reads it (`ActivityWatcher.cs`); not captured from a log here. If Roblox stops
-/// logging it, a teleport looks like a disconnect again, nothing worse.
+// As Bloxstrap reads it (`ActivityWatcher.cs`); not seen in a log here yet.
 const TELEPORT: &str = "UgcExperienceController: doTeleport";
-/// Not `[DFLog::NetworkClient] Client:Disconnect`: Roblox logs it too when it moves a client to
-/// another server and that works (no join line follows, only "Replicator created").
+// Not `[DFLog::NetworkClient] Client:Disconnect`: Roblox logs it too when a move to another server works.
 const DISCONNECTS: [&str; 7] = [
-    // The last line when a game drops the client ("Disconnected from game, please reconnect"),
-    // with none of the others before it: without it such a client stayed "In game".
+    // Roblox's only line when a game drops the client ("Disconnected from game, please reconnect").
     "Client has been disconnected with reason",
     "Disconnection Notification",
     "Lost connection with reason",
@@ -68,81 +43,72 @@ const DISCONNECTS: [&str; 7] = [
     "Connection closed by server",
 ];
 
-/// The text of Roblox's error 403 dialog. As reported by players, not seen in a log yet: if Roblox
-/// doesn't log it, the client just looks like one still joining.
+// Roblox's error 403 dialog as players report it; not seen in a log yet.
 const AUTH_FAILED: [&str; 2] = ["encountered during authentication", "Error Code: 403"];
 
-/// The player's own disconnect, not to be rejoined: reason 285 (`DisconnectClientInitiated`:
-/// Leave, research M-logs) or 273 (the same account launched elsewhere: rejoining would kick
-/// that session). Only the message counts, not the timestamp/thread prefix before " [".
+// Reasons 285 (DisconnectClientInitiated: Leave) and 273 (the same account launched elsewhere).
 fn client_initiated(line: &str) -> bool {
     let msg = line.find(" [").map_or(line, |i| &line[i..]);
     ["DisconnectClientInitiated", "Same account launched", "DuplicateLogin"].iter().any(|m| msg.contains(m))
         || msg.split(|c: char| !c.is_ascii_digit()).any(|n| n == "285" || n == "273")
 }
 
-/// `%LOCALAPPDATA%\Roblox\logs`.
 pub fn logs_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Roblox").join("logs"))
 }
 
-/// The `_Player_` log (not `_CrashHandler_`) created and modified since `since` whose first lines
-/// name this browser tracker id. Reads at most the first ~256 KB of each candidate.
 pub fn find_log(dir: &Path, browser_tracker_id: i64, since: SystemTime) -> Option<PathBuf> {
-    let since = since.checked_sub(SINCE_SLACK).unwrap_or(UNIX_EPOCH);
-    let mut candidates: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .inspect_err(|e| {
-            // Polled every second: "no logs yet" is normal, anything else is said once.
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            if e.kind() != std::io::ErrorKind::NotFound {
-                ONCE.call_once(|| log::warn!("Roblox logs folder unreadable: {e}"));
-            }
-        })
-        .ok()?
+    find_log_in(&player_logs(dir), browser_tracker_id, since)
+}
+
+pub struct PlayerLog {
+    path: PathBuf,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+pub fn player_logs(dir: &Path) -> Vec<PlayerLog> {
+    let Ok(entries) = std::fs::read_dir(dir).inspect_err(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if e.kind() != std::io::ErrorKind::NotFound {
+            ONCE.call_once(|| log::warn!("Roblox logs folder unreadable: {e}"));
+        }
+    }) else {
+        return Vec::new();
+    };
+    entries
         .filter_map(|e| e.ok())
         .filter(is_player_log)
         .filter_map(|e| {
             let m = e.metadata().ok()?;
-            let modified = m.modified().ok()?;
-            // Created before: an earlier client's, still written to. A browser's Play links all
-            // carry the same tracker id.
-            let created = m.created().map_or(true, |c| c >= since);
-            (modified >= since && created).then(|| (modified, e.path()))
+            Some(PlayerLog { path: e.path(), modified: m.modified().ok()?, created: m.created().ok() })
         })
-        .collect();
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
-    candidates.into_iter().map(|(_, p)| p).find(|p| names_tracker(p, browser_tracker_id))
+        .collect()
 }
 
-/// Fallback for `find_log` when a bootstrapper or Roblox build doesn't log the launch's browser
-/// tracker id: the newest `_Player_` log created and modified since `since` that isn't already
-/// bound (`exclude`), doesn't name another live launch's tracker id (`exclude_btids`), and logs a
-/// `GameJoinLoadTime` line for `user_id`.
+fn newest_since<'a>(logs: &'a [PlayerLog], since: SystemTime, exclude: &[PathBuf]) -> impl Iterator<Item = &'a PathBuf> {
+    let since = since.checked_sub(SINCE_SLACK).unwrap_or(UNIX_EPOCH);
+    let mut candidates: Vec<&PlayerLog> = logs
+        .iter()
+        // A browser's Play links all carry the same tracker id.
+        .filter(|l| l.modified >= since && l.created.is_none_or(|c| c >= since) && !exclude.contains(&l.path))
+        .collect();
+    candidates.sort_by_key(|l| std::cmp::Reverse(l.modified));
+    candidates.into_iter().map(|l| &l.path)
+}
+
+pub fn find_log_in(logs: &[PlayerLog], browser_tracker_id: i64, since: SystemTime) -> Option<PathBuf> {
+    newest_since(logs, since, &[]).find(|p| names_tracker(p, browser_tracker_id)).cloned()
+}
+
 pub fn find_log_by_user(
-    dir: &Path,
+    logs: &[PlayerLog],
     user_id: i64,
     since: SystemTime,
     exclude: &[PathBuf],
     exclude_btids: &[i64],
 ) -> Option<PathBuf> {
-    let since = since.checked_sub(SINCE_SLACK).unwrap_or(UNIX_EPOCH);
-    let mut candidates: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(is_player_log)
-        .filter_map(|e| {
-            let path = e.path();
-            if exclude.contains(&path) {
-                return None;
-            }
-            let m = e.metadata().ok()?;
-            let modified = m.modified().ok()?;
-            let created = m.created().map_or(true, |c| c >= since);
-            (modified >= since && created).then_some((modified, path))
-        })
-        .collect();
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
-    candidates.into_iter().map(|(_, p)| p).find(|p| names_user(p, user_id, exclude_btids))
+    newest_since(logs, since, exclude).find(|p| names_user(p, user_id, exclude_btids)).cloned()
 }
 
 fn names_user(path: &Path, user_id: i64, exclude_btids: &[i64]) -> bool {
@@ -171,8 +137,6 @@ fn is_player_log(e: &std::fs::DirEntry) -> bool {
     name.contains("_Player_") && !name.contains("_CrashHandler_")
 }
 
-/// The `_Player_` log a client started at `start` (Unix s) created: the one created closest to
-/// it, at most `skew` s away. For a client RoALT didn't launch, whose tracker id isn't known.
 pub fn log_started_at(dir: &Path, start: u64, skew: u64) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
@@ -184,13 +148,9 @@ pub fn log_started_at(dir: &Path, start: u64, skew: u64) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
-/// `clean` deletes logs last written over a day ago ...
 const CLEAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// ... or bigger than this.
 const CLEAN_BYTES: u64 = 50 << 20;
 
-/// Which of `files` (path, size, last written) `clean` deletes (pure): `.log` files written over
-/// 24 h before `now` or over 50 MB, never one in `keep` (a live client's).
 pub fn stale(files: Vec<(PathBuf, u64, SystemTime)>, now: SystemTime, keep: &[PathBuf]) -> Vec<(PathBuf, u64)> {
     files
         .into_iter()
@@ -200,8 +160,6 @@ pub fn stale(files: Vec<(PathBuf, u64, SystemTime)>, now: SystemTime, keep: &[Pa
         .collect()
 }
 
-/// Deletes the logs `stale` picks in `dir` (not its subfolders). A file Windows won't let go
-/// of (a client still writing it) is skipped. What it deleted.
 pub fn clean(dir: &Path, keep: &[PathBuf]) -> crate::model::LogsCleaned {
     let files = std::fs::read_dir(dir)
         .inspect_err(|e| log::warn!("could not read the Roblox logs folder to clean it: {e}"))
@@ -237,12 +195,8 @@ fn names_tracker(path: &Path, browser_tracker_id: i64) -> bool {
     String::from_utf8_lossy(&head).lines().any(|l| tracker_id(l) == Some(browser_tracker_id))
 }
 
-/// Maximum unread bytes processed in a single `read_new` pass (16 MiB).
 const MAX_READ_BYTES: u64 = 16 << 20;
 
-/// Reads lines appended since `offset` (opened shared, so Roblox keeps writing), updates
-/// `facts`, returns the new offset. A partial last line is left for the next read. The client's
-/// own errors and warnings (`problem_of`) go to `on_problem`, repeats within one read counted.
 pub fn read_new(path: &Path, offset: u64, facts: &mut LogFacts, on_problem: impl FnMut(&str, usize)) -> std::io::Result<u64> {
     read_new_capped(path, offset, MAX_READ_BYTES, facts, on_problem)
 }
@@ -256,10 +210,7 @@ fn read_new_capped(
 ) -> std::io::Result<u64> {
     let mut f = open_shared(path)?;
     let len = f.metadata()?.len();
-    // Shorter than what was read: a new file under the same name, start over.
     let mut offset = if len < offset { 0 } else { offset };
-    // A runaway log (e.g. a script spamming errors) could grow gigabytes between polls: skip
-    // ahead to the last `max_bytes` so reading stays bounded in memory and time.
     let skipped = len.saturating_sub(offset) > max_bytes;
     if skipped {
         offset = len.saturating_sub(max_bytes);
@@ -268,7 +219,6 @@ fn read_new_capped(
     let mut buf = Vec::new();
     (&f).take(max_bytes).read_to_end(&mut buf)?;
     let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return Ok(offset) };
-    // When we jumped into the middle of the file, drop the leading partial line.
     let start = if skipped {
         match buf[..end].iter().position(|&b| b == b'\n') {
             Some(first) => first + 1,
@@ -284,7 +234,6 @@ fn read_new_capped(
         if let Some(p) = problem_of(&line).or_else(|| update_line(&line)) {
             match seen.get(p) {
                 Some(&i) => problems[i].1 += 1,
-                // A game can print any number of different warnings.
                 None if problems.len() < MAX_PROBLEMS => {
                     seen.insert(p.to_owned(), problems.len());
                     problems.push((p.to_owned(), 1));
@@ -298,12 +247,8 @@ fn read_new_capped(
     Ok(offset + end as u64 + 1)
 }
 
-/// Different problem lines reported per read.
 const MAX_PROBLEMS: usize = 100;
 
-/// A client error or warning line from its `[..Error]` / `[..Warning]` tag on, at most 300
-/// characters; None for anything else and for any line that could carry a ticket, cookie or
-/// link (pure).
 pub fn problem_of(line: &str) -> Option<&str> {
     let start = line.find('[')?;
     let tag = &line[start + 1..start + line[start..].find(']')?];
@@ -318,8 +263,6 @@ pub fn problem_of(line: &str) -> Option<&str> {
     Some(&rest[..rest.char_indices().nth(300).map_or(rest.len(), |(i, _)| i)])
 }
 
-/// The client's channel and update decision from its tag on, worth a line in RoALT's log: a
-/// foreground update closes every client. Never a URL (pure).
 fn update_line(line: &str) -> Option<&str> {
     const MARKS: [&str; 3] = ["RobloxChannel has been set to ", "Update check thread: updateRequired ", "Update mode is chosen as "];
     if !MARKS.iter().any(|m| line.contains(m)) {
@@ -328,13 +271,10 @@ fn update_line(line: &str) -> Option<&str> {
     Some(line[line.find('[')?..].trim_end())
 }
 
-/// One log line into `facts` (pure).
 pub fn parse_line(line: &str, facts: &mut LogFacts) {
-    // A game's scripts write print, warn and error lines: nothing in them is an event. The real
-    // join line is an Output line too, so it only counts while no game is running.
+    // Game scripts write tagged lines too, and the real join line is an Output line: it only counts before a game runs.
     let tag = first_tag(line);
     let joining = line.find(JOINING).filter(|_| matches!(tag, None | Some("FLog::Output")));
-    // Whatever its tag: no game's script runs before the game.
     if !facts.in_game && AUTH_FAILED.iter().any(|m| line.contains(m)) {
         facts.auth_failed = true;
         return;
@@ -367,7 +307,6 @@ pub fn parse_line(line: &str, facts: &mut LogFacts) {
     } else if let Some(m) = DISCONNECTS.iter().find(|m| line.contains(*m)) {
         facts.disconnected = true;
         facts.left |= client_initiated(line);
-        // The first line that names a reason; "Time to disconnect ..." names none.
         if !facts.reason.as_deref().is_some_and(names_reason) {
             facts.reason = reason_of(line, m).or(facts.reason.take());
         }
@@ -384,15 +323,11 @@ pub fn parse_line(line: &str, facts: &mut LogFacts) {
     }
 }
 
-/// The tag of a log line, the first `[..]`: the client's own, before any text a script wrote.
 fn first_tag(line: &str) -> Option<&str> {
     let start = line.find('[')?;
     Some(&line[start + 1..start + line[start..].find(']')?])
 }
 
-/// A disconnect line from its marker on, for crash diagnostics: letters, digits, spaces and
-/// `.,:;()_-` only (anything else ends it), at most 160 characters. Never a ticket: those are
-/// on `gameinfo:` lines, which are no disconnect lines.
 fn reason_of(line: &str, marker: &str) -> Option<String> {
     let rest = &line[line.find(marker)?..];
     let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || " .,:;()_-".contains(c))).unwrap_or(rest.len());
@@ -408,7 +343,6 @@ fn tracker_id(line: &str) -> Option<i64> {
     number_after(line, "websiteBTId is ").or_else(|| number_after(line, "BTID is overriden to "))
 }
 
-/// The digits right after `marker`.
 fn number_after(line: &str, marker: &str) -> Option<i64> {
     let rest = &line[line.find(marker)? + marker.len()..];
     let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
@@ -421,8 +355,7 @@ fn is_guid(s: &str) -> bool {
 
 fn open_shared(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: Roblox keeps writing (and may
-    // delete) the file while it is open here.
+    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE: Roblox keeps writing (and may delete) the file.
     std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2 | 0x4).open(path)
 }
 
@@ -437,7 +370,6 @@ mod tests {
     const PLACE: i64 = 920_587_237;
     const USER: i64 = 261;
 
-    /// The fixture's marker lines with their placeholders filled in.
     fn samples() -> HashMap<String, String> {
         let path = format!("{}/../docs/research/fixtures/multiinstance-log-line-samples.json", env!("CARGO_MANIFEST_DIR"));
         let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -545,8 +477,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The end of a real client log (Roblox 0.748, 2026-11-24, addresses masked): a server move
-    /// that worked, then the game dropped the client. RoALT kept it "In game" before.
     const MOVED: [&str; 5] = [
         "2026-11-24T22:34:14.020Z,1653.020996,6480,6,Info [DFLog::NetworkClient] Client:Disconnect",
         "2026-11-24T22:34:14.419Z,1653.419800,6480,7 [FLog::Network] NetworkClient:Remove",
@@ -622,17 +552,14 @@ mod tests {
                 "time_to_disconnect" | "lost_connection" | "server_closed_reason" | "disconnection_notification" => {
                     want.disconnected = true
                 }
-                // Player: 285 (DisconnectClientInitiated): the player left.
                 "client_disconnect_reason" => (want.disconnected, want.left) = (true, true),
                 "singleton_event_signalled" => want.signalled = true,
-                // Alone, a close request is the user's tray Exit.
                 "close_main_window_request" | "update_required" | "tray_treatment" | "singleton_mutex_wait"
                 | "singleton_mutex_loop" | "update_mode" | "udmux" | "client_disconnect" | "shutdown" | "leave_ugc"
                 | "tray_user_exit" | "tray_spawned" => {}
                 other => panic!("new fixture sample {other}: say here what it means"),
             }
             let mut got = parsed(&[l]);
-            // Every disconnect keeps its line's text, from the marker on (reason_of).
             assert_eq!(got.reason.is_some(), want.disconnected, "{key}");
             got.reason = None;
             assert_eq!(got, want, "{key}");
@@ -646,7 +573,6 @@ mod tests {
         assert!(parsed(&[&line("[FLog::Network] Sending disconnect with reason: 267")]).disconnected);
         assert!(parsed(&[&line("[FLog::Network] serverId: 10.9.2.90|51492")]).in_game);
         assert!(parsed(&[&line("[FLog::Something] reason: challengedByGcs")]).challenged);
-        // Not a GUID: ignored.
         assert_eq!(parsed(&[&line("[FLog::Output] ! Joining game 'nope' place 1 at 1.2.3.4")]), LogFacts::default());
     }
 
@@ -710,13 +636,11 @@ mod tests {
         assert_eq!(find_log(&dir, BTID, since), Some(older));
         let newer = write("0.743.0.7431134_20261023T220011Z_Player_44444_last.log", BTID, Duration::from_secs(2));
         assert_eq!(find_log(&dir, BTID, since), Some(newer.clone()));
-        // Written just now, but created before `since`: an earlier client's with the same id.
         use std::os::windows::fs::FileTimesExt;
         let earlier = write("0.743.0.7431134_20261023T200000Z_Player_55555_last.log", BTID, Duration::ZERO);
         let created = std::fs::FileTimes::new().set_created(now - Duration::from_secs(600));
         File::options().write(true).open(&earlier).unwrap().set_times(created).unwrap();
         assert_eq!(find_log(&dir, BTID, since), Some(newer));
-        // Modified a little before `since`: within the slack.
         assert!(find_log(&dir, BTID + 1, now + Duration::from_secs(3)).is_some());
         assert_eq!(find_log(&dir.join("missing"), BTID, since), None);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -737,8 +661,7 @@ mod tests {
             ),
         )
         .unwrap();
-        // Belongs to another live launch's btid: skipped.
-        assert_eq!(find_log_by_user(&dir, USER, since, &[], &[BTID + 1]), None);
+        assert_eq!(find_log_by_user(&player_logs(&dir), USER, since, &[], &[BTID + 1]), None);
 
         let p_ours = dir.join("0.744.0.7441080_20261024T120002Z_Player_22222_last.log");
         std::fs::write(
@@ -746,9 +669,9 @@ mod tests {
             line(&format!("[FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:{PLACE}, userid:{USER},")),
         )
         .unwrap();
-        assert_eq!(find_log_by_user(&dir, USER, since, &[], &[BTID + 1]), Some(p_ours.clone()));
-        // Already bound to another live entry: skipped.
-        assert_eq!(find_log_by_user(&dir, USER, since, &[p_ours], &[BTID + 1]), None);
+        let logs = player_logs(&dir);
+        assert_eq!(find_log_by_user(&logs, USER, since, &[], &[BTID + 1]), Some(p_ours.clone()));
+        assert_eq!(find_log_by_user(&logs, USER, since, &[p_ours], &[BTID + 1]), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -787,7 +710,6 @@ mod tests {
         let join = line(&format!("[FLog::Output] ! Joining game '{JOB}' place {PLACE} at 10.9.2.90"));
         let (head, tail) = join.split_at(70);
         let mut w = File::options().append(true).open(&p).unwrap();
-        // A whole line with an invalid UTF-8 byte, then half of the next one.
         w.write_all(b"2026-10-19T09:08:04.000Z,1.0,0a50,6 \xff noise\n").unwrap();
         w.write_all(head.as_bytes()).unwrap();
         let o2 = read_new(&p, o1, &mut f, |_, _| {}).unwrap();
@@ -802,7 +724,6 @@ mod tests {
         assert_eq!((f.job_id.as_deref(), f.place_id, f.in_game), (Some(JOB), Some(PLACE), true));
         drop(w);
 
-        // Replaced by a shorter file: read from the start.
         std::fs::write(&p, line("[FLog::Network] Lost connection with reason : You have been kicked from the game")).unwrap();
         let o4 = read_new(&p, o3, &mut f, |_, _| {}).unwrap();
         assert_eq!(o4, len(&p));
@@ -823,7 +744,6 @@ mod tests {
         assert!(!parsed(&[&line("[FLog::Network] Disconnection Notification. Reason: 2851")]).left);
         let elsewhere = parsed(&[&line("[FLog::Network] Disconnection Notification. Reason: 273")]);
         assert!(elsewhere.disconnected && elsewhere.left);
-        // A 285 in the timestamp, seconds or thread id is not the reason.
         let prefixed = parsed(&["2026-10-17T18:16:31.285Z,285.100000,a285,6,Info [FLog::Network] Sending disconnect with reason: 267"]);
         assert!(prefixed.disconnected && !prefixed.left);
     }
@@ -836,17 +756,14 @@ mod tests {
             f.reason
         };
         assert_eq!(reason(&["[FLog::Network] Sending disconnect with reason: 267"]).as_deref(), Some("Sending disconnect with reason: 267"));
-        // A line naming no reason gives way to one that does, not the other way round.
         let both = ["[FLog::Network] Time to disconnect replication data: 0.01", "[FLog::Network] Disconnection Notification. Reason: 277"];
         assert_eq!(reason(&both).as_deref(), Some("Disconnection Notification. Reason: 277"));
         let shutdown = "[FLog::Network] Connection closed by server for reason: RCC: 288 (DisconnectServerShutdown)";
         assert_eq!(reason(&[shutdown, both[0]]).as_deref(), Some("Connection closed by server for reason: RCC: 288 (DisconnectServerShutdown)"));
-        // Anything unusual ends it, and it is capped.
         let odd = format!("[FLog::Network] Lost connection with reason : kicked \"x\" {}", "y".repeat(400));
         assert_eq!(reason(&[&odd]).as_deref(), Some("Lost connection with reason : kicked"));
         let long = format!("[FLog::Network] Lost connection with reason : {}", "y".repeat(400));
         assert_eq!(reason(&[&long]).unwrap().len(), 160);
-        // A new join forgets it.
         let mut f = parsed(&[&line("[FLog::Network] Sending disconnect with reason: 267")]);
         parse_line(&line(&format!("[FLog::Output] ! Joining game '{JOB}' place {PLACE} at 10.9.2.90")), &mut f);
         assert_eq!(f.reason, None);

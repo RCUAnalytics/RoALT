@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import "./dashboard.css";
 import { api, type Instance, type Limits } from "../../api";
@@ -11,26 +12,23 @@ import { isRunning, uptime } from "../launch/Running";
 import { mb } from "../monitor/format";
 
 export const CAPS = [0, 50, 25, 10, 5];
-/** -1: the default from Settings; 0: never. */
 export const TRIMS = [-1, 0, 5, 15, 30, 60];
-/** Logical processors a mask can name (JS numbers hold 53 bits exactly). */
+// JS numbers hold 53 bits exactly.
 const CORES = Math.min(53, navigator.hardwareConcurrency || 1);
 // Not bit operators: those cut numbers to 32 bits.
 const hasCore = (mask: number, c: number) => Math.floor(mask / 2 ** c) % 2 === 1;
 const allCores = 2 ** CORES - 1;
 
-/** One client's limits, from its menu on Home (and Monitor): CPU cap, efficiency mode, trimming,
- * window size, cores and anti-AFK. */
-export function LimitsDialog({ instanceId, name, onClose }: { instanceId: string | null; name: string; onClose: () => void }) {
+export function LimitsDialog({ instanceId, name, alsoIds = [], onClose }: { instanceId: string | null; name: string; alsoIds?: string[]; onClose: () => void }) {
   const inst = useInstances().data?.find((i) => i.id === instanceId && isRunning(i));
   return (
     <Dialog open={!!instanceId && !!inst} onClose={onClose} title={t("launch.running.limitsFor", { name })} width={560}>
-      {inst && <LimitsBody inst={inst} />}
+      {inst && <LimitsBody inst={inst} alsoIds={alsoIds} />}
     </Dialog>
   );
 }
 
-function LimitsBody({ inst }: { inst: Instance }) {
+function LimitsBody({ inst, alsoIds }: { inst: Instance; alsoIds: string[] }) {
   const all = useInstances().data ?? [];
   const runningCount = all.filter(isRunning).length;
   const set = (patch: Partial<Limits>) => api.instanceSetLimits(inst.id, { ...inst.limits, ...patch }).catch(toastError);
@@ -42,6 +40,12 @@ function LimitsBody({ inst }: { inst: Instance }) {
       .then((count) => toast(t("launch.limits.appliedAll", { count })), toastError)
       .finally(() => setApplyingAll(false));
   };
+  const applySelected = () =>
+    void Promise.allSettled(alsoIds.map((id) => api.instanceSetLimits(id, inst.limits))).then((r) => {
+      const failed = r.find((x) => x.status === "rejected");
+      if (failed) toastError(failed.reason);
+      else toast(t("launch.limits.appliedAll", { count: alsoIds.length + 1 }));
+    });
   const afk = useSettings().data?.antiAfk;
   const [trimming, setTrimming] = useState(false);
   const s = useSettings().data;
@@ -51,6 +55,8 @@ function LimitsBody({ inst }: { inst: Instance }) {
     api.instanceMicro(inst.id, on, [winW, winH]).then(([w, h]) => {
       if (on && (w > winW || h > winH)) toast(t("dashboard.microKept", { w, h }));
     }, toastError);
+  const classes = useQuery({ queryKey: ["topology"], queryFn: api.cpuTopology, staleTime: Infinity }).data ?? [];
+  const eClass = Math.min(...classes);
   const mask = inst.limits.affinity ?? allCores;
   const toggleCore = (c: number) => {
     const next = hasCore(mask, c) ? mask - 2 ** c : mask + 2 ** c;
@@ -112,11 +118,18 @@ function LimitsBody({ inst }: { inst: Instance }) {
             <button type="button" className="btn btn-sm" onClick={() => set({ affinity: null })}>{t("launch.limits.allCores")}</button>
           )}
         </legend>
+        {classes.length > 0 && <p className="text-xs text-fg-3">{t("launch.limits.hybridHint")}</p>}
         <div className="flex flex-wrap gap-2 mt-1.5">
           {Array.from({ length: CORES }, (_, c) => (
             <label key={c} className="flex items-center gap-1.5 w-14 text-xs text-fg-2 tabular-nums">
               <input type="checkbox" className="cb" checked={hasCore(mask, c)} onChange={() => toggleCore(c)} />
               {c}
+              {c < classes.length && (
+                <>
+                  <span aria-hidden="true">{classes[c] === eClass ? "E" : "P"}</span>
+                  <span className="sr-only">{t(classes[c] === eClass ? "launch.limits.eCore" : "launch.limits.pCore")}</span>
+                </>
+              )}
             </label>
           ))}
         </div>
@@ -134,9 +147,16 @@ function LimitsBody({ inst }: { inst: Instance }) {
       {runningCount > 1 && (
         <div className="flex items-center justify-between gap-2 pt-1">
           <span className="text-xs text-fg-2">{t("launch.limits.applyAllHint")}</span>
-          <button type="button" className="btn btn-sm" disabled={applyingAll} onClick={applyAll}>
-            {t("launch.limits.applyAll", { count: runningCount })}
-          </button>
+          <span className="flex flex-wrap justify-end gap-2">
+            {alsoIds.length > 0 && (
+              <button type="button" className="btn btn-sm" onClick={applySelected}>
+                {t("launch.limits.applySelected", { count: alsoIds.length + 1 })}
+              </button>
+            )}
+            <button type="button" className="btn btn-sm" disabled={applyingAll} onClick={applyAll}>
+              {t("launch.limits.applyAll", { count: runningCount })}
+            </button>
+          </span>
         </div>
       )}
       <Disclosure summary={t("settings.moreAbout", { label: t("monitor.limits") })} className="home-limits-help">

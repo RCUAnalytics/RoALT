@@ -17,18 +17,14 @@ import { Renderers, SettingRow, type RowRenderers } from "../settings/kit/Settin
 import { SettingSection } from "../settings/kit/SettingSection";
 import { DISCORD_ENTRIES } from "./entries";
 
-/** Discord's top-level rows of one group, in the order entries.ts gives them (child rows draw under their parent). */
 const ids = (group?: Key) => DISCORD_ENTRIES.filter((e) => !e.parent && ("group" in e.place ? e.place.group : undefined) === group).map((e) => e.id);
 
 type Busy = "save" | "test" | "remove" | null;
 
-/** The row's API for what one component draws in two of its slots (the control and under the row). */
 function WithRow({ children }: { children: (row: RowApi) => ReactNode }) {
   return children(useRow());
 }
 
-/** Where alerts go. The vault never gives the URL back: the field only takes a new one, and it
- * empties once that is saved (or the view closes). */
 function WebhookRow() {
   const qc = useQueryClient();
   const status = useQuery({ queryKey: qk.discord, queryFn: api.discordGet });
@@ -39,11 +35,9 @@ function WebhookRow() {
   const field = useRef<HTMLInputElement>(null);
   const test = useRef<HTMLButtonElement>(null);
   const lineId = useId();
-  // Set, but its id unreadable: the vault is locked.
   const locked = !!s?.configured && !s.webhook;
   const line = status.isError ? friendly(asError(status.error)) : !s ? null : s.webhook ? t("discord.setId", { id: s.webhook }) : t(s.configured ? "discord.setLocked" : "discord.notSet");
 
-  /** One action at a time; what came of it shows at the row. Settles true when it worked. */
   const act = (row: RowApi, what: NonNullable<Busy>, run: () => Promise<DiscordStatus | void>, done: Key) => {
     setBusy(what);
     setBad(false);
@@ -70,13 +64,11 @@ function WebhookRow() {
       if (!ok) return setBad(true);
       setUrl("");
       field.current?.animate([{ opacity: 0.3 }, { opacity: 1 }], { duration: DUR.base, easing: EASE_CSS.out });
-      // The result line says what's next: a test.
       requestAnimationFrame(() => test.current?.focus());
     });
   };
   const remove = (row: RowApi) => void act(row, "remove", () => api.discordSet(null), "discord.removed").then((ok) => ok && requestAnimationFrame(() => field.current?.focus()));
   const why = locked ? lineId : undefined;
-  // The running action's button stays enabled, so the keyboard focus stays on it; a press meanwhile does nothing.
   const other = (what: NonNullable<Busy>) => busy !== null && busy !== what;
   const saveLabel: Key = busy === "save" ? "discord.saving" : s?.configured ? "discord.replace" : "common.save";
   const testLabel: Key = busy === "test" ? "discord.sending" : "discord.sendTest";
@@ -175,8 +167,6 @@ function WebhookRow() {
 
 const AS: Record<RpcActivity, Key> = { playing: "discord.rpc.asPlaying", watching: "discord.rpc.asWatching", listening: "discord.rpc.asListening", competing: "discord.rpc.asCompeting" };
 
-/** What Discord shows on the profile now, drawn like Discord's own activity card. Read again as the
- * settings change and every few seconds (clients come and go). */
 function RpcPreviewRow() {
   const rpc = useSettings().data?.discordRpc;
   const p = useQuery({ queryKey: ["rpcPreview", rpc], queryFn: api.rpcPreview, refetchInterval: 5000 }).data;
@@ -214,16 +204,13 @@ function RpcPreviewRow() {
   );
 }
 
-/** The presence picture: the logo, a Roblox icon, or (the app's CSP loads no other host) a stand-in
- * naming the user's own link. */
 function RpcPicture({ src, text }: { src: string; text: string }) {
   if (src === "roalt") return <span className="dc-card-img" title={text}><Logo /></span>;
-  if (/^https:\/\/[^/]*\.rbxcdn\.com\//.test(src)) return <img className="dc-card-img" src={src} alt="" title={text} referrerPolicy="no-referrer" />;
+  if (/^https:\/\/[^/]*\.rbxcdn\.com\//.test(src)) return <img className="dc-card-img" src={src} alt="" loading="lazy" title={text} referrerPolicy="no-referrer" />;
   return <span className="dc-card-img dc-card-own" title={`${text}
 ${src}`}><Icon name="globe" size={24} /></span>;
 }
 
-/** One click to a whole look; everything stays editable below. */
 function RpcLooksRow() {
   const s = useSettings().data;
   const set = useSetSettings();
@@ -255,7 +242,6 @@ const RPC_DEFAULT: DiscordRpc = {
 
 const RENDERERS: RowRenderers = { webhook: WebhookRow, rpcPreview: RpcPreviewRow, rpcLooks: RpcLooksRow };
 
-/** Discord: the status on your profile, and alerts to a channel through a webhook (kept in the vault). */
 export function DiscordView() {
   return (
     <main className="scroll flex-1 min-w-0 page">

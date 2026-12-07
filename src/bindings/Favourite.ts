@@ -2,8 +2,4 @@
 import type { FavouriteOptions } from "./FavouriteOptions";
 import type { LaunchTarget } from "./LaunchTarget";
 
-export type Favourite = { id: number, name: string, target: LaunchTarget, 
-/**
- * Accounts a one-click (or tray) launch uses.
- */
-accountIds: Array<number>, inTray: boolean, sortOrder: number, options: FavouriteOptions, };
+export type Favourite = { id: number, name: string, target: LaunchTarget, accountIds: Array<number>, inTray: boolean, sortOrder: number, options: FavouriteOptions, };

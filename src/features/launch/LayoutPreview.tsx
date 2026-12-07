@@ -1,14 +1,7 @@
-/** One spot of the window layout preview (`layout_preview`): physical px from the monitor's work
- * area; `order` is the place in the launch order of a picked account, else null. */
-export type PreviewCell = { x: number; y: number; w: number; h: number; order: number | null; name: string; running: boolean };
+type PreviewCell = { x: number; y: number; w: number; h: number; order: number | null; name: string; running: boolean };
 export type PreviewData = { cells: PreviewCell[]; running: string };
 
-/** The layout preview window's page: every spot drawn over the screen, the window itself see-through.
- * It has no IPC: all it shows comes in `data`. */
 export function LayoutPreview({ data }: { data: PreviewData }) {
-  // main.tsx made the page see-through. Fixed colours: this window loads no settings, so it doesn't
-  // know the theme or accent, and it is drawn over whatever is on the screen. White with a black
-  // hairline outside reads on a light desktop and a dark one.
   const px = (v: number) => v / (window.devicePixelRatio || 1);
   return (
     <div className="fixed inset-0 pointer-events-none select-none">

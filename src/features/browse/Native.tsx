@@ -1,4 +1,3 @@
-// Browse's own tabs, drawn by RoALT rather than roblox.com: Popular (Roblox's Charts) and Playtime.
 import { useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { api, asError, type AccountSummary, type GameInfo, type PopularGame } from "../../api";
@@ -14,10 +13,8 @@ import { accountName, ago, Avatar, formatDate } from "../accounts/shared";
 import { exportCsv } from "../crashes/exportCsv";
 import { uptime } from "../launch/Running";
 import { copyRoaltLink } from "../launch/target";
-// GameIcon is also drawn by Servers and Play's game details, which load without BrowseView.
 import "./browse.css";
 
-/** What a game's card can do: open its page here, play it as the account browsing, or show its details. */
 type Actions = { onOpen: (rootPlaceId: number) => void; onPlay: (placeId: number) => void; onDetails: (placeId: number) => void };
 
 export function GameIcon({ url }: { url: string | null | undefined }) {
@@ -39,7 +36,6 @@ export function Problem({ error, onRetry }: { error: unknown; onRetry: () => voi
   );
 }
 
-/** Roblox's Charts (Top Trending, Up-and-Coming, ...) without the ads, as cards. */
 export function PopularTab(actions: Actions) {
   const q = useQuery({ queryKey: ["popular"], queryFn: api.gamesPopular, staleTime: 10 * 60_000 });
   const [sort, setSort] = useState<string | null>(null);
@@ -91,10 +87,8 @@ function PopularCard({ game: g, onOpen, onPlay, onDetails }: { game: PopularGame
   );
 }
 
-/** A game's time: its places together (a teleport moves to another place of the same game). */
 type Played = { key: string; game: GameInfo | undefined; placeId: number; ms: number; last: number; byAccount: Map<number, number> };
 
-/** How long each account spent in each game, from the clients RoALT followed. */
 export function PlaytimeTab({ accounts, onOpen, onPlay, onDetails }: { accounts: AccountSummary[] } & Actions) {
   const q = useQuery({ queryKey: ["playtime"], queryFn: api.playtimeList, refetchInterval: 60_000 });
   const places = [...new Set((q.data ?? []).map((r) => r.placeId))];
@@ -109,7 +103,6 @@ export function PlaytimeTab({ accounts, onOpen, onPlay, onDetails }: { accounts:
   const byGame = new Map<string, Played>();
   for (const r of q.data) {
     const game = info.get(r.placeId);
-    // Grouped by game once its universe is known; by place until then.
     const key = game ? `u${game.universeId}` : `p${r.placeId}`;
     const g = byGame.get(key) ?? { key, game, placeId: game?.rootPlaceId ?? r.placeId, ms: 0, last: 0, byAccount: new Map() };
     g.ms += r.ms;
@@ -165,12 +158,9 @@ export function PlaytimeTab({ accounts, onOpen, onPlay, onDetails }: { accounts:
 }
 
 const SPANS = [7, 30, 90] as const;
-/** A local day as the backend keeps it (YYYYMMDD), and back. */
 const dayOf = (d: Date) => d.getFullYear() * 10_000 + (d.getMonth() + 1) * 100 + d.getDate();
 const dateOf = (day: number) => new Date(Math.floor(day / 10_000), (Math.floor(day / 100) % 100) - 1, day % 100).getTime();
 
-/** Time in games per day, of every account or one: a bar a day, and the days as a CSV file. Nothing
- * shows until a day was counted (RoALT counts days from the version that brought this). */
 function PlaytimeDays({ accounts }: { accounts: AccountSummary[] }) {
   const q = useQuery({ queryKey: ["playtimeDays"], queryFn: api.playtimeDays, refetchInterval: 60_000 });
   const [span, setSpan] = useState<(typeof SPANS)[number]>(30);
@@ -209,7 +199,6 @@ function PlaytimeDays({ accounts }: { accounts: AccountSummary[] }) {
           </Button>
         </span>
       </div>
-      {/* One picture to a screen reader, with its total; the days themselves are in the CSV. */}
       <div role="img" aria-label={summary} className="playtime-bars">
         {days.map((d) => {
           const ms = sum.get(d) ?? 0;

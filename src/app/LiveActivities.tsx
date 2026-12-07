@@ -19,7 +19,6 @@ import { LAYOUT_IDS, Swap } from "../ui/motion";
 import { KillAllButton } from "./KillAll";
 import { requestNavigation } from "./navigation";
 
-/** What a batch item is doing now, in a few words. */
 const NOTE: Partial<Record<BulkStage["kind"], Key>> = {
   queued: "launch.batch.queued",
   ticket: "launch.batch.ticket",
@@ -27,7 +26,6 @@ const NOTE: Partial<Record<BulkStage["kind"], Key>> = {
   joining: "launch.batch.joining",
 };
 
-/** The island's live activities: a launch under way, the running clients, a notice. */
 export function LiveActivities({ accounts, settings, onPick }: { accounts: AccountSummary[]; settings: Settings; onPick: (ids: number[]) => void }) {
   return (
     <>
@@ -38,9 +36,6 @@ export function LiveActivities({ accounts, settings, onPick }: { accounts: Accou
   );
 }
 
-/** The launch on show, however it started (Play, Servers, Home's tabs, the tray): a ring and
- * "3/8 · Alt 02 joining"; it lingers 6 s once finished. As it appears, its button takes over
- * LaunchButton's pill in flight (the same layoutId), so the pill lands in the island. */
 function LaunchCapsule({ onPick }: { onPick: (ids: number[]) => void }) {
   const a = useLaunchActivity();
   const [linger, setLinger] = useState(false);
@@ -62,7 +57,7 @@ function LaunchCapsule({ onPick }: { onPick: (ids: number[]) => void }) {
     setLinger(true);
     const timer = setTimeout(() => setLinger(false), 6000);
     return () => clearTimeout(timer);
-  }, [a?.id, a?.done]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [a?.id, a?.done]);
 
   return (
     <Capsule
@@ -80,7 +75,6 @@ function LaunchCapsule({ onPick }: { onPick: (ids: number[]) => void }) {
       <span>{a?.ok ?? 0}/{n}</span>
       {a && !a.done && busy && NOTE[busy.stage.kind] && (
         <span className="capsule-detail">
-          {/* Each step's words cross-fade while the capsule (a Morph) springs to their width. */}
           <Swap k={`${busy.accountId}:${busy.stage.kind}`} className="max-w-full">
             <span className="min-w-0 truncate">
               {busy.account ? accountName(busy.account) : t("launch.accountN", { id: busy.accountId })} · {t(NOTE[busy.stage.kind]!)}
@@ -92,11 +86,9 @@ function LaunchCapsule({ onPick }: { onPick: (ids: number[]) => void }) {
   );
 }
 
-/** How many clients run, as a light and a number; its sheet holds the window tools and the panic key. */
 function RunningCapsule({ accounts }: { accounts: AccountSummary[] }) {
   const running = (useInstances().data ?? []).filter(isRunning);
   const tools = useWindowTools();
-  // The state that needs the eye most, as a shape and (in its name) a word, not a hue alone.
   const lost = running.some((i) => i.state === "disconnected");
   const coming = running.some((i) => i.state === "starting" || i.state === "joining");
   const [tone, state] = lost ? (["attention", "disconnected"] as const) : coming ? (["info", "joining"] as const) : (["ok", null] as const);
@@ -132,7 +124,6 @@ function RunningCapsule({ accounts }: { accounts: AccountSummary[] }) {
             <Button size="md" icon="grid" disabled={tools.busy} onClick={() => void tools.tile(false)}>{t("dashboard.tile")}</Button>
           </div>
           <div className="px-3 pb-3">
-            {/* Once it fires the sheet closes, so the focus goes back to the capsule, not nowhere. */}
             <KillAllButton onFired={close} />
           </div>
         </div>
@@ -144,16 +135,12 @@ function RunningCapsule({ accounts }: { accounts: AccountSummary[] }) {
   );
 }
 
-/** An update on offer, or the public-network block: one slot, the update first. */
 function NoticeCapsule({ settings }: { settings: Settings }) {
   const version = useUpdateOffer();
   const install = useUpdateInstall(version);
   const blocked = usePublicBlock(settings);
-  // Update now asks first while clients run (a modal, which needs the sheet closed); otherwise the
-  // sheet stays and shows the download.
   const asks = (useInstances().data ?? []).some(isRunning);
   const kind = version ? "update" : blocked ? "network" : null;
-  // Named for the state it shows; the verbs are the sheet's buttons.
   const name = kind === "update" ? (install.busy ? t("settings.updateDownloading") : t("settings.updateAvailable", { version: version ?? "" })) : t("settings.publicNow");
   return (
     <>

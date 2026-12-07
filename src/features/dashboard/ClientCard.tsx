@@ -1,4 +1,4 @@
-import { useRef, useState, type MouseEvent } from "react";
+import { memo, useRef, useState, type MouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AnimatePresence, motion } from "motion/react";
 import { api, type AccountSummary, type Instance } from "../../api";
@@ -20,38 +20,43 @@ import type { useGridDrag } from "./useGridDrag";
 import { useThumbnail } from "./useThumbnail";
 
 export type GripProps = ReturnType<ReturnType<typeof useGridDrag>["grip"]>;
+export type CardActions = {
+  size: (accountId: number, width: number | null) => void;
+  sizing: () => void;
+  menu: (at: MenuAt) => void;
+  pick: (id: string, range: boolean) => void;
+  grip: (id: string) => GripProps;
+};
 type Pill = { tone: Tone; label: string; pulse?: boolean; tip?: string };
 type Tag = { label: string; tip?: string; tone?: "attention" };
 
 const capitalized = (s: string) => s.charAt(0).toLocaleUpperCase() + s.slice(1);
 
-/** Whose client it is: its account's name, or the account's id once the account is gone. */
+const nextText = (i: Instance, now: number) =>
+  i.next
+    .slice(0, 2)
+    .map((n) => t(`dashboard.next.${n.kind}`, { time: n.at - now < 60_000 ? t("dashboard.next.soon") : uptime(now, n.at) }))
+    .join(" · ");
+
 export const clientName = (i: Instance, a: AccountSummary | undefined) => (a ? accountName(a) : t("dashboard.account", { id: i.accountId }));
 
-/** A card's flex width: unsized cards share a row, up to a quarter over their base, so one left alone
- * on a row looks like the rest; a sized one keeps its width unless the window is narrower. */
 export const cardFlex = (width: number | undefined, detailed: boolean) => {
   const base = detailed ? 280 : 180;
   const minWidth = `min(${detailed ? 260 : 160}px, 100%)`;
   return width ? { flex: `0 1 ${width}px`, minWidth } : { flex: `1 1 ${base}px`, maxWidth: base * 1.25, minWidth };
 };
 
-/** The game's name for a card, from the shared game cache. */
 function GameName({ placeId }: { placeId: number | null }) {
   const g = useQuery({ queryKey: qk.game(placeId), queryFn: () => api.gameInfo(placeId!), enabled: placeId !== null }).data;
   return <span className="truncate">{placeId === null ? t("dashboard.noGameYet") : g?.name ?? t("dashboard.place", { id: placeId })}</span>;
 }
 
-/** What differs on this client from what Performance gives every client: what was set on it, its
- * account's choices and the FPS cap its launch or account asked for. What Performance itself applies
- * is counted in one tag, `inherited`, whose tip lists it. */
 function tagsOf(i: Instance, a: AccountSummary | undefined, afkOn: boolean, defaultFps: number) {
   const own = i.limits;
   const on = i.appliedLimits;
   const tags: Tag[] = [];
   if (i.held) tags.push({ label: t("dashboard.held"), tip: t("dashboard.heldHint") });
   if (a?.fullQuality) tags.push({ label: t("accounts.detail.fullQuality"), tip: t("accounts.detail.fullQualityHint") });
-  // Only once the cap is on: it may have been refused.
   if (i.throttled && on.cpuCap !== null) tags.push({ label: t("dashboard.throttled"), tip: t("dashboard.throttledHint"), tone: "attention" });
   if (own.cpuCap !== null) tags.push({ label: t("dashboard.cpuPct", { pct: on.cpuCap ?? own.cpuCap }) });
   if (own.eco) tags.push({ label: t("dashboard.efficiency") });
@@ -62,7 +67,6 @@ function tagsOf(i: Instance, a: AccountSummary | undefined, afkOn: boolean, defa
   if (i.fpsCap) tags.push({ label: t("dashboard.fpsCap", { fps: i.fpsCap }), tip: t("dashboard.launchFpsCap") });
   else if (a?.fpsCap) tags.push({ label: t("dashboard.fpsCap", { fps: a.fpsCap }), tip: t("dashboard.accountFpsCap") });
   const inherited = [
-    // A throttled client's cap is the throttle's, said above.
     on.cpuCap !== null && own.cpuCap === null && !i.throttled && t("dashboard.cpuPct", { pct: on.cpuCap }),
     on.eco && !own.eco && t("dashboard.efficiency"),
     !!on.trimEveryMin && own.trimEveryMin === null && capitalized(t("launch.limits.trimItem")),
@@ -73,8 +77,6 @@ function tagsOf(i: Instance, a: AccountSummary | undefined, afkOn: boolean, defa
   return tags;
 }
 
-/** CPU and memory as micro-bars that ease between the 2 s samples. Only this part renders for them,
- * not its card. */
 function Usage({ id }: { id: string }) {
   const m = useMetrics().data?.find((x) => x.instanceId === id);
   const ram = useSystemUsage(true).data?.memTotalMb;
@@ -95,12 +97,8 @@ function Usage({ id }: { id: string }) {
   );
 }
 
-/** The corner that sizes a card: drag it, arrow keys step, double-click or Home goes back to the
- * shared width. Drags change only the element, so the picture and the other cards don't re-render.
- * `onSizing`: a drag is moving the cards. */
 function SizeHandle({ name, detailed, tab, onSize, onSizing }: { name: string; detailed: boolean; tab: number; onSize: (width: number | null) => void; onSizing: () => void }) {
   const from = useRef<{ x: number; y: number; w: number; moved?: boolean } | null>(null);
-  // A click, or the second of a double-click, sizes nothing. What a drag set stays, so React knows it.
   const end = (e: { currentTarget: Element }) => {
     if (from.current?.moved) {
       onSizing();
@@ -125,12 +123,10 @@ function SizeHandle({ name, detailed, tab, onSize, onSizing }: { name: string; d
       }}
       onPointerMove={(e) => {
         const f = from.current;
-        // A hand's tremble in a click isn't a drag.
         if (!f || (!f.moved && Math.hypot(e.clientX - f.x, e.clientY - f.y) < 4)) return;
         f.moved = true;
         onSizing();
         const el = tile(e);
-        // The picture sets the height, so a drag down counts as the width that height needs.
         const [dx, dy] = [(e.clientX - f.x) * (isRtl() ? -1 : 1), ((e.clientY - f.y) * 16) / 9];
         const w = fit(el, f.w + (Math.abs(dx) > Math.abs(dy) ? dx : dy));
         el.style.flex = `0 1 ${w}px`;
@@ -155,56 +151,46 @@ function SizeHandle({ name, detailed, tab, onSize, onSizing }: { name: string; d
   );
 }
 
-/** One running client: its live picture (a click brings the client to the front), one status pill
- * when something needs a look, and with `detailed` who, where, how long, what differs from the
- * defaults, what it uses and its keys; compact cards show their keys on hover or focus. The card is
- * one Tab stop: what is inside takes the Tab key only while the focus is in the card. */
-export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onSize, onSizing, grip, onMenu, closing, afkOn, defaultFps, fps, now }: {
+export const ClientCard = memo(function ClientCard({ inst: i, account: a, detailed, width, menuOpen, actions, closing, afkOn, defaultFps, fps, now, selected }: {
   inst: Instance;
   account: AccountSummary | undefined;
   detailed: boolean;
   width: number | undefined;
-  /** Its menu is open. */
   menuOpen: boolean;
-  onSize: (width: number | null) => void;
-  onSizing: () => void;
-  grip: GripProps;
-  onMenu: (at: MenuAt) => void;
+  actions: CardActions;
   closing: boolean;
   afkOn: boolean;
-  /** Performance's FPS cap. */
   defaultFps: number;
   fps: PreviewFps;
   now: number;
+  selected: boolean;
 }) {
+  const onMenu = actions.menu;
+  const onPick = (range: boolean) => actions.pick(i.id, range);
   const canvas = useRef<HTMLCanvasElement>(null);
-  // A pill or the open menu is over the picture (set below, once they are known).
   const covered = useRef(false);
   const { status, painted, ageS } = useThumbnail(i.id, canvas, fps, covered);
   const [inside, setInside] = useState(false);
-  // Launches go one at a time: while one starts, Play again says what it is doing.
   const step = useLaunchStep();
   const tab = inside ? 0 : -1;
-  // No window to show or minimize yet.
   const noWindow = status === "noWindow" || (status === null && i.state === "starting");
   const hidden = status === "minimized";
   const name = clientName(i, a);
   const rejoining = i.relaunching && i.state === "disconnected";
   const again = i.state === "disconnected" && !i.relaunching && a ? a : null;
+  const advice = i.state === "disconnected" && !i.note ? i.advice : null;
   const pictureNote = status === "minimized" ? t("dashboard.minimized")
     : status === "noWindow" ? t("dashboard.noWindow")
     : status === "pending" ? t("dashboard.waitingPicture")
     : status === "unsupported" ? t(fps === 0 ? "dashboard.previewsOff" : "dashboard.noPreview")
     : "";
-  // The one thing to know, by priority; a client in game with a live picture needs no pill.
   const pill: Pill | null = closing ? { tone: "neutral", label: t("launch.running.closing"), pulse: true }
     : rejoining ? { tone: "info", label: t("launch.state.rejoining"), pulse: true }
-    : i.state !== "inGame" ? { tone: STATE_TONE[i.state], label: STATES[i.state][0], pulse: i.state !== "disconnected" }
+    : i.state !== "inGame" ? { tone: STATE_TONE[i.state], label: STATES[i.state][0], pulse: i.state !== "disconnected", tip: advice?.todo }
     : painted && pictureNote ? { tone: "neutral", label: pictureNote, tip: hidden ? t("dashboard.lastPictureHint") : undefined }
     : ageS !== null ? { tone: "neutral", label: t("dashboard.pictureAge", { s: ageS }), tip: t("dashboard.pictureAgeHint") }
     : null;
   covered.current = !!pill || menuOpen;
-  // As run: Full quality or an FPS cap may come from its groups.
   const groups = useGroups().data;
   const tags = detailed ? tagsOf(i, a && withGroupDefaults(a, groups ?? []), afkOn, defaultFps) : [];
   const show = () => api.instanceShow(i.id, "focus").catch(toastError);
@@ -213,28 +199,41 @@ export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onS
     const r = e.currentTarget.getBoundingClientRect();
     onMenu({ inst: i, hidden, x: r.right, y: r.top - 8, from: e.currentTarget, beside: r.left });
   };
+  const next = nextText(i, now);
   const more = <IconButton icon="dots" label={t("home.moreFor", { name })} aria-haspopup="menu" aria-expanded={menuOpen} tabIndex={tab} onClick={menuFrom} />;
 
   return (
     <div
       role="group"
       tabIndex={0}
-      aria-label={t("dashboard.cardLabel", { name, state: pill?.label ?? STATES[i.state][0] })}
+      aria-label={`${t("dashboard.cardLabel", { name, state: pill?.label ?? STATES[i.state][0] })}${selected ? ` ${t("home.sel.selected")}` : ""}`}
       data-group={i.accountId}
       data-id={i.id}
       data-flip
+      data-selected={selected || undefined}
       className={`tile panel home-card ${detailed ? "" : "home-card-compact"}`}
       style={cardFlex(width, detailed)}
+      data-tip={detailed ? undefined : next || undefined}
       onFocus={() => setInside(true)}
       onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setInside(false)}
+      onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+      onClickCapture={(e) => {
+        if (!(e.ctrlKey || e.metaKey || e.shiftKey)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onPick(e.shiftKey);
+      }}
       onDoubleClick={(e) => {
-        if (!(e.target as Element).closest("button, .home-pic")) void show();
+        if (!(e.ctrlKey || e.metaKey || e.shiftKey || (e.target as Element).closest("button, .home-pic"))) void show();
       }}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) return;
         if (e.key === "Enter") void show();
-        // From the keyboard (no pointer position): at the card's corner. Handled here so it
-        // works whether or not the webview turns the key into a contextmenu event.
+        if (e.key === " ") {
+          e.preventDefault();
+          onPick(e.shiftKey);
+        }
+        // The webview may not turn this key into a contextmenu event.
         if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
           e.preventDefault();
           const r = e.currentTarget.getBoundingClientRect();
@@ -251,7 +250,6 @@ export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onS
         data-painted={painted || undefined}
         data-dim={(painted && (!!pictureNote || ageS !== null)) || undefined}
         onClick={(e) => {
-          // Its keys sit on the picture; the second click of a double-click is no new one.
           if (e.detail < 2 && !(e.target as Element).closest("button")) void show();
         }}
       >
@@ -277,7 +275,7 @@ export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onS
             </motion.div>
           )}
         </AnimatePresence>
-        <button type="button" className="grip" tabIndex={tab} aria-label={t("accounts.reorder", { name })} {...grip}>
+        <button type="button" className="grip" tabIndex={tab} aria-label={t("accounts.reorder", { name })} {...actions.grip(i.id)}>
           <Icon name="grip" size={14} />
         </button>
         {!detailed && (
@@ -304,10 +302,11 @@ export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onS
               </span>
             </div>
           </div>
+          {next && <p className="text-[13px] text-fg-2 truncate">{next}</p>}
           {i.note && !rejoining && <p className="alert text-[13px]">{i.note}</p>}
+          {advice && <p className="text-[13px] text-fg-2">{advice.what}</p>}
           {tags.length > 0 && (
             <div className="flex flex-wrap gap-1">
-              {/* A tip is also there for the keyboard (focus shows it) and screen readers. */}
               {tags.map((g) => (
                 <span key={g.label} className={`tag ${g.tone ? "text-attention" : ""}`} data-tip={g.tip} tabIndex={g.tip ? tab : undefined}>
                   {g.label}
@@ -317,13 +316,11 @@ export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onS
             </div>
           )}
           <Usage id={i.id} />
-          {/* Clear of the size handle in the corner. */}
           <div className="flex gap-1.5 pe-3.5">
             <Button size="md" icon="eye" className="flex-1 min-w-0" disabled={noWindow} tabIndex={tab} onClick={show}>
               {t("home.show")}
             </Button>
             {again ? (
-              // With auto-rejoin off, only this and the menu's item bring it back.
               <Button size="md" icon="play" className="flex-1 min-w-0" disabled={step !== null} tabIndex={tab} onClick={() => void launchOne(again, i.target, i.fpsCap)}>
                 <span className="truncate">{step ?? t("home.playAgain")}</span>
               </Button>
@@ -339,9 +336,11 @@ export function ClientCard({ inst: i, account: a, detailed, width, menuOpen, onS
         <div className="flex flex-col gap-0.5 min-w-0 ps-1 pe-5 pb-0.5">
           <span className="font-medium truncate text-[13px]">{a?.username ?? name}</span>
           {i.note && !rejoining && <span className="alert text-[12px]">{i.note}</span>}
+          {advice && <span className="text-[12px] text-fg-2 truncate">{advice.what}</span>}
+          {next && <span className="sr-only">{next}</span>}
         </div>
       )}
-      <SizeHandle name={name} detailed={detailed} tab={tab} onSize={onSize} onSizing={onSizing} />
+      <SizeHandle name={name} detailed={detailed} tab={tab} onSize={(w) => actions.size(i.accountId, w)} onSizing={actions.sizing} />
     </div>
   );
-}
+});

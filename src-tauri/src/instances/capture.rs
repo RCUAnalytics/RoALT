@@ -1,17 +1,5 @@
-//! Live pictures of client windows through Windows.Graphics.Capture, which copies what the
-//! compositor already shows and never touches the client's own frames. (`PrintWindow` with
-//! `PW_RENDERFULLCONTENT`, used before, made Roblox windows flash white while the dashboard
-//! drew them.)
-//!
-//! One worker thread owns a Direct3D device and a capture per window the dashboard asks for; a
-//! capture nobody asked for in `IDLE` is closed. Each picture is scaled down on the GPU (mipmaps)
-//! and only that small copy is read back, once the GPU is done with it: the worker never waits for
-//! a GPU busy with the games, it looks again `SOON`. Asking (`request`) never waits for the worker
-//! and the newest picture is kept per window and size (`last`), so a stuck worker only makes pictures older,
-//! and they outlive the capture. Where Windows can't capture without its yellow frame around the game
-//! (before Windows 11 / Windows 10 21H2 server), nothing is captured for the dashboard: the frame would
-//! sit around the client the user plays. There (`unsupported`) Windows draws the cards' pictures
-//! (`thumbs`); only the Remote Dashboard (`remote`) captures, with the frame, while a phone watches.
+// Windows.Graphics.Capture, not PrintWindow with PW_RENDERFULLCONTENT: that made Roblox windows flash white.
+// Before Windows 11 capture draws a yellow frame around the window: the desktop dashboard uses `thumbs` there.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -41,41 +29,27 @@ use windows::core::{Interface, Result, factory};
 
 use super::window::{Shot, Thumb};
 
-/// A capture nobody asked a picture of for this long is closed.
 const IDLE: Duration = Duration::from_secs(5);
-/// How soon the worker looks again at a copy the GPU hasn't finished, or a capture that has no frame yet.
 const SOON: Duration = Duration::from_millis(15);
-/// How long a new capture is looked at `SOON` for its first frame, without being asked again.
 const FIRST_WAIT: Duration = Duration::from_secs(1);
-/// A window Windows refused to capture is tried again after this long.
 const RETRY: Duration = Duration::from_secs(5);
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 struct Request {
     hwnd: isize,
     max_w: u32,
-    /// For the Remote Dashboard, which may capture with Windows' yellow frame (`BORDERED`).
     remote: bool,
 }
 
-/// The newest pictures of each window, one per size asked for; a window that is gone loses them in
-/// the sweep (`run`).
 static SHOTS: LazyLock<Mutex<HashMap<isize, Pictures>>> = LazyLock::new(Mutex::default);
-/// Numbers pictures from 1, so the dashboard can skip one it has (0: it has none).
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
-/// Capturing doesn't work on this PC: the worker is gone.
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-/// Windows here only captures with its yellow border: the desktop dashboard captures nothing (it
-/// uses `thumbs`), the Remote Dashboard does, the user having accepted the border while a phone watches.
 static BORDERED: AtomicBool = AtomicBool::new(false);
 
-/// This request may not capture: the worker is gone, or it's the desktop's and only bordered capture works.
 fn barred(remote: bool) -> bool {
     UNAVAILABLE.load(Ordering::Relaxed) || (!remote && BORDERED.load(Ordering::Relaxed))
 }
-/// No Direct3D device could be made, the last time one was wanted.
 static NO_GPU: AtomicBool = AtomicBool::new(false);
-/// Windows that exist but whose capture Windows refused, and when; each leaves with its first picture.
 static REFUSED: LazyLock<Mutex<HashMap<isize, Instant>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -112,10 +86,6 @@ fn refused() -> MutexGuard<'static, HashMap<isize, Instant>> {
     REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Asks for a new picture of the window, at most `max_w` pixels wide (a power-of-two step down from
-/// its size); `last` has it once a frame came. The window must not be minimized (nothing is drawn
-/// then). Nothing where capturing doesn't work (`barred`). ponytail: the queue has no bound, a stuck
-/// worker costs some 16 bytes per request.
 pub fn request(hwnd: HWND, max_w: u32, remote: bool) {
     if barred(remote) {
         return;
@@ -135,9 +105,6 @@ pub fn request(hwnd: HWND, max_w: u32, remote: bool) {
     }
 }
 
-/// The window's newest picture at most `max_w` wide (`Pictures::pick`), however old (none for the
-/// desktop where only bordered capture works: a picture taken for a phone would freeze on the card
-/// once the phone stops watching).
 pub fn last(hwnd: HWND, max_w: Option<u32>, remote: bool) -> Option<Shot> {
     if barred(remote) {
         return None;
@@ -145,8 +112,6 @@ pub fn last(hwnd: HWND, max_w: Option<u32>, remote: bool) -> Option<Shot> {
     shots().get(&(hwnd.0 as isize)).and_then(|p| p.pick(max_w, remote)).cloned()
 }
 
-/// Whether the window can't be captured here: not on this PC, no Direct3D device, or Windows
-/// refused this window and has given no picture of it since.
 pub fn unsupported(hwnd: HWND, remote: bool) -> bool {
     barred(remote) || NO_GPU.load(Ordering::Relaxed) || refused().contains_key(&(hwnd.0 as isize))
 }
@@ -157,27 +122,20 @@ struct Gpu {
     winrt: IDirect3DDevice,
 }
 
-/// One window being captured, with its GPU copies.
 struct Capture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    /// The frame pool's size.
     size: SizeInt32,
-    /// The client area and its levels down to the deepest asked for (rebuilt when its size changes).
     mips: Option<Mips>,
     levels: HashMap<u32, Level>,
-    /// The widths asked for in the last `IDLE`, and when: frames that come unasked are scaled to them too.
     wants: HashMap<u32, Instant>,
     used: Instant,
     started: Instant,
-    /// A frame came since the capture started.
     framed: bool,
-    /// The frame whose copy the GPU may still be making, kept open until it is read back.
     pending: Option<Direct3D11CaptureFrame>,
 }
 
 impl Capture {
-    /// The worker should look again `SOON`, unasked.
     fn waiting(&self) -> bool {
         self.pending.is_some() || (!self.framed && self.started.elapsed() < FIRST_WAIT)
     }
@@ -212,12 +170,10 @@ fn run(requests: &Receiver<Request>) {
     let mut captures: HashMap<isize, Capture> = HashMap::new();
     let mut swept = Instant::now();
     loop {
-        // Only which widths each window is asked at matters: a backlog is gone in one go.
         let mut wanted: HashMap<isize, HashSet<u32>> = HashMap::new();
         let wait = if captures.values().any(Capture::waiting) { SOON } else { IDLE };
         match requests.recv_timeout(wait) {
             Ok(r) => {
-                // The desktop's requests sent before `BORDERED` was known are dropped here.
                 let bordered = BORDERED.load(Ordering::Relaxed);
                 for r in std::iter::once(r).chain(requests.try_iter()).filter(|r| r.remote || !bordered) {
                     wanted.entry(r.hwnd).or_default().insert(r.max_w);
@@ -226,7 +182,7 @@ fn run(requests: &Receiver<Request>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        // SAFETY: asks our own device one question. Asked apart from frames: a lost device has none.
+        // SAFETY: asks our own device one question.
         if gpu.as_ref().is_some_and(|g| unsafe { g.device.GetDeviceRemovedReason() }.is_err()) {
             log::info!("live previews: the Direct3D device was lost, making a new one");
             gpu = None;
@@ -279,8 +235,7 @@ fn close(c: &Capture) {
     let _ = c.pool.Close();
 }
 
-/// Whether Windows lets this app capture without the yellow border (asked once, and needed for
-/// `SetIsBorderRequired` to work).
+// Borderless access is also what lets `SetIsBorderRequired` work.
 fn borderless() -> bool {
     GraphicsCaptureSession::IsSupported()
         .inspect_err(|e| log::warn!("live previews: capture support unknown: {e}"))
@@ -314,7 +269,6 @@ fn new_gpu() -> Result<Gpu> {
     Ok(Gpu { device, context, winrt })
 }
 
-/// Starts capturing the window if need be, then `step`s it.
 fn serve(gpu: &Gpu, captures: &mut HashMap<isize, Capture>, hwnd: isize, widths: HashSet<u32>) {
     if let std::collections::hash_map::Entry::Vacant(slot) = captures.entry(hwnd) {
         if refused().get(&hwnd).is_some_and(|at| at.elapsed() < RETRY) {
@@ -325,7 +279,7 @@ fn serve(gpu: &Gpu, captures: &mut HashMap<isize, Capture>, hwnd: isize, widths:
                 slot.insert(c);
             }
             Err(e) => {
-                // SAFETY: asks whether a handle still names a window. One that closed says nothing about capturing.
+                // SAFETY: asks whether a handle still names a window.
                 if unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool() {
                     refused().insert(hwnd, Instant::now());
                 }
@@ -340,8 +294,6 @@ fn serve(gpu: &Gpu, captures: &mut HashMap<isize, Capture>, hwnd: isize, widths:
     step(gpu, hwnd, c);
 }
 
-/// Reads back the copy the GPU has finished, if any; else, with none on its way, starts the copy
-/// of the window's newest frame, if one arrived. Never waits for the GPU.
 fn step(gpu: &Gpu, hwnd: isize, c: &mut Capture) {
     if c.pending.is_some() {
         read_back(gpu, hwnd, c);
@@ -349,7 +301,6 @@ fn step(gpu: &Gpu, hwnd: isize, c: &mut Capture) {
             return;
         }
     }
-    // Only the newest frame matters; older ones go back to the pool.
     let mut newest: Option<Direct3D11CaptureFrame> = None;
     while let Ok(frame) = c.pool.TryGetNextFrame() {
         if let Some(old) = newest.replace(frame) {
@@ -361,7 +312,6 @@ fn step(gpu: &Gpu, hwnd: isize, c: &mut Capture) {
     match copy(gpu, HWND(hwnd as _), c, &frame) {
         Ok(true) => {
             c.pending = Some(frame);
-            // An idle GPU is done at once.
             read_back(gpu, hwnd, c);
         }
         Ok(false) => {
@@ -374,8 +324,6 @@ fn step(gpu: &Gpu, hwnd: isize, c: &mut Capture) {
     }
 }
 
-/// Each level's copy of the pending frame as a picture once the GPU has made it; the frame stays
-/// pending while any isn't.
 fn read_back(gpu: &Gpu, hwnd: isize, c: &mut Capture) {
     let source_w = c.mips.as_ref().map_or(0, |m| m.width);
     for (&level, s) in c.levels.iter_mut().filter(|(_, s)| s.unread) {
@@ -406,7 +354,6 @@ fn read_back(gpu: &Gpu, hwnd: isize, c: &mut Capture) {
     }
 }
 
-/// `h` rows of BGRX pixels, `pitch` bytes apart, as opaque RGBA rows top-down (pure).
 fn rgba_of(data: &[u8], pitch: usize, w: usize, h: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
@@ -433,12 +380,9 @@ fn start(gpu: &Gpu, hwnd: HWND) -> Result<Capture> {
     Ok(Capture { pool, session, size, mips: None, levels: HashMap::new(), wants: HashMap::new(), used: now, started: now, framed: false, pending: None })
 }
 
-/// Starts the GPU's copies of the frame's client area, one per level the asked widths need, for
-/// `read_back`; false for an empty window, or the first frame after a resize.
 fn copy(gpu: &Gpu, hwnd: HWND, c: &mut Capture, frame: &Direct3D11CaptureFrame) -> Result<bool> {
     let content = frame.ContentSize()?;
     if content.Width != c.size.Width || content.Height != c.size.Height {
-        // The window was resized: later frames come at its new size.
         c.pool.Recreate(&gpu.winrt, FORMAT, 2, content)?;
         c.size = content;
         return Ok(false);
@@ -473,7 +417,7 @@ fn copy(gpu: &Gpu, hwnd: HWND, c: &mut Capture, frame: &Direct3D11CaptureFrame) 
             gpu.context.CopySubresourceRegion(&s.staging, 0, 0, 0, 0, &m.texture, level, None);
             s.unread = true;
         }
-        // Sent now: else the GPU starts on it only once something waits for it.
+        // Else the GPU starts on it only once something waits for it.
         gpu.context.Flush();
     }
     Ok(true)
@@ -493,7 +437,6 @@ fn client_box(frame: RECT, client: RECT, content: SizeInt32) -> D3D11_BOX {
     D3D11_BOX { left: left as u32, top: top as u32, front: 0, right: right as u32, bottom: bottom as u32, back: 1 }
 }
 
-/// The mip level whose width is at most `max_w` (pure): halving `w` that many times.
 fn level_for(w: u32, max_w: u32) -> u32 {
     let mut level = 0;
     while (w >> level) > max_w.max(1) && (w >> (level + 1)) > 0 {
@@ -550,23 +493,19 @@ mod tests {
 
     #[test]
     fn rows_turn_opaque_rgba_without_their_padding() {
-        // Two rows of one pixel, 8 bytes apart.
         assert_eq!(rgba_of(&[1, 2, 3, 0, 9, 9, 9, 9, 4, 5, 6, 7], 8, 1, 2), [3, 2, 1, 255, 6, 5, 4, 255]);
     }
 
-    /// Captures the taskbar for real (needs a desktop session): `cargo test -- --ignored captures`.
     #[test]
     #[ignore]
     fn captures_a_real_window() {
         use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
         use windows::core::w;
         // SAFETY: looks up a window by class name.
-        // `ROALT_TEST_HWND` picks another window (Windows 10 refuses to capture the taskbar).
         let hwnd = match std::env::var("ROALT_TEST_HWND") {
             Ok(h) => windows::Win32::Foundation::HWND(h.parse::<isize>().expect("a window handle") as _),
             Err(_) => unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.expect("a taskbar"),
         };
-        // The first request starts the capture; frames come once it runs.
         let mut shot = None;
         for _ in 0..20 {
             request(hwnd, 480, true);
@@ -592,8 +531,6 @@ mod tests {
         assert!(t.rgba.chunks(4).any(|p| p[..3] != t.rgba[..3]), "not one flat colour");
     }
 
-    /// Brightness of the window in `ROALT_TEST_HWND` over 6 s of pictures, 15 a second: median,
-    /// max and how many were far brighter than usual (white flashes).
     #[test]
     #[ignore]
     fn measures_flashes() {

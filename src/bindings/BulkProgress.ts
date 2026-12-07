@@ -3,25 +3,4 @@ import type { BulkItem } from "./BulkItem";
 import type { LaunchTarget } from "./LaunchTarget";
 import type { SameServer } from "./SameServer";
 
-/**
- * The whole batch; `bulk://progress` carries it on every change.
- */
-export type BulkProgress = { batchId: string, target: LaunchTarget, sameServer: SameServer, delayMs: number, 
-/**
- * The server everyone is sent to, once known.
- */
-jobId: string | null, items: Array<BulkItem>, 
-/**
- * Why the batch stopped early ("Cancelled", a challenge, a wrong account); None while it
- * runs and after a normal finish.
- */
-stopped: string | null, 
-/**
- * No more launches or stage changes will come.
- */
-done: boolean, 
-/**
- * Something the user should know (no server had room, the first account's server
- * couldn't be read, ...).
- */
-note: string | null, };
+export type BulkProgress = { batchId: string, target: LaunchTarget, sameServer: SameServer, delayMs: number, jobId: string | null, items: Array<BulkItem>, stopped: string | null, done: boolean, note: string | null, };

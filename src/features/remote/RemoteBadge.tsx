@@ -7,8 +7,6 @@ import { qk, useRemote } from "../../data";
 import { fmtList, t } from "../../i18n";
 import { toast, toastError } from "../../ui/Toast";
 
-/** Always-visible title-bar pill while a remote browser is connected, watching or paused, with the
- * way to the device list (to revoke one) next to it; also tells how every pairing ended. */
 export function RemoteBadge() {
   const qc = useQueryClient();
   const remote = useRemote().data;

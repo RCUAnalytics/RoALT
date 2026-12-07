@@ -2,7 +2,4 @@
 import type { Advice } from "./Advice";
 import type { Bench } from "./Bench";
 
-/**
- * What `performance_benchmark` answers.
- */
-export type Benchmark = { bench: Bench, advice: Advice, };
+export type Benchmark = { bench: Bench, advice: Advice, saved: string | null, };

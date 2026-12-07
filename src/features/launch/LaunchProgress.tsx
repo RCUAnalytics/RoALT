@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { BulkStage } from "../../api";
-import { browseAs } from "../../app/navigation";
 import { t, type Key } from "../../i18n";
 import { Button, IconButton } from "../../ui/Button";
 import { Icon } from "../../ui/Icon";
@@ -8,12 +7,12 @@ import { Meter } from "../../ui/Meter";
 import { Collapse, Num, riseIn, STAGGER, Swap } from "../../ui/motion";
 import { TONE_COLOR } from "../../ui/Status";
 import { accountName, Avatar } from "../accounts/shared";
+import { signInAgain } from "../accounts/SignInAgainDialog";
 import { useLaunchActivity, type LaunchRow } from "./launchQueue";
 import "./launch.css";
 
 const STEPS: Key[] = ["launch.batch.stepTicket", "launch.batch.stepRun", "launch.batch.stepJoin", "launch.batch.stepIn"];
 type Kind = Exclude<BulkStage["kind"], "failed">;
-/** The step in progress; 4 is all done, -1 none. */
 const AT: Record<Kind, number> = { queued: -1, ticket: 0, starting: 1, joining: 2, inGame: 4, done: 4, cancelled: -1 };
 const NOTE: Record<Kind, Key> = {
   queued: "launch.batch.queued",
@@ -25,30 +24,20 @@ const NOTE: Record<Kind, Key> = {
   cancelled: "launch.batch.cancelled",
 };
 
-/** Each of the four pips: done, the live one (it pulses while the launch runs), failed, or to come. */
 function pips(r: LaunchRow, done: boolean) {
   const s = r.stage;
-  // A started client that failed got past the ticket.
   const at = s.kind === "failed" ? (r.instanceId ? 1 : 0) : AT[s.kind];
   const live = s.kind === "failed" ? "fail" : done ? "still" : "live";
   return STEPS.map((_, i) => (i < at ? "done" : i === at ? live : undefined));
 }
 
-/** The launch on show (useLaunchActivity): a pip per step for each account, the count, the reason it
- * stopped, Cancel while something is left to stop and Dismiss after; it opens to its height and folds
- * away when gone.
- * "island": the island's sheet. "full": Play, where a finished launch folds into one line (a shape,
- * the count and how it went), which opens the rows again. `onPick`: picks the accounts that never
- * started, in Play. */
 export function LaunchProgress({ onPick, variant = "full" }: { onPick: (ids: number[]) => void; variant?: "full" | "island" }) {
   const shown = useLaunchActivity();
-  // The last one stays on screen while the block folds away.
   const last = useRef(shown);
   if (shown) last.current = shown;
   const a = shown ?? last.current;
   const [openId, setOpenId] = useState<string | null>(null);
   const list = useRef<HTMLOListElement>(null);
-  // A new launch's rows rise in (staggered, capped); a long batch just appears.
   useLayoutEffect(() => {
     const rows = list.current?.children;
     if (rows && rows.length <= STAGGER.listLimit) [...rows].forEach((el, i) => riseIn(el, i));
@@ -59,7 +48,6 @@ export function LaunchProgress({ onPick, variant = "full" }: { onPick: (ids: num
   const island = variant === "island";
   const fold = !island && a.done;
   const open = openId === a.id;
-  // Cancel stops what hasn't started: a batch, or the queued rest of launches from here (not one under way).
   const stoppable = a.kind === "batch" || a.rows.some((r) => r.stage.kind === "queued");
   const words = [
     a.rows.some((r) => r.stage.kind === "done") ? t("launch.batch.inGameDone") : t("launch.batch.inGame"),
@@ -68,7 +56,6 @@ export function LaunchProgress({ onPick, variant = "full" }: { onPick: (ids: num
   ]
     .filter(Boolean)
     .join(" · ");
-  // How it went, as a shape too: all in, something failed, or neither (cancelled, still on its way).
   const [tone, shape] = a.failed ? (["attention", "diamond"] as const) : a.ok === n ? (["ok", "dot"] as const) : (["neutral", "ring"] as const);
   const rows = (
     <>
@@ -98,7 +85,7 @@ export function LaunchProgress({ onPick, variant = "full" }: { onPick: (ids: num
               <span className={`mono col-span-2 ps-[30px] text-xs ${s.kind === "failed" ? "text-attention" : s.kind === "inGame" ? "text-fg" : "text-fg-3"}`}>{note}</span>
               {r.account?.status === "challenged" && (
                 <span className="col-span-2 ps-[30px]">
-                  <Button size="sm" icon="signin" onClick={() => browseAs(r.accountId, "login")}>{t("accounts.detail.signInAgain")}</Button>
+                  <Button size="sm" icon="signin" onClick={() => signInAgain([r.accountId])}>{t("accounts.detail.signInAgain")}</Button>
                 </span>
               )}
             </li>

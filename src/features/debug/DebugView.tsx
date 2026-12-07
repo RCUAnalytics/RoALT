@@ -10,17 +10,14 @@ import { Input } from "../../ui/Field";
 import { Icon } from "../../ui/Icon";
 import { Collapse, Morph, Num, Swap } from "../../ui/motion";
 import { MenuItem, MenuSeparator, Popover, useAnchor } from "../../ui/Popover";
-import { friendly, toast, toastError } from "../../ui/Toast";
+import { copyText, friendly, toast, toastError } from "../../ui/Toast";
 import { LogView } from "./LogView";
 import { LEVELS, useLogStream, type Level } from "./useLogStream";
 
-/** Each level's mark: the status shapes (ui/Status), so a level reads without its colour. */
 const SHAPE: Record<Level, string> = { error: "diamond", warn: "triangle", info: "dot", debug: "ring" };
 
-/** The filter as a case-blind match with one capture group, which LogView marks. */
 const finder = (q: string) => (q ? new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "i") : null);
 
-/** Everything RoALT logs (roalt.log), live: find the line that went wrong, or copy a report. */
 export function DebugView() {
   const [shown, setShown] = useState<Record<Level, boolean>>({ error: true, warn: true, info: true, debug: false });
   const [query, setQuery] = useState("");
@@ -29,7 +26,6 @@ export function DebugView() {
   const log = useLogStream(paused);
   const more = useAnchor();
   const findField = useRef<HTMLInputElement>(null);
-  // The field answers each key at once; re-marking up to 5000 lines follows behind, interruptibly.
   const deferred = useDeferredValue(query);
   const find = useMemo(() => finder(deferred.trim()), [deferred]);
   const visible = useMemo(() => log.lines.filter((l) => shown[l.level] && (!find || find.test(l.text))), [log.lines, shown, find]);
@@ -39,7 +35,7 @@ export function DebugView() {
     return c;
   }, [log.lines]);
 
-  const copyShown = () => writeText(visible.map((l) => l.text).join("\n")).then(() => toast(t("debug.copied")), toastError);
+  const copyShown = () => copyText(visible.map((l) => l.text).join("\n"), t("debug.copied"));
   const copyReport = () => {
     if (copying) return;
     setCopying(true);
@@ -71,7 +67,6 @@ export function DebugView() {
             <Chip key={lv} pressed={shown[lv]} onClick={() => setShown((s) => ({ ...s, [lv]: !s[lv] }))}>
               <span aria-hidden="true" className="status-mark dbg-mark" data-shape={SHAPE[lv]} data-level={lv} />
               {t(`debug.level.${lv}`)}
-              {/* Chip's own count, but tweened. */}
               <Num value={counts[lv]} format={fmtNum} className="text-fg-3 font-normal tabular-nums" />
             </Chip>
           ))}
@@ -89,7 +84,6 @@ export function DebugView() {
           />
         </div>
         <Morph className="dbg-act" innerClassName="dbg-actions">
-          {/* Paused, Resume is the way back: the one primary action, with what waits behind it. */}
           <Button size="md" variant={paused ? "primary" : "secondary"} onClick={() => setPaused((p) => !p)}>
             <Swap k={paused ? "resume" : "pause"}>
               {paused ? t("debug.resume") : t("debug.pause")}

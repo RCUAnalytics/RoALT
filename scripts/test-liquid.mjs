@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { stepEdges } from "../src/ui/motion/spring.ts";
 
-// A drop's trip at 60 fps, as ui/motion/liquid drives it: how long until it rests, and how far each
-// edge flies past its goal on the way.
 function trip(from, to, frame = 1 / 60) {
   const l = { x: from[0], v: 0 };
   const r = { x: from[1], v: 0 };
@@ -31,7 +29,6 @@ for (const [from, to, way] of [
   assert.ok(run.trail <= run.lead, `${way}: the trailing edge overshoots less (${run.trail.toFixed(1)} px)`);
 }
 
-// A frame after a long stall (a busy or background window) lands it, at rest.
 {
   const l = { x: 0, v: 0 };
   const r = { x: 80, v: 0 };
@@ -39,7 +36,6 @@ for (const [from, to, way] of [
   assert.deepEqual([l.x, r.x, l.v, r.v], [200, 300, 0, 0]);
 }
 
-// Slow frames still get there in about the same time (catch-up, not one small step per frame).
 assert.ok(trip([0, 80], [200, 300], 0.2).t < 1.2, "slow frames still rest within about a second");
 
 console.log("Liquid checks passed: settling, overshoot, both directions, stalls, slow frames.");

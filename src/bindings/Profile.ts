@@ -3,11 +3,4 @@ import type { Adaptive } from "./Adaptive";
 import type { MemThrottle } from "./MemThrottle";
 import type { RenderFlags } from "./RenderFlags";
 
-/**
- * The settings a profile carries; None: not in it (left as it is).
- */
-export type Profile = { fpsCap?: number, lowGraphics?: boolean, lighterRendering?: boolean, renderFlags?: RenderFlags, minimizeOnLaunch?: boolean, muteOnLaunch?: boolean, microWidth?: number, microHeight?: number, tinyOnLaunch?: boolean, memRestartMb?: number, memThrottle?: MemThrottle, trimEveryMin?: number, autoSpread?: boolean, fairCap?: boolean, adaptive?: Adaptive, 
-/**
- * The Dashboard's preview frame rate (this PC's UI keeps it, not the settings).
- */
-previewFps?: number, };
+export type Profile = { fpsCap?: number, lowGraphics?: boolean, lighterRendering?: boolean, renderFlags?: RenderFlags, minimizeOnLaunch?: boolean, muteOnLaunch?: boolean, microWidth?: number, microHeight?: number, tinyOnLaunch?: boolean, memRestartMb?: number, memThrottle?: MemThrottle, trimEveryMin?: number, autoSpread?: boolean, fairCap?: boolean, adaptive?: Adaptive, previewFps?: number, };

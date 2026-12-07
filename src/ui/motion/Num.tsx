@@ -1,11 +1,24 @@
 import { useEffect, useRef } from "react";
-import { animate, useMotionValue, useMotionValueEvent } from "motion/react";
+import { cancelFrame, cubicBezier, frame } from "motion/react";
 import { useReducedMotionFlag } from "./reduced";
 import { TWEEN } from "./tokens";
 
-/** A number that eases between samples (CPU %, memory, a batch count). It writes its text straight
- * to the DOM on each frame: no React render per frame, so 30 of them on Home cost nothing. From
- * nothing (null) and under reduced motion it jumps. Tabular figures, so digits don't jiggle. */
+const ease = cubicBezier(...TWEEN.number.ease);
+const DURATION_MS = TWEEN.number.duration * 1000;
+const STEP_MS = 4;
+
+type Tween = { from: number; to: number; start: number };
+
+const valueAt = (tw: Tween, ms: number) => (ms >= DURATION_MS ? tw.to : tw.from + (tw.to - tw.from) * ease(Math.max(0, ms) / DURATION_MS));
+
+function writeText(el: HTMLElement | null, shown: { current: string }, text: string) {
+  if (!el || text === shown.current) return;
+  shown.current = text;
+  const node = el.firstChild;
+  if (node instanceof Text && !node.nextSibling) node.data = text;
+  else el.textContent = text;
+}
+
 export function Num({ value, format = (n) => String(Math.round(n)), empty = "—", className }: {
   value: number | null | undefined;
   format?: (n: number) => string;
@@ -13,42 +26,55 @@ export function Num({ value, format = (n) => String(Math.round(n)), empty = "—
   className?: string;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
-  const mv = useMotionValue(value ?? 0);
-  const prev = useRef<number | null>(value ?? null);
+  const settled = useRef<number | null>(value ?? null);
+  const tween = useRef<Tween | null>(null);
   const fmt = useRef(format);
   fmt.current = format;
   const reduced = useReducedMotionFlag();
-  // React renders the first text only; from then on the motion value owns it (a re-render with the
-  // final value would otherwise flash it before the tween).
-  const first = useRef(value == null ? empty : format(value));
-
-  useMotionValueEvent(mv, "change", (v) => {
-    if (ref.current && prev.current !== null) ref.current.textContent = fmt.current(v);
-  });
+  const initialText = useRef(value == null ? empty : format(value));
+  const shown = useRef(initialText.current);
 
   useEffect(() => {
-    const el = ref.current;
+    const running = tween.current;
+    const was = running ? valueAt(running, performance.now() - running.start) : settled.current;
+    tween.current = null;
+    settled.current = value ?? null;
     if (value == null) {
-      prev.current = null;
-      mv.stop();
-      if (el) el.textContent = empty;
+      writeText(ref.current, shown, empty);
       return;
     }
-    if (prev.current === null || reduced) {
-      mv.stop();
-      mv.set(value);
-      prev.current = value;
-      if (el) el.textContent = fmt.current(value);
+    const final = fmt.current(value);
+    if (was === null || reduced || fmt.current(was) === final) {
+      writeText(ref.current, shown, final);
       return;
     }
-    prev.current = value;
-    const controls = animate(mv, value, TWEEN.number);
-    return () => controls.stop();
-  }, [value, reduced, mv, empty]);
+    const tw: Tween = { from: was, to: value, start: performance.now() };
+    tween.current = tw;
+    let timer = 0;
+    let searched = 0;
+    const step = () => {
+      const ms = performance.now() - tw.start;
+      writeText(ref.current, shown, fmt.current(valueAt(tw, ms)));
+      if (shown.current === final || ms >= DURATION_MS) {
+        writeText(ref.current, shown, final);
+        if (tween.current === tw) tween.current = null;
+        return;
+      }
+      searched = Math.max(searched, ms) + STEP_MS;
+      while (searched < DURATION_MS && fmt.current(valueAt(tw, searched)) === shown.current) searched += STEP_MS;
+      timer = window.setTimeout(inNextFrame, Math.min(searched, DURATION_MS) - (performance.now() - tw.start));
+    };
+    const inNextFrame = () => frame.render(step);
+    step();
+    return () => {
+      clearTimeout(timer);
+      cancelFrame(step);
+    };
+  }, [value, reduced, empty]);
 
   return (
     <span ref={ref} className={className} style={{ fontVariantNumeric: "tabular-nums" }}>
-      {first.current}
+      {initialText.current}
     </span>
   );
 }

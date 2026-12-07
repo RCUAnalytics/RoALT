@@ -1,7 +1,4 @@
-/* Home: the header and its pill, the client cards and their pictures, the notices, the account tab
-   strip and the side rail. */
 @layer views {
-  /* ---- Header ---- */
   .home-head {
     display: flex;
     flex-wrap: wrap;
@@ -25,7 +22,6 @@
     min-width: 0;
   }
 
-  /* The pill's parts: the PC's room, Anti-AFK. */
   .home-pc,
   .home-afk {
     display: inline-flex;
@@ -62,8 +58,6 @@
   .home-pc-pop {
     width: min(320px, calc(100vw - 24px));
   }
-  /* A share as a bar and its number. The number keeps its width, so the pill doesn't spring to every
-     sample. */
   .home-mini {
     display: inline-flex;
     align-items: center;
@@ -87,7 +81,6 @@
     height: 4px;
   }
 
-  /* ---- Cards ---- */
   .home-grid {
     display: flex;
     flex-wrap: wrap;
@@ -107,12 +100,13 @@
   .home-card-compact {
     gap: 6px;
   }
-  /* Tiles glide when dragged into a new place (useGridDrag). */
+  .home-card[data-selected] {
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
   .home-grid > .tile {
     transition: transform var(--dur-move) var(--ease-out);
   }
 
-  /* The picture: a click brings the client to the front. The first one fades in. */
   .home-pic {
     position: relative;
     aspect-ratio: 16 / 9;
@@ -121,7 +115,6 @@
     overflow: clip;
     cursor: pointer;
   }
-  /* Out of flow: a 4:3 picture would otherwise stretch the 16:9 box. */
   .home-pic canvas {
     position: absolute;
     inset: 0;
@@ -151,7 +144,6 @@
     background: var(--surface-2);
     animation: breathe 1.6s ease-in-out infinite;
   }
-  /* The one status pill, on a solid backing (no blur over the live pictures). Its mark morphs. */
   .home-pill {
     position: absolute;
     top: 6px;
@@ -182,15 +174,12 @@
   .home-card:focus-within .grip {
     opacity: 1;
   }
-  /* Small to look at, big enough to hit. */
   .home-card .grip::before,
   .home-card .size-handle::before {
     content: "";
     position: absolute;
     inset: -6px;
   }
-  /* Compact cards: their keys on a pill at the picture's foot, on hover or focus; it leaves faster
-     than it came. Hidden it stays in the accessibility tree, so a screen reader still reaches it. */
   .home-act {
     position: absolute;
     inset-inline: 0;
@@ -219,7 +208,6 @@
       opacity var(--dur-fast) var(--ease-out),
       scale var(--dur-spring) var(--spring);
   }
-  /* Cards in a row end level: the keys sit at the foot. */
   .home-info {
     display: flex;
     flex: 1;
@@ -283,7 +271,6 @@
     inset-inline-end: -9px;
   }
 
-  /* The client menu is placed by measuring it as it opens: it fades and slides, never scales. */
   .home-menu,
   .home-menu:popover-open {
     scale: none;
@@ -308,7 +295,6 @@
     font-size: var(--fs-meta);
     font-variant-numeric: tabular-nums;
   }
-  /* LimitsDialog (Home and Monitor): what the limits do, under them. */
   .home-limits-help {
     padding-top: 12px;
     border-top: 1px solid var(--line);
@@ -318,7 +304,6 @@
     text-wrap: pretty;
   }
 
-  /* ---- Notices and lists ---- */
   .home-trouble > .status-mark {
     align-self: flex-start;
     margin-top: 7px;
@@ -399,7 +384,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* ---- Account tabs: one row however many; the padding keeps focus rings from being cut off. ---- */
   .home-strip {
     display: flex;
     align-items: flex-start;
@@ -407,6 +391,7 @@
     min-width: 0;
   }
   .home-strip .tab-strip {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -416,9 +401,6 @@
     padding: 4px;
     overflow-x: auto;
     scrollbar-width: none;
-  }
-  .home-strip .tab-strip {
-    position: relative;
   }
   .home-strip .tab {
     position: relative;
@@ -441,8 +423,6 @@
   .home-strip .tab:has([aria-selected="true"]) {
     color: var(--on-accent);
   }
-  /* The selected tab's light, over the tabs' own fills and under their words: one drop that flows
-     from tab to tab (ui/motion/liquid). */
   .home-tab-on {
     z-index: 1;
     border-radius: var(--r-pill);
@@ -480,7 +460,6 @@
     border: 1.5px solid currentColor;
     border-radius: 50%;
   }
-  /* The tab's launch side, and "This account" beside it (under it when there is no room). */
   .home-tab-cols {
     display: flex;
     flex-wrap: wrap;
@@ -525,7 +504,6 @@
     width: min(300px, calc(100vw - 24px));
   }
 
-  /* ---- The side rail ---- */
   .home-rail .rail-item {
     isolation: isolate;
   }
@@ -536,7 +514,6 @@
   .home-rail[data-compact] .rail-item {
     min-height: 40px;
   }
-  /* The current row's tile: one element that slides from row to row. */
   .home-rail-on {
     position: absolute;
     inset: 0;
@@ -557,7 +534,6 @@
   .home-rail[data-compact] .home-rail-face {
     width: 24px;
   }
-  /* The row's state, cut into the avatar's corner. */
   .home-rail-mark {
     position: absolute;
     inset-inline-end: -3px;

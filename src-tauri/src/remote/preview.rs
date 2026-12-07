@@ -1,8 +1,3 @@
-//! On-demand JPEG encoding of RoALT's existing `Windows.Graphics.Capture` thumbnails.
-//!
-//! Only runs while at least one remote browser has an active preview subscription.
-//! Zero extra capture work when idle, minimized, or while Windows is locked.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -13,7 +8,6 @@ use crate::instances::window::{self, Shot};
 
 pub const MAX_FPS: u8 = 30;
 pub const FPS_BUDGET: u32 = 90;
-/// Pictures per second the PC grabs for all of its viewers together.
 pub const PC_FPS_BUDGET: u32 = 120;
 const IN_FLIGHT: usize = 3;
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -21,18 +15,11 @@ const MAX_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BACKOFF: u32 = 4;
 const SENT_KEPT: usize = 16;
 const IDLE_GAP: Duration = Duration::from_secs(1);
-/// No preview JPEG is bigger: sealed, it stays well inside the relay's frame limit.
 pub const MAX_JPEG: usize = 200 * 1024;
 const ENCODED_KEPT: usize = 32;
-/// Instance ids are UUIDs (36 characters).
 pub const MAX_INSTANCE_ID: usize = 64;
 
-/// Pacing of one preview stream to one viewer: at most `IN_FLIGHT` pictures the viewer hasn't
-/// acknowledged, so a slow phone gets fewer, fresh frames instead of a growing queue. A picture
-/// not acknowledged within twice the measured ack time (`ACK_TIMEOUT` to `MAX_ACK_TIMEOUT`) counts
-/// as lost: each loss halves the window and the rate (down to 1/2^`MAX_BACKOFF`), each ack wins
-/// one step back. Tries keep their cadence when a timer wakes late (Windows timers tick every
-/// 15.6 ms), so 30 a second stays 30, not 21.
+/// Windows timers tick every 15.6 ms: tries keep their cadence when a timer wakes late.
 #[derive(Default)]
 pub struct Flow {
     pub last_seq: u32,
@@ -100,8 +87,6 @@ impl Flow {
     }
 }
 
-/// Clamps a viewer's subscription to what the PC serves: `max_w` 160..=640, `fps` 1..=`MAX_FPS`,
-/// and all of it within `FPS_BUDGET`; ids no instance could have are dropped.
 pub fn clamp_targets(targets: &mut Vec<super::protocol::RemotePreviewTarget>) {
     targets.retain(|t| t.instance_id.len() <= MAX_INSTANCE_ID);
     targets.truncate(16);
@@ -117,7 +102,6 @@ pub fn clamp_targets(targets: &mut Vec<super::protocol::RemotePreviewTarget>) {
     }
 }
 
-/// A target's rate once all viewers' targets, `total` pictures a second, share `PC_FPS_BUDGET`.
 pub fn shared_fps(fps: u8, total: u32) -> u8 {
     if total <= PC_FPS_BUDGET {
         return fps;
@@ -127,15 +111,12 @@ pub fn shared_fps(fps: u8, total: u32) -> u8 {
 
 type Grab = (u32, u32, u8, Option<Vec<u8>>);
 
-/// One batch of preview jobs: each (client, width, quality) is captured and encoded once and
-/// handed to every viewer that asked for it.
 #[derive(Default)]
 pub struct Batch {
     grabbed: HashMap<(Option<u32>, u32, bool), Grab>,
 }
 
 impl Batch {
-    /// As `grab_jpeg`, sharing the picture with the batch's other viewers of that client.
     pub fn grab(&mut self, pid: Option<u32>, max_w: u32, fps: u8, last_seq: u32) -> Grab {
         let key = (pid, max_w.clamp(160, 640), fps >= 10);
         let (seq, age_ms, status, jpeg) = self.grabbed.entry(key).or_insert_with(|| grab_jpeg(pid, max_w, fps, 0)).clone();
@@ -143,7 +124,6 @@ impl Batch {
     }
 }
 
-/// Encodes an RGBA top-down pixel buffer to JPEG (`quality` 1..=100).
 pub fn encode_rgba_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Option<Vec<u8>> {
     let w = u16::try_from(width).ok()?;
     let h = u16::try_from(height).ok()?;
@@ -177,10 +157,6 @@ fn jpeg_of(shot: &Shot, quality: u8) -> Option<Vec<u8>> {
     jpeg
 }
 
-/// Captures (if needed) and encodes a single client preview.
-/// Returns `(seq, age_ms, status_code, Option<jpeg_bytes>)`.
-/// `jpeg_bytes` is `None` when the frame sequence equals `last_seq`, no shot is available, or it
-/// can't be sent: wider than asked, or over `MAX_JPEG` even at the lowest quality.
 pub fn grab_jpeg(pid: Option<u32>, max_w: u32, fps: u8, last_seq: u32) -> (u32, u32, u8, Option<Vec<u8>>) {
     let clamped_w = max_w.clamp(160, 640);
     let preview = window::preview(pid, Some(clamped_w), true);
@@ -355,7 +331,7 @@ mod tests {
         let rgba = [32u8, 120, 220, 255].repeat(64 * 48);
         let jpg = encode_rgba_jpeg(64, 48, &rgba, 65).unwrap();
         assert!(jpg.len() > 100);
-        // JPEG SOI marker 0xFF 0xD8 and EOI marker 0xFF 0xD9.
+        // JPEG SOI and EOI markers.
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
         assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
     }

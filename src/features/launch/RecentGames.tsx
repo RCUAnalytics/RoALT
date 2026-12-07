@@ -1,15 +1,20 @@
 import { useId } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../api";
+import type { PlaytimeRow } from "../../bindings/PlaytimeRow";
 import { useGame } from "../../data";
 import { t } from "../../i18n";
 import { Icon } from "../../ui/Icon";
 import "./launch.css";
 
-/** How many games it offers. */
 const SHOWN = 6;
 
-/** One recent game: its icon and name once RoALT knows them, its place id until then. */
+export function recentPlaces(rows: PlaytimeRow[], n: number, skip: number | null = null): number[] {
+  const last = new Map<number, number>();
+  for (const r of rows) last.set(r.placeId, Math.max(last.get(r.placeId) ?? 0, r.lastPlayed));
+  return [...last].filter(([p]) => p !== skip).sort((a, b) => b[1] - a[1]).slice(0, n).map(([p]) => p);
+}
+
 function Game({ placeId, onPick }: { placeId: number; onPick: (placeId: number) => void }) {
   const g = useGame(placeId).data;
   return (
@@ -22,17 +27,11 @@ function Game({ placeId, onPick }: { placeId: number; onPick: (placeId: number) 
   );
 }
 
-/** The games the accounts played last (from the playtime RoALT counts on this PC), newest first: a
- * click picks one. Nothing shows until a game was played. `skip`: a place already on show. `onMore`:
- * a way to the servers they were in ("Last played…"), there even when `skip` leaves no game. */
 export function RecentGames({ onPick, skip = null, onMore }: { onPick: (placeId: number) => void; skip?: number | null; onMore?: () => void }) {
   const rows = useQuery({ queryKey: ["playtime"], queryFn: api.playtimeList, staleTime: 60_000 }).data ?? [];
-  const last = new Map<number, number>();
-  for (const r of rows) last.set(r.placeId, Math.max(last.get(r.placeId) ?? 0, r.lastPlayed));
-  const places = [...last].filter(([p]) => p !== skip).sort((a, b) => b[1] - a[1]).slice(0, SHOWN).map(([p]) => p);
-  // Its own id: Play shows this, and so can the server browser it opens over itself.
+  const places = recentPlaces(rows, SHOWN, skip);
   const labelId = useId();
-  if (!places.length && !(onMore && last.size)) return null;
+  if (!places.length && !(onMore && rows.length)) return null;
   return (
     <div className="flex flex-col gap-2">
       <span id={labelId} className="label text-fg-2">{t("launch.recent")}</span>

@@ -1,5 +1,3 @@
--- The servers an account's clients reached, newest kept (`Db::add_server`). No access codes: a
--- private server is only listed.
 CREATE TABLE server_history (
   id         INTEGER PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

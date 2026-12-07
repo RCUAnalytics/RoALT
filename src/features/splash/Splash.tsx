@@ -1,19 +1,16 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { seasonalAtStart } from "../season/season";
-import { setSplashPhase, type SplashPhase } from "./phase";
+import { appReady, setSplashPhase, type SplashPhase } from "./phase";
 import { Flake, SnowCap, Snowfall } from "./Winter";
 import "./splash.css";
 
-/** When the mark fades: the animation settles at 3 s (79% of 3.8 s), then holds 2 s. */
-const LEAVE_MS = 3000 + 2000;
-/** The window grows once the mark has faded (`.splash.leaving .mark` in splash.css): WebView2
- * repaints behind the per-frame resize, so a mark still showing would jitter. */
-const GROW_MS = LEAVE_MS + 180;
-/** Set once the splash has run: a webview reload doesn't play it again. */
+const SETTLED_MS = 3000;
+const LATEST_LEAVE_MS = 5000;
+// WebView2 repaints behind the per-frame resize: a mark still showing would jitter as the window grows.
+const FADE_BEFORE_GROW_MS = 180;
 const KEY = "roalt.splash";
 
-/** The RoALT tile (`Logo` in ui/Icon), with its hole as an evenodd cut-out. */
 const TILE =
   "M8.5 7.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z M10.7 10.3h1.6a.4.4 0 0 1 .4.4v1.6a.4.4 0 0 1-.4.4h-1.6a.4.4 0 0 1-.4-.4v-1.6a.4.4 0 0 1 .4-.4z";
 
@@ -26,9 +23,7 @@ function Tile({ className, fill }: { className: string; fill: string }) {
 }
 
 function seen() {
-  // A dev preview with ?splash=1 plays it again.
   if (import.meta.env.DEV && new URLSearchParams(location.search).has("splash")) return false;
-  // Settings.skip_splash, from `main_window`: the window is already full size.
   if ((window as { __ROALT_SKIP_SPLASH?: boolean }).__ROALT_SKIP_SPLASH) return true;
   try {
     return sessionStorage.getItem(KEY) !== null;
@@ -37,12 +32,9 @@ function seen() {
   }
 }
 
-// Decided before anything renders, so the island knows to wait for it.
 const FIRST: SplashPhase = seen() ? "gone" : "play";
 setSplashPhase(FIRST);
 
-/** The start-up splash over the app: the tile glitches into the RoALT mark, then the window
- * (opened small by `splash::start`) grows into the app and this fades away. */
 export function Splash() {
   const [state, setState] = useState<SplashPhase>(FIRST);
   const [leaving, setLeaving] = useState(false);
@@ -51,21 +43,28 @@ export function Splash() {
 
   useEffect(() => {
     if (state !== "play") return;
-    // Plays even with Windows' animation effects off (theme.css leaves the splash out).
     const grow = () => {
       try {
         sessionStorage.setItem(KEY, "1");
       } catch {
-        // No storage: a reload plays it again.
       }
-      // Fades once the window has grown, even if growing failed.
       api.splashDone().finally(() => setState("out"));
     };
-    const leave = setTimeout(() => setLeaving(true), LEAVE_MS);
-    const t = setTimeout(grow, GROW_MS);
+    let left = false;
+    let growTimer: ReturnType<typeof setTimeout> | undefined;
+    const leave = () => {
+      if (left) return;
+      left = true;
+      setLeaving(true);
+      growTimer = setTimeout(grow, FADE_BEFORE_GROW_MS);
+    };
+    const settled = setTimeout(() => void appReady.then(leave), SETTLED_MS);
+    const latest = setTimeout(leave, LATEST_LEAVE_MS);
     return () => {
-      clearTimeout(leave);
-      clearTimeout(t);
+      left = true;
+      clearTimeout(settled);
+      clearTimeout(latest);
+      clearTimeout(growTimer);
     };
   }, [state]);
 

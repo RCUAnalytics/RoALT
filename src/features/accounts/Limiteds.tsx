@@ -1,5 +1,3 @@
-// An account's limiteds: what they're worth by Roblox's RAP (and Rolimons' values when that's on),
-// counted only when asked: counting reads the whole inventory, slowly.
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import type { AccountSummary, AccountValue, LimitedItem } from "../../api";
 import { useAccountValue, useSettings } from "../../data";
@@ -16,8 +14,8 @@ export const TREND: Key[] = ["value.trend0", "value.trend1", "value.trend2", "va
 
 export function Limiteds({ account: a }: { account: AccountSummary }) {
   const value = useAccountValue(a.id);
-  const rolimons = useSettings().data?.rolimonsValues ?? false;
-  // Keyed, so a count still running shows as busy after the panel was left and opened again.
+  const s = useSettings().data;
+  const rolimons = s?.rolimonsValues ?? false;
   const key = ["valueCount", a.id];
   const count = useMutation({
     mutationKey: key,
@@ -30,7 +28,7 @@ export function Limiteds({ account: a }: { account: AccountSummary }) {
   const v = value.data;
   const busy = useIsMutating({ mutationKey: key }) > 0;
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3" data-private="">
       <div className="flex items-center justify-between gap-2">
         <h4 className="label text-fg-2">{t("value.title")}</h4>
         {a.status === "valid" && (
@@ -41,7 +39,7 @@ export function Limiteds({ account: a }: { account: AccountSummary }) {
       </div>
       {v ? (
         <>
-          <ValueFacts v={v} rolimons={rolimons} />
+          <ValueFacts v={v} rolimons={rolimons} tips={!s?.streamerMode} />
           {v.top.length > 0 && (
             <Disclosure summary={t("value.top")}>
               <TopItems items={v.top} />
@@ -55,12 +53,11 @@ export function Limiteds({ account: a }: { account: AccountSummary }) {
   );
 }
 
-/** A count's totals, when it was made and what it lacks (an account's, or a player's in Browse). */
-export function ValueFacts({ v, rolimons }: { v: AccountValue; rolimons: boolean }) {
+export function ValueFacts({ v, rolimons, tips }: { v: AccountValue; rolimons: boolean; tips?: boolean }) {
   const stats: Stat[] = [num("value.rap", v.rap), num("value.items", v.count), ...(rolimons ? [num("value.value", v.value)] : [])];
   return (
     <>
-      <StatGrid stats={stats} />
+      <StatGrid stats={stats} tips={tips} />
       <p className="meta">
         {t("value.counted", { when: ago(v.fetchedAt) })}
         {v.partial && ` · ${t("value.partial")}`}

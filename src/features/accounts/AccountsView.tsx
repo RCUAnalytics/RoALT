@@ -14,8 +14,9 @@ import { Icon } from "../../ui/Icon";
 import { SPRING, Swap, TWEEN, useReducedMotionFlag } from "../../ui/motion";
 import { MenuCheckItem, MenuRadioItem, Popover, useAnchor } from "../../ui/Popover";
 import { Divider, usePanelWidth } from "../../ui/Resizer";
-import { toast } from "../../ui/Toast";
+import { toast, toastError } from "../../ui/Toast";
 import { isLive } from "../launch/Running";
+import { PasswordDialog } from "../vault/PasswordDialog";
 import { AccountMenu, type MenuAt } from "./AccountMenu";
 import { AccountsTable } from "./AccountsTable";
 import { AccountsToolbar, Counted } from "./AccountsToolbar";
@@ -24,10 +25,10 @@ import { colLabel, COLS, colText, nextSort, sorted, useCols, useSort, type Col, 
 import { DetailPanel, type DetailTab } from "./DetailPanel";
 import { ExportCookies } from "./ExportCookies";
 import { GroupChips } from "./GroupsNav";
-import { accountName, ago, useRemoveAccounts } from "./shared";
+import { accountName, ago, checkedToast, useRemoveAccounts } from "./shared";
+import { canSignInAgain, signInAgain } from "./SignInAgainDialog";
 
-type Filter = "all" | "inGame" | "online" | "offline" | Exclude<AccountStatus, "valid"> | "fav" | "own";
-// The filters match what the Status column shows.
+type Filter = "all" | "inGame" | "online" | "offline" | Exclude<AccountStatus, "valid"> | "standing" | "fav" | "own";
 const FILTERS: { key: Filter; label: Key }[] = [
   { key: "all", label: "accounts.filter.all" },
   { key: "inGame", label: "accounts.presence.inGame" },
@@ -36,26 +37,24 @@ const FILTERS: { key: Filter; label: Key }[] = [
   { key: "invalid", label: "accounts.status.invalid" },
   { key: "challenged", label: "accounts.status.challenged" },
   { key: "unknown", label: "accounts.status.unknown" },
+  { key: "standing", label: "accounts.filter.standing" },
   { key: "fav", label: "accounts.filter.fav" },
   { key: "own", label: "accounts.detail.overrides" },
 ];
 
-/** The account has a setting of its own (its Overrides tab): what the "Overrides" filter keeps. */
 const hasOwn = (a: AccountSummary) =>
-  a.fpsCap !== null || a.launchArgs !== null || a.fullQuality || a.discordMuted || a.allowDisconnect || Object.keys(a.customFlags).length > 0;
+  a.fpsCap !== null || a.launchArgs !== null || a.fullQuality || a.discordMuted || a.allowDisconnect || a.rejoinSameServer || Object.keys(a.customFlags).length > 0;
 
-/** What the Status cell shows: presence for a valid cookie (Studio counts as online), else the cookie status. */
 const shownKey = (a: AccountSummary, p?: Presence): Filter | "valid" => {
   if (a.status !== "valid") return a.status;
   if (!p || p.kind === "unknown") return "valid";
   return p.kind === "studio" ? "online" : p.kind;
 };
-const inFilter = (a: AccountSummary, f: Filter, p?: Presence) => f === "all" || (f === "fav" ? a.favourite : f === "own" ? hasOwn(a) : shownKey(a, p) === f);
+const inFilter = (a: AccountSummary, f: Filter, p?: Presence) =>
+  f === "all" || (f === "fav" ? a.favourite : f === "own" ? hasOwn(a) : f === "standing" ? a.standing === "banned" || a.standing === "warned" : shownKey(a, p) === f);
 const isTyping = (el: EventTarget | null) =>
   el instanceof HTMLElement && (el.matches("textarea, select, input:not([type=checkbox]):not([type=radio])") || el.isContentEditable);
-/** Main narrower than this: the details become a sheet over the list. */
 const SHEET = 760;
-// Cookies are checked once per app session, when the list first shows (after unlock in master mode).
 let validatedThisSession = false;
 
 export function AccountsView({ accounts, groups, density, vaultMode, clipboardSeconds, group, setGroup, selected, setSelected, onAdd, onLaunch }: {
@@ -92,15 +91,13 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
   const [narrow, setNarrow] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [befriendOpen, setBefriendOpen] = useState(false);
-  // The bulk edit of the ticked accounts' overrides.
   const [editing, setEditing] = useState(false);
-  // Accounts whose cookies "Export cookies" writes: null for all, undefined while closed.
   const [exportIds, setExportIds] = useState<number[] | null | undefined>(undefined);
+  const [signOutIds, setSignOutIds] = useState<number[] | null>(null);
   const [order, setOrder] = useState<number[] | null>(null);
   const [now, tick] = useReducer(() => Date.now(), Date.now());
   const compact = density === "compact";
   const instances = useInstances().data;
-  // An account with a client on its way or in a game can't start another.
   const live = useMemo(() => new Map((instances ?? []).filter(isLive).map((i) => [i.accountId, i])), [instances]);
   if (!narrow && sheet) setSheet(false);
 
@@ -108,9 +105,7 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     const timer = setInterval(tick, 60_000);
     return () => clearInterval(timer);
   }, []);
-  // A local order bridges the gap until the optimistic cache update arrives.
   useEffect(() => setOrder(null), [accounts]);
-  // The room <main> has decides where the details go; measured before paint, then on every resize.
   useLayoutEffect(() => {
     const el = main.current;
     if (!el) return;
@@ -123,25 +118,17 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
   const byId = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const groupById = useMemo(() => new Map(groups.map((g) => [g.id, g])), [groups]);
   const ordered = order ? order.flatMap((id) => byId.get(id) ?? []) : accounts;
-  // A group deleted while it was the filter means no filter.
   const inGroup = group === null || !groupById.has(group) ? ordered : ordered.filter((a) => a.groupIds.includes(group));
   const needle = q.trim().toLowerCase();
-  // Notes too: they are where people write what an alt is for.
   const matching = inGroup.filter((a) => !needle || `${a.alias}\n${a.displayName}\n@${a.username}\n${a.userId}\n${a.notes}`.toLowerCase().includes(needle));
-  // Presence only for rows that can be on screen, and only for valid cookies (DESIGN: visible rows only).
-  // Not per search: a new sweep for each result. ponytail: the first 100 unless a status filter
-  // needs them all (one request per account each minute); past that, rows show Ready.
   const presenceIds = useMemo(
     () => {
       const ids = inGroup.filter((a) => a.status === "valid").map((a) => a.id).sort((x, y) => x - y);
       return filter === "all" ? ids.slice(0, 100) : ids;
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [inGroup.map((a) => `${a.id}:${a.status}`).join(), filter],
   );
   const presence = usePresence(presenceIds).data;
-  // What the optional columns show that isn't on the account: read only for a column that is on.
-  // All from this PC: playtime RoALT counted, Robux and limiteds as last read (nothing is asked of Roblox).
   const has = (c: Col) => cols.includes(c);
   const playtime = useQuery({ queryKey: ["playtime"], queryFn: api.playtimeList, enabled: has("playtime"), staleTime: 60_000 }).data;
   const robux = useQuery({ queryKey: ["accountsRobux"], queryFn: api.accountsRobux, enabled: has("robux"), staleTime: 60_000 }).data;
@@ -152,18 +139,16 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     rap: new Map(values.flatMap((v, i) => (v.data ? [[accounts[i]!.id, v.data.rap] as const] : []))),
   };
   for (const r of playtime ?? []) extra.playtime.set(r.accountId, (extra.playtime.get(r.accountId) ?? 0) + r.ms);
-  // A sort by a column that was switched off is the user's own order again.
   const sortNow = sort.by === "order" || sort.by === "name" || has(sort.by) ? sort : { by: "order" as const, desc: false };
   const shown = sorted(matching.filter((a) => inFilter(a, filter, presence?.get(a.id))), sortNow, extra, accountName);
   const checkedIds = accounts.filter((a) => checked.has(a.id)).map((a) => a.id);
   const canPlay = (id: number) => byId.get(id)?.status === "valid" && !live.has(id);
   const current = (selected !== null && byId.get(selected)) || shown[0] || null;
-  // The account whose details show: none while the narrow layout's sheet is closed.
   const openId = narrow && !sheet ? undefined : current?.id;
   const needsSignIn = accounts.filter((a) => a.status === "invalid").length;
+  const again = accounts.filter(canSignInAgain).map((a) => a.id);
   const lastChecked = Math.max(0, ...accounts.map((a) => a.statusCheckedAt ?? 0)) || null;
   const activeGroup = group === null ? null : groupById.get(group) ?? null;
-  // A group with nobody in it is not a search that found nothing: it says how accounts get in.
   const emptyText = activeGroup && accounts.length && !inGroup.length ?t("accounts.groupEmpty", { name: activeGroup.name }) : t("accounts.noMatch");
   const friendable = checkedIds.filter((id) => byId.get(id)?.status === "valid").length;
   const mainAccount = accounts.find((a) => a.main);
@@ -174,31 +159,15 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     mutationFn: async (ids?: number[]) => ({ started: Date.now(), list: await api.accountsValidate(ids) }),
     onSuccess: ({ started, list }, ids) => {
       qc.setQueryData(qk.accounts, list);
-      const asked = ids ? list.filter((a) => ids.includes(a.id)) : list;
-      // Accounts Roblox couldn't be asked about (network, rate limit) keep their old stamp.
-      const done = asked.filter((a) => (a.statusCheckedAt ?? 0) >= started - 1000);
-      const missed = asked.length - done.length;
-      const bad = done.filter((a) => a.status === "invalid").length;
-      const ch = done.filter((a) => a.status === "challenged").length;
-      toast(
-        [
-          t("accounts.toast.checked", { count: done.length }),
-          missed && t("accounts.toast.missed", { count: missed }),
-          bad && t("accounts.toast.needSignIn", { count: bad }),
-          ch && t("accounts.toast.challenged", { count: ch }),
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      );
+      toast(checkedToast(list, started, ids));
     },
   });
   useEffect(() => {
     if (validatedThisSession || !accounts.length) return;
     validatedThisSession = true;
-    // The sign-in watch (or a check a moment ago) already asked Roblox: not twice in a row.
     const fresh = accounts.every((a) => a.statusCheckedAt !== null && Date.now() - a.statusCheckedAt < 10 * 60_000);
     if (!fresh) validate.mutate(undefined);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
   const checking = validate.isPending ? (validate.variables ?? null) : undefined;
   const isChecking = (id: number) => checking === null || (checking !== undefined && checking.includes(id));
   const runValidate = (ids?: number[]) => {
@@ -224,8 +193,25 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     },
   });
 
+  const signOut = useMutation({
+    mutationFn: ({ ids, password }: { ids: number[]; password?: string }) => api.accountsSignOutOthers(ids, password),
+    meta: { quiet: true },
+    onSuccess: (r) =>
+      toast(
+        [
+          t("accounts.signOut.done", { n: r.done }),
+          r.skipped.length > 0 && t("accounts.signOut.skipped", { names: r.skipped.join(", ") }),
+          r.failed.length > 0 && t("accounts.signOut.failed", { names: r.failed.join("; ") }),
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        r.failed.length ? "error" : "ok",
+        r.failed.length > 0,
+      ),
+    onSettled: () => qc.invalidateQueries({ queryKey: qk.accounts }),
+  });
+
   const removing = useRemoveAccounts(accounts, (ids) => {
-    // The focus goes to the row after the last one removed (else before it), not to a button that is gone.
     const keep = (a: AccountSummary) => !ids.includes(a.id);
     const last = shown.length - 1 - [...shown].reverse().findIndex((a) => !keep(a));
     const next = shown.slice(last + 1).find(keep) ?? shown.slice(0, last).reverse().find(keep);
@@ -243,8 +229,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     reorder.mutate(ids);
   };
 
-  // Runs after the confirm's own close (a child's effect runs first), which gives the focus back to a
-  // button that may be gone.
   const refocus = useRef<number | null | undefined>(undefined);
   useEffect(() => {
     if (refocus.current === undefined || removing.open) return;
@@ -254,15 +238,11 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     to?.focus();
   }, [removing.open, accounts]);
 
-  // ---------- selection ----------
-
-  // Select-all and Shift ranges leave the MAIN account out (Settings, protect MAIN); a hand tick still works.
   const protectMain = useSettings().data?.protectMain ?? true;
   const pickable = protectMain ? shown.filter((a) => !a.main) : shown;
   const shownChecked = pickable.filter((a) => checked.has(a.id)).length;
   const allShown = pickable.length > 0 && shownChecked === pickable.length;
   const skipsMain = pickable.length < shown.length;
-  // The ticks change away from the focus: a screen reader is told the new count.
   const setTicks = (next: Set<number>) => {
     setChecked(next);
     announce(t("accounts.selected", { count: accounts.filter((a) => next.has(a.id)).length }));
@@ -295,7 +275,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     });
   };
   const clear = () => checked.size > 0 && setTicks(new Set());
-  // What a search or filter leaves, once the typing settles.
   const shownCount = shown.length;
   const filterKey = `${q}\n${filter}\n${group}`;
   const lastFilter = useRef(filterKey);
@@ -304,9 +283,7 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
     lastFilter.current = filterKey;
     const timer = setTimeout(() => announce(shownCount ? t("accounts.shown", { count: shownCount }) : emptyText), 600);
     return () => clearTimeout(timer);
-  }, [filterKey]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ---------- the details: docked beside the list, or a sheet over it when <main> is narrow ----------
+  }, [filterKey]);
 
   const open = (id: number) => {
     setSelected(id);
@@ -323,7 +300,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // A dialog that took this Esc has closed already by now: it is not ours.
       if (e.defaultPrevented || overlayOpen()) return;
       const typing = isTyping(e.target);
       const ctrl = e.ctrlKey || e.metaKey;
@@ -339,7 +315,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
         const ids = checkedIds.length ? checkedIds : row ? [Number(row.dataset.id)] : openId !== undefined ? [openId] : [];
         if (ids.length) removing.ask(ids);
       } else if (e.key === "Escape" && !typing) {
-        // The sheet over the list closes first; the selection clears after.
         if (sheet) closeSheet();
         else clear();
       }
@@ -354,7 +329,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
       for (const a of targets) await update.mutateAsync({ id: a.id, patch: { groupIds: [...a.groupIds, g.id] } });
       toast(t("accounts.toast.addedToGroup", { count: checkedIds.length, group: g.name }));
     } catch {
-      // The mutation cache already showed the error.
     }
   }
 
@@ -366,7 +340,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
   };
 
   const panel = current && (
-    // Another account: the panel cross-fades (the old one lets go of a revealed cookie at once).
     <AnimatePresence mode="popLayout">
       <motion.div
         key={current.id}
@@ -397,8 +370,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
       </motion.div>
     </AnimatePresence>
   );
-  // Pins the panel to its account once it is used, so an edit that drops it from the filtered list
-  // can't swap the panel to another account under the next click.
   const pin = () => current && setSelected(current.id);
   const away = (isRtl() ? -1 : 1) * (reduced ? 0 : 32);
 
@@ -429,6 +400,9 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
                   </span>
                 </button>
               )}
+              {again.length > 0 && (
+                <Button size="sm" icon="signin" onClick={() => signInAgain(again)}>{t("accounts.again.all", { count: again.length })}</Button>
+              )}
             </p>
           </div>
           <AccountsToolbar
@@ -455,7 +429,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
 
         {accounts.length === 0 ? (
           <>
-            {/* Left over from accounts that are gone: they can still be edited or deleted. */}
             {groups.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 <GroupChips groups={groups} accounts={accounts} active={activeGroup?.id ?? null} onPick={setGroup} />
@@ -464,9 +437,7 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
             <Empty onAdd={onAdd} />
           </>
         ) : (
-          // Positioned: the narrow layout's sheet covers the filters and the list, never the header's pill.
           <div className="relative flex-1 min-h-0 flex flex-col gap-4">
-            {/* Under the open sheet the filters and the list are out of reach (Tab stays in the sheet). */}
             <div className="flex flex-wrap items-center gap-2" inert={(narrow && sheet) || undefined}>
               <div className="acc-search relative flex-[1_1_220px] min-w-[200px] max-w-[320px] flex">
                 <Input
@@ -539,7 +510,6 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
                   </MenuCheckItem>
                 ))}
               </Popover>
-              {/* Sorted, the rows can't be dragged: this is the way back to the order they were dragged into. */}
               {sortNow.by !== "order" && (
                 <button type="button" className="chip" onClick={() => setSort({ by: "order", desc: false })}>
                   <Icon name="x" size={12} />
@@ -631,6 +601,9 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
         onClose={() => setMenu(null)}
         onLaunch={onLaunch}
         onValidate={runValidate}
+        onSignOut={(ids) => {
+          if (!signOut.isPending) setSignOutIds(ids);
+        }}
         onRemove={removing.ask}
       />
       {removing.dialogs}
@@ -652,6 +625,30 @@ export function AccountsView({ accounts, groups, density, vaultMode, clipboardSe
         }
         confirmLabel={t("accounts.befriend")}
       />
+      {vaultMode === "master" ? (
+        <PasswordDialog
+          open={signOutIds !== null}
+          onClose={() => setSignOutIds(null)}
+          title={t("accounts.signOut.title")}
+          text={t("accounts.signOut.text")}
+          submitLabel={t("accounts.signOut.confirm")}
+          current
+          onSubmit={({ current }) => signOut.mutateAsync({ ids: signOutIds ?? [], password: current })}
+        />
+      ) : (
+        <ConfirmDialog
+          open={signOutIds !== null}
+          onClose={() => setSignOutIds(null)}
+          onConfirm={() => {
+            setSignOutIds(null);
+            if (signOutIds) signOut.mutate({ ids: signOutIds }, { onError: toastError });
+          }}
+          busy={signOut.isPending}
+          title={t("accounts.signOut.title")}
+          text={t("accounts.signOut.text")}
+          confirmLabel={t("accounts.signOut.confirm")}
+        />
+      )}
       <ExportCookies ids={exportIds} accounts={accounts} vaultMode={vaultMode} onClose={() => setExportIds(undefined)} />
     </>
   );
@@ -666,7 +663,6 @@ function Empty({ onAdd }: { onAdd: () => void }) {
         </span>
         <h2 className="section-title text-fg">{t("accounts.emptyTitle")}</h2>
         <p className="text-pretty">{t("accounts.emptyText")}</p>
-        {/* The header pill's Add account is this screen's one primary. */}
         <Button icon="plus" onClick={onAdd}>
           {t("accounts.add.title")}
         </Button>

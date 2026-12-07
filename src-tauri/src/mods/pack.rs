@@ -1,9 +1,3 @@
-//! What a mod may hold, and its zip. A mod is content files only: images, sounds, fonts, meshes
-//! and font-family json, under `content`, `PlatformContent` or `ExtraContent`. Nothing that runs
-//! (scripts, models, places), no config that points the client at other files, nothing outside
-//! those folders (`ssl`, the exe). Every file is checked by name and by its first bytes, at
-//! import and again at every build: the library folder can be edited by hand.
-
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -13,18 +7,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
 
-/// The folders a mod may change, as Roblox spells them.
 const TOPS: [&str; 3] = ["content", "PlatformContent", "ExtraContent"];
 pub const MAX_MOD_BYTES: u64 = 1 << 30;
 pub const MAX_FILES: usize = 20_000;
 pub const MAX_FILE_BYTES: u64 = 256 << 20;
-/// Roblox's own longest is 121; a deep data folder plus the copy's path must stay under 260.
+/// Roblox's own longest is 121; the copy's whole path must stay under MAX_PATH (260).
 const MAX_PATH: usize = 140;
 const MAX_JSON_BYTES: usize = 64 << 10;
-/// RoALT's own file in each mod's folder, and the optional one in a pack.
 pub const META_FILE: &str = "mod.json";
 
-/// A pack's `mod.json`: all a mod says about itself (clipped, control characters dropped).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Meta {
@@ -44,7 +35,6 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_owned()
 }
 
-/// What `unzip` kept.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Unzipped {
     pub files: u32,
@@ -53,19 +43,13 @@ pub struct Unzipped {
     pub meta: Meta,
 }
 
-/// Why a file isn't taken.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// Not under content, PlatformContent or ExtraContent (or not a file there).
     Outside,
-    /// A name Windows could read as another file, or too long.
     Name,
-    /// A file type mods can't change.
     Type,
 }
 
-/// `raw` (either slash) as the path a mod file has in the version folder, top folder in Roblox's
-/// spelling; why not, otherwise (pure).
 pub fn checked_path(raw: &str) -> std::result::Result<String, Refused> {
     let parts: Vec<&str> = raw.split(['/', '\\']).collect();
     if parts.len() < 2 {
@@ -87,12 +71,10 @@ pub fn checked_path(raw: &str) -> std::result::Result<String, Refused> {
     Ok(path)
 }
 
-/// One path part Windows reads only one way: plain ASCII, no 8.3 short name (`UNIVER~1`), no
-/// device name (`nul.png`), no trailing dot or space, not `.` or `..` (pure).
 fn good_part(p: &str) -> bool {
     let plain = !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b" _.()-".contains(&b));
     let short = p.as_bytes().windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit());
-    // Windows drops spaces before the dot too: `nul .png` is the NUL device.
+    // Windows drops spaces before the dot: `nul .png` is the NUL device.
     let stem = p.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
     let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
         || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
@@ -119,7 +101,7 @@ fn kind_of(ext: &str) -> Option<Kind> {
     })
 }
 
-/// Bytes a file of this kind starts with (pure). `.tex` is DDS, as Roblox ships it.
+/// `.tex` is DDS, as Roblox ships it.
 fn magic_ok(kind: Kind, head: &[u8]) -> bool {
     let starts = |m: &[u8]| head.starts_with(m);
     match kind {
@@ -133,7 +115,6 @@ fn magic_ok(kind: Kind, head: &[u8]) -> bool {
     }
 }
 
-/// A font family names only fonts: every `assetId` is an `rbxasset://fonts/` file (pure).
 fn family_ok(bytes: &[u8]) -> bool {
     fn ids_ok(v: &serde_json::Value) -> bool {
         match v {
@@ -150,9 +131,6 @@ fn family_ok(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(text).is_ok_and(|v| ids_ok(&v))
 }
 
-/// Writes one checked file from `src` to `dest` (a new file: never over an existing one, so never
-/// through a hard link). Ok(false): its bytes don't match its type, nothing written. Err past the
-/// size limits (`budget` is what the mod may still take).
 fn take(src: &mut impl Read, rel: &str, dest: &Path, budget: &mut u64) -> Result<bool> {
     let kind = rel
         .rsplit_once('.')
@@ -177,7 +155,6 @@ fn take(src: &mut impl Read, rel: &str, dest: &Path, budget: &mut u64) -> Result
     out.write_all(&head)?;
     let limit = MAX_FILE_BYTES.min(*budget);
     let rest = io::copy(&mut src.take(limit.saturating_sub(head.len() as u64) + 1), &mut out)?;
-    // Head and rest together: the head alone can be past what the mod may still take.
     let size = head.len() as u64 + rest;
     if size > limit {
         return Err(too_big());
@@ -190,7 +167,6 @@ fn too_big() -> AppError {
     AppError::Invalid(tr!("That modpack is too big: at most 1 GB, 20,000 files and 256 MB per file."))
 }
 
-/// The one folder everything in a pack sits in, when there is one and it isn't a mod folder.
 fn wrapper(names: &[String]) -> Option<String> {
     let first = names.iter().find(|n| n.contains(['/', '\\']))?.split(['/', '\\']).next()?.to_owned();
     let all = names.iter().all(|n| n.split(['/', '\\']).next() == Some(&first) && n.len() > first.len());
@@ -204,16 +180,11 @@ fn strip<'a>(name: &'a str, wrap: Option<&str>) -> &'a str {
     }
 }
 
-/// Unpacks the checked files of the zip at `zip` into the empty folder `dest`, with its
-/// `mod.json` (read only for its four texts). Errors leave `dest` for the caller to delete.
 pub fn unzip(zip: &Path, dest: &Path) -> Result<Unzipped> {
     let file = File::open(zip)?;
     if file.metadata()?.len() > MAX_MOD_BYTES {
         return Err(too_big());
     }
-    // shortcut: the zip crate reads the whole central directory here, before the entry count can be
-    // checked: a crafted 1 GB zip of millions of empty entries takes GBs of memory. Read the end
-    // record's entry count first if such packs ever turn up.
     let mut archive = zip::ZipArchive::new(file).map_err(|_| AppError::Invalid(tr!("That isn't a zip file RoALT can read.")))?;
     if archive.len() > MAX_FILES {
         return Err(too_big());
@@ -226,7 +197,6 @@ pub fn unzip(zip: &Path, dest: &Path) -> Result<Unzipped> {
     for i in 0..archive.len() {
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
-            // Encrypted entries: skipped, with no password nothing of them is read.
             Err(zip::result::ZipError::UnsupportedArchive(zip::result::ZipError::PASSWORD_REQUIRED)) => {
                 out.skipped += 1;
                 continue;
@@ -251,7 +221,6 @@ pub fn unzip(zip: &Path, dest: &Path) -> Result<Unzipped> {
             out.skipped += 1;
             continue;
         };
-        // A symlink entry needs no check of its own: `take` writes every entry as a plain new file.
         if !seen.insert(rel.to_ascii_lowercase()) {
             out.skipped += 1;
             continue;
@@ -267,8 +236,6 @@ pub fn unzip(zip: &Path, dest: &Path) -> Result<Unzipped> {
     Ok(out)
 }
 
-/// Every file under `dir` (relative, `/`-separated), refusing links and other reparse points
-/// so nothing outside it is ever read.
 pub fn files_in(dir: &Path, max: usize) -> Result<Vec<String>> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<String>, max: usize) -> Result<()> {
         for e in std::fs::read_dir(dir)? {
@@ -299,7 +266,6 @@ fn is_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
 }
 
-/// A file of an imported mod is still one a mod may hold, by name and by its bytes.
 pub fn still_ok(dir: &Path, rel: &str) -> bool {
     if checked_path(rel).as_deref() != Ok(rel) {
         return false;
@@ -314,8 +280,6 @@ pub fn still_ok(dir: &Path, rel: &str) -> bool {
     if kind == Kind::FontFamily { head.len() <= MAX_JSON_BYTES && family_ok(&head) } else { magic_ok(kind, &head) }
 }
 
-/// Writes the mod in `dir` as a zip at `dest`: its files and a `mod.json` with only `meta`.
-/// Through a temporary file, so a failure never leaves half a zip at `dest`.
 pub fn zip_to(dir: &Path, meta: &Meta, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension("zip.roalt");
     let done = (|| -> Result<()> {
@@ -338,14 +302,12 @@ pub fn zip_to(dir: &Path, meta: &Meta, dest: &Path) -> Result<()> {
     done
 }
 
-/// A file name for an export: the mod's name with anything Windows refuses taken out.
 pub fn file_name(name: &str) -> String {
     let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " _-().".contains(c) { c } else { '_' }).collect();
     let clean = clean.trim().trim_end_matches('.').to_owned();
     if clean.is_empty() { "mod.zip".into() } else { format!("{clean}.zip") }
 }
 
-/// Where a zip's `rel` file goes under `dir` (for tests and the build).
 pub fn under(dir: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))
 }
@@ -492,20 +454,16 @@ mod tests {
     #[test]
     fn unzip_refuses_bombs_and_links() {
         let d = temp("bomb");
-        // The bytes actually written count, whatever a zip claims: past what the mod may still take, refused.
         let mut budget = 100;
         let big = [PNG, &[0u8; 200][..]].concat();
         assert!(matches!(take(&mut &big[..], "content/sky/big.png", &d.join("big.png"), &mut budget), Err(AppError::Invalid(_))));
         let mut budget = 100;
         assert!(take(&mut &PNG[..], "content/sky/a.png", &d.join("a.png"), &mut budget).unwrap());
         assert_eq!(budget, 100 - PNG.len() as u64);
-        // Never over an existing file (it could be a hard link to Roblox's).
         assert!(take(&mut &PNG[..], "content/sky/a.png", &d.join("a.png"), &mut budget).is_err());
-        // Less left than one file's head: refused, and the budget never wraps below zero.
         let mut budget = 8;
         assert!(matches!(take(&mut &PNG[..], "content/sky/b.png", &d.join("b.png"), &mut budget), Err(AppError::Invalid(_))));
         assert_eq!(budget, 8);
-        // A symlink entry becomes no link: its target text isn't a picture, so it is left out.
         let z = d.join("link.zip");
         {
             let mut w = zip::ZipWriter::new(File::create(&z).unwrap());

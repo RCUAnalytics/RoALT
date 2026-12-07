@@ -1,8 +1,4 @@
-//! What a client that ended badly leaves behind, written into RoALT's log (so into the diagnostics
-//! report too): how long it really lived, the PC's state, the end of its logs cleaned line by line
-//! (`diagnostics::redact`), a crash dump if Roblox's crash handler wrote one, Windows' own record of
-//! the fault, and what all that points to. The process's exit code isn't here: reading it would mean
-//! holding a handle on the client, which Roblox's anti-cheat has flagged.
+// No exit code: reading it means holding a handle on the client, which Roblox's anti-cheat has flagged.
 
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -13,34 +9,24 @@ use super::{logwatch, metrics, process};
 use crate::diagnostics::clean_tail;
 use crate::model::CrashKind;
 
-/// Lines of the client's log and of its crash handler's.
 const CLIENT_LINES: usize = 30;
 const HANDLER_LINES: usize = 5;
-/// Roblox's lines can be very long.
 const MAX_LINE: usize = 300;
-/// The crash handler names the client's log in its first lines.
+// Roblox's crash handler names the client's log in its first lines.
 const HANDLER_HEAD: u64 = 64 * 1024;
 const CLIENT_EXE: &str = "RobloxPlayerBeta.exe";
 
-/// What the evidence points to, first of all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// It stopped responding and was given up on.
     Hang,
-    /// Roblox disconnected it: not a crash.
     Disconnect,
-    /// A crash dump or Windows' record of a fault: the client itself crashed.
     Crashed,
-    /// It ended before writing a log.
     NoLog,
-    /// It ended by itself within 30 s, with no crash recorded.
     Early,
-    /// It ended with no crash recorded.
     Unknown,
 }
 
 impl Verdict {
-    /// Kept with the recorded end (`Db::set_crash_verdict`); the UI words it.
     pub fn code(self) -> &'static str {
         match self {
             Self::Hang => "hang",
@@ -53,17 +39,12 @@ impl Verdict {
     }
 }
 
-/// Logs the whole autopsy and says what it points to. Blocking (it reads files and asks Windows):
-/// on a thread of its own.
 pub fn report(c: &Ended) -> Verdict {
     let id = &c.instance_id;
     let launched = UNIX_EPOCH + Duration::from_millis(c.started_at.max(0) as u64);
     let logs = logwatch::logs_dir();
-    // Its own dump is written as it dies: one from another client's crash earlier in this run isn't its.
     let died = c.died_after_ms.map_or(c.at - 120_000, |ms| c.started_at + ms - 30_000).max(c.started_at).max(0);
     let dumps = logs.as_deref().map_or_else(Vec::new, |d| dumps_since(d, UNIX_EPOCH + Duration::from_millis(died as u64)));
-    // Not for a disconnect: it is no crash, and a server shutting down ends many clients at once,
-    // each of which would start a wevtutil.exe while RoALT relaunches them.
     let faults = if c.kind == CrashKind::Disconnect { Vec::new() } else { windows_faults(c) };
     let found = judge(c, c.log.is_some(), !dumps.is_empty(), !faults.is_empty());
     log::warn!("autopsy {id}: {}", words(found, c));
@@ -91,7 +72,6 @@ pub fn report(c: &Ended) -> Verdict {
     found
 }
 
-/// The verdict, by the strongest evidence (pure).
 fn judge(c: &Ended, has_log: bool, dump: bool, fault: bool) -> Verdict {
     match c.kind {
         CrashKind::Hang => Verdict::Hang,
@@ -103,7 +83,6 @@ fn judge(c: &Ended, has_log: bool, dump: bool, fault: bool) -> Verdict {
     }
 }
 
-/// The verdict in the log's words.
 fn words(v: Verdict, c: &Ended) -> String {
     match v {
         Verdict::Hang => "the client stopped responding and was given up on: look at the end of its log for what it was doing".to_owned(),
@@ -128,7 +107,6 @@ fn shortened(line: &str) -> &str {
     &line[..line.char_indices().nth(MAX_LINE).map_or(line.len(), |(i, _)| i)]
 }
 
-/// The crash dumps Roblox's handler wrote since `since`: name and size.
 fn dumps_since(logs: &Path, since: SystemTime) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(logs.join("crashes").join("reports")) else { return Vec::new() };
     entries
@@ -142,7 +120,6 @@ fn dumps_since(logs: &Path, since: SystemTime) -> Vec<String> {
         .collect()
 }
 
-/// The crash handler log naming the client log `player_log`, written since `since`.
 fn handler_log(logs: &Path, player_log: &str, since: SystemTime) -> Option<std::path::PathBuf> {
     use std::io::Read;
     std::fs::read_dir(logs).ok()?.flatten().map(|e| e.path()).find(|p| {
@@ -153,12 +130,10 @@ fn handler_log(logs: &Path, player_log: &str, since: SystemTime) -> Option<std::
     })
 }
 
-/// Windows' records of this client faulting, from the Application event log (no rights needed).
 fn windows_faults(c: &Ended) -> Vec<String> {
     faults_of(&fault_events((c.uptime_ms + 60_000).max(60_000)), c.pid)
 }
 
-/// The Application log's fault events of the last `ms` milliseconds, as XML; empty on failure.
 fn fault_events(ms: i64) -> String {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let out = std::process::Command::new(Path::new(&root).join(r"System32\wevtutil.exe"))
@@ -179,7 +154,6 @@ fn fault_events(ms: i64) -> String {
     }
 }
 
-/// The events of `xml` about Roblox's client with this pid, as a line each (pure).
 fn faults_of(xml: &str, pid: u32) -> Vec<String> {
     let field = |event: &str, name: &str| {
         let open = format!("<Data Name='{name}'>");
@@ -249,8 +223,6 @@ mod tests {
         assert!(faults_of("", 1).is_empty());
     }
 
-    /// Against this PC's event log, which needs a recent fault of any program:
-    /// `cargo test -- --ignored asks_windows --nocapture`.
     #[test]
     #[ignore]
     fn asks_windows() {

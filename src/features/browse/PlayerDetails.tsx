@@ -1,6 +1,3 @@
-// A Roblox player's details from Roblox's own numbers: who they are, where they are now, their
-// friends, groups and Roblox badges, the games they made, and their limiteds (RAP; Rolimons values
-// when that's on). Opened from Browse's toolbar on a profile page, as the account browsing.
 import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type PlayerStats } from "../../api";
@@ -15,10 +12,8 @@ import { TopItems, ValueFacts } from "../accounts/Limiteds";
 import { Listed, useGameDetails } from "./GameDetails";
 import { Problem } from "./Native";
 
-/** `open(userId)` shows that player's details as `accountId`; render `dialog` once where it's used. */
 export function usePlayerDetails(accountId: number) {
   const [open, setOpen] = useState(false);
-  // Stays while the drawer slides out.
   const [user, setUser] = useState<number | null>(null);
   const titleId = useId();
   const game = useGameDetails();
@@ -33,7 +28,6 @@ export function usePlayerDetails(accountId: number) {
             userId={user}
             titleId={titleId}
             onClose={close}
-            // One sheet at a time: this one goes, the game's comes.
             onGame={(placeId) => (close(), game.open(placeId))}
           />
         )}
@@ -51,7 +45,6 @@ export function usePlayerDetails(accountId: number) {
 }
 
 function Details({ accountId, userId, titleId, onClose, onGame }: { accountId: number; userId: number; titleId: string; onClose: () => void; onGame: (placeId: number) => void }) {
-  // The backend keeps the profile a while; where they are now is asked on each opening.
   const stats = useQuery({ queryKey: qk.player(userId), queryFn: () => api.playerStats(accountId, userId), staleTime: 0 });
   const p = stats.data;
   return (
@@ -69,7 +62,6 @@ function Details({ accountId, userId, titleId, onClose, onGame }: { accountId: n
         <IconButton icon="x" label={t("common.close")} onClick={onClose} />
       </div>
       <div className="drawer-main scroll gap-5 pb-5">
-        {/* A refresh that failed keeps what was there. */}
         {stats.error && !p ? (
           <Problem error={stats.error} onRetry={() => stats.refetch()} />
         ) : p ? (
@@ -87,7 +79,6 @@ function Details({ accountId, userId, titleId, onClose, onGame }: { accountId: n
 
 const DAY = 864e5;
 
-/** Where they are now, as the browsing account is told. */
 function now(p: PlayerStats): Stat[1] {
   const s = p.presence;
   if (!s) return null;
@@ -95,7 +86,6 @@ function now(p: PlayerStats): Stat[1] {
   return t(s.kind === 1 ? "player.online" : s.kind === 3 ? "player.inStudio" : "player.offline");
 }
 
-/** A player's numbers, for the drawer and the card on their profile page. */
 export function playerFacts(p: PlayerStats): Stat[] {
   const joined = p.created ? new Date(p.created) : null;
   const since = joined && !Number.isNaN(joined.getTime()) ? Date.now() - joined.getTime() : null;
@@ -169,7 +159,6 @@ function Body({ p, accountId, onGame }: { p: PlayerStats; accountId: number; onG
   );
 }
 
-/** Their limiteds: counted on opening (or the recent count kept), again on asking. */
 function Value({ accountId, userId }: { accountId: number; userId: number }) {
   const qc = useQueryClient();
   const rolimons = useSettings().data?.rolimonsValues ?? false;
@@ -179,7 +168,6 @@ function Value({ accountId, userId }: { accountId: number; userId: number }) {
     mutationFn: () => api.playerValue(accountId, userId, true),
     onSuccess: (v) => {
       qc.setQueryData(key, v);
-      // One of your own accounts shares the count.
       void qc.invalidateQueries({ queryKey: qk.values });
     },
   });
@@ -190,7 +178,6 @@ function Value({ accountId, userId }: { accountId: number; userId: number }) {
     <div className="flex flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
         <h3 className="label text-fg-2">{t("value.title")}</h3>
-        {/* Also after "private": who may see an inventory can change (a friend, the owner's setting). */}
         {r && (
           <Button size="sm" variant="ghost" icon="refresh" busy={busy} onClick={() => !busy && recount.mutate()}>
             {v ? t("value.countAgain") : t("value.count")}

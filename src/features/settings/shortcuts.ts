@@ -1,10 +1,8 @@
 import type { Key } from "../../i18n";
 import { shortcutFor, type View } from "../../app/navigation";
 
-/** A keyboard shortcut as the Shortcuts area lists it; "Ctrl+L" shows as keycaps. */
 export type Shortcut = { id: string; label: Key; combo: string };
 
-// The view keys come from the shell's own table, so the list can't drift from what Ctrl+digit does.
 const go = (view: View, label: Key): Shortcut => ({ id: view, label, combo: shortcutFor(view) ?? "" });
 
 export const SHORTCUTS: readonly Shortcut[] = [
@@ -16,10 +14,10 @@ export const SHORTCUTS: readonly Shortcut[] = [
   go("monitor", "settings.shortcut.monitor"),
   go("discord", "settings.shortcut.discord"),
   go("debug", "settings.shortcut.debug"),
-  // Settings' Performance area (once its own view): the shell's key handler opens it.
   { id: "performance", label: "settings.shortcut.performance", combo: "Ctrl+9" },
   { id: "add", label: "settings.shortcut.add", combo: "Ctrl+N" },
   { id: "find", label: "settings.shortcut.filter", combo: "Ctrl+F" },
+  { id: "palette", label: "settings.shortcut.palette", combo: "Ctrl+K" },
   { id: "selectAll", label: "settings.shortcut.selectAll", combo: "Ctrl+A" },
   { id: "validate", label: "settings.shortcut.validate", combo: "Ctrl+R" },
   { id: "remove", label: "settings.shortcut.remove", combo: "Delete" },

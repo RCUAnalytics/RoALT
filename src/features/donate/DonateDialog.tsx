@@ -13,8 +13,6 @@ import "./donate.css";
 
 const STORE = "https://www.roblox.com/games/102259086923102/Donation-Experience#!/store";
 
-/** The Donation Experience's gamepasses, [Robux, gamepass id], in rows of the same magnitude.
- * ponytail: a table, so a pass added later needs a release; fetch them if the amounts change often. */
 const ROWS: readonly (readonly (readonly [number, number])[])[] = [
   [[5, 2060852594], [10, 2061458099], [20, 2058171272], [30, 2061926065], [40, 2057193496], [50, 2058261394]],
   [[100, 2062783662], [250, 2061746072], [500, 2062957597], [1000, 2062309757], [1250, 2057727406], [1500, 2061758034]],
@@ -24,8 +22,6 @@ const ROWS: readonly (readonly (readonly [number, number])[])[] = [
 ];
 const COLS = 6;
 
-/** Picks an amount and opens that gamepass in the browser, where whoever is signed in there buys
- * it. RoALT doesn't buy anything and uses no account of its own for this. */
 export function DonateDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const opened = useOpenCount(open);
   const textId = useId();
@@ -36,10 +32,8 @@ export function DonateDialog({ open, onClose }: { open: boolean; onClose: () => 
   );
 }
 
-/** One opening's amounts: they rise in, and the one picked stays pressed while the dialog goes. */
 function Amounts({ textId, onClose }: { textId: string; onClose: () => void }) {
   const [picked, setPicked] = useState<number | null>(null);
-  // Roving tabindex: the grid is one Tab stop, arrows move inside it.
   const [active, setActive] = useState(ROWS[0][0][1]);
   const closing = useRef(0);
   useEffect(() => () => clearTimeout(closing.current), []);
@@ -50,7 +44,6 @@ function Amounts({ textId, onClose }: { textId: string; onClose: () => void }) {
     openUrl(`https://www.roblox.com/game-pass/${id}/Donation`).catch(toastError);
     closing.current = window.setTimeout(onClose, DUR.fast);
   };
-  // Arrows move through the grid: along a row (rovingKeys), or a row up or down.
   const keys = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return void rovingKeys(e, "button");
     const all = [...e.currentTarget.querySelectorAll<HTMLElement>("button")];
@@ -79,12 +72,11 @@ function Amounts({ textId, onClose }: { textId: string; onClose: () => void }) {
                     data-picked={picked === id || undefined}
                     tabIndex={active === id ? 0 : -1}
                     onFocus={() => setActive(id)}
-                    // The name starts with what shows ("10K"), so voice control can find it.
+                    // Label in name (WCAG 2.5.3): voice control finds it by what shows.
                     aria-label={short ? `${short} · ${full}` : full}
                     data-tip={short ? full : undefined}
                     initial={{ opacity: 0, y: RISE.sm }}
                     animate={{ opacity: 1, y: 0, scale: picked === id ? 0.95 : 1 }}
-                    // A diagonal wave in reading order, capped; the press itself starts at once.
                     transition={{ ...SPRING.smooth, delay: picked === null ? DUR.instant / 1000 + staggerDelay(r + c) : 0 }}
                     onClick={() => pick(id)}
                   >

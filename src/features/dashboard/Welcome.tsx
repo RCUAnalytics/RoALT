@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import type { AccountSummary, Favourite } from "../../api";
+import { api, type AccountSummary, type Favourite } from "../../api";
 import { requestNavigation } from "../../app/navigation";
 import { publicBlock, useBulk, useFavourites, useGame, useInstances, useMultiStatus, useNetwork, useSettings } from "../../data";
 import { fmtList, t, type Key } from "../../i18n";
 import { Button } from "../../ui/Button";
+import { toastError } from "../../ui/Toast";
 import { ListPresence } from "../../ui/motion";
 import { accountName, Avatar } from "../accounts/shared";
 import { favouriteAccountIds, FavIcon } from "../launch/Favourites";
@@ -18,7 +19,6 @@ const STEPS: [Key, Key][] = [
   ["home.step3", "home.step3Text"],
 ];
 
-/** A favourite's icon, name and what it opens: the game by name once RoALT knows it. */
 function FavHead({ f }: { f: Favourite }) {
   const look = describeTarget(f.target);
   const game = useGame(targetPlace(f.target)).data;
@@ -35,8 +35,6 @@ function FavHead({ f }: { f: Favourite }) {
   );
 }
 
-/** The favourites, each a click from playing with its default accounts (and Play's FPS cap for this
- * session), or from Play with it filled in. */
 function QuickPlay({ accounts, onPick }: { accounts: AccountSummary[]; onPick?: (f: Favourite) => void }) {
   const favs = useFavourites();
   const instances = useInstances().data ?? [];
@@ -85,10 +83,13 @@ function QuickPlay({ accounts, onPick }: { accounts: AccountSummary[]; onPick?: 
                     label={t("launch.fav.playNow", { name: f.name })}
                     disabled={block !== null}
                     reason={block}
-                    // Its own way of launching, where it has one; else Play's FPS cap for this session.
                     onLaunch={() => {
-                      const fpsCap = f.options.fpsCap ?? sessionFps();
-                      void (ready.length === 1 ? launchOne(ready[0], where, fpsCap) : launchSame(ready, where, { sameServer: f.options.sameServer ?? undefined, fpsCap }));
+                      const go = () => {
+                        const fpsCap = f.options.fpsCap ?? sessionFps();
+                        void (ready.length === 1 ? launchOne(ready[0], where, fpsCap) : launchSame(ready, where, { sameServer: f.options.sameServer ?? undefined, fpsCap }));
+                      };
+                      if (f.options.profile) api.favouriteApplyProfile(f.id).then(go, toastError);
+                      else go();
                     }}
                   />
                 )}
@@ -101,9 +102,6 @@ function QuickPlay({ accounts, onPick }: { accounts: AccountSummary[]; onPick?: 
   );
 }
 
-/** Home with nothing running: three steps to a first game (no accounts), the way back in (all signed
- * out), or the way to a game and the favourites (idle). `toolbar` and `extra` go in the header,
- * `notice` under it. */
 export function Welcome({ accounts, toolbar, extra, notice, onAdd, onImport, onAccounts, onPickFavourite }: {
   accounts: AccountSummary[];
   toolbar: ReactNode;

@@ -4,20 +4,4 @@ import type { PlayerGroup } from "./PlayerGroup";
 import type { PlayerPresence } from "./PlayerPresence";
 import type { RobloxBadge } from "./RobloxBadge";
 
-/**
- * A Roblox player's profile numbers for Browse's player details (`player_stats`). A part that
- * is None didn't answer.
- */
-export type PlayerStats = { userId: number, name: string, displayName: string, verified: boolean, banned: boolean, 
-/**
- * ISO 8601.
- */
-created: string | null, headshotUrl: string | null, friends: number | null, followers: number | null, following: number | null, 
-/**
- * As the Browse account sees it: where they play only when Roblox tells that account.
- */
-presence: PlayerPresence | null, groups: Array<PlayerGroup> | null, badges: Array<RobloxBadge> | null, games: Array<PlayerGame> | null, 
-/**
- * They made more games than were read.
- */
-moreGames: boolean, };
+export type PlayerStats = { userId: number, name: string, displayName: string, verified: boolean, banned: boolean, created: string | null, headshotUrl: string | null, friends: number | null, followers: number | null, following: number | null, presence: PlayerPresence | null, groups: Array<PlayerGroup> | null, badges: Array<RobloxBadge> | null, games: Array<PlayerGame> | null, moreGames: boolean, };

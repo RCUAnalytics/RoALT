@@ -5,7 +5,7 @@ import type { Benchmark } from "../../bindings/Benchmark";
 import type { Suggestion } from "../../bindings/Suggestion";
 import type { SuggestionId } from "../../bindings/SuggestionId";
 import type { Tier } from "../../bindings/Tier";
-import { useInstances } from "../../data";
+import { queryClient, useAccounts, useInstances } from "../../data";
 import { fmtNum, isRtl, t, type Key } from "../../i18n";
 import { announce } from "../../ui/a11y";
 import { Button } from "../../ui/Button";
@@ -14,9 +14,8 @@ import { Collapse, Morph, riseIn, Swap } from "../../ui/motion";
 import { StatusPill, type Tone } from "../../ui/Status";
 import { useJumpTarget } from "../settings/jump";
 import { errorText } from "../settings/kit/rowError";
-import { isApplied, KEYS, LABELS } from "./presets";
+import { isApplied, KEYS, LABELS, ownCaps, PRESETS } from "./presets";
 
-/** About how long `performance_benchmark` takes: a warm-up, then 8 rounds 2.5 s apart. */
 const BENCH_MS = 25_000;
 const TIERS: Record<Tier, [Key, Tone]> = {
   light: ["performance.bench.tier.light", "ok"],
@@ -26,7 +25,6 @@ const TIERS: Record<Tier, [Key, Tone]> = {
 const gb = (mb: number) => fmtNum(mb / 1024, { maximumFractionDigits: 1 });
 const num = (n: number) => fmtNum(n, { maximumFractionDigits: 1 });
 
-/** A suggestion's title and reason, in the UI's language. */
 function worded({ id, params: p }: Suggestion): [string, string] {
   const n = (k: string) => num(p[k] ?? 0);
   const title = t(id === "memRestart" ? LABELS.memRestartMb : id === "previewFps" ? "dashboard.previewFps" : LABELS[id]);
@@ -50,7 +48,6 @@ function worded({ id, params: p }: Suggestion): [string, string] {
   return [title, why];
 }
 
-/** What the review adds about how sure the measurement is. */
 function benchFacts(b: Bench): string[] {
   return [
     b.caps === "refused" ? t("performance.bench.capsRefused") : b.caps === "unknown" ? t("performance.bench.capsUnknown") : null,
@@ -61,22 +58,16 @@ function benchFacts(b: Bench): string[] {
   ].filter((f): f is string => f !== null);
 }
 
-/** The settings a benchmark's suggestions were built on (`performance::suggest` reads these). */
 const suggestedOn = (s: Settings) => JSON.stringify([...KEYS, "windowLayout"].map((k) => s[k as keyof Settings]));
 
-// Module-level so leaving the page mid-run neither loses the result nor hides the run still going.
 let run: { started: number; done: Promise<void> } | null = null;
 let last: { result: Benchmark; on: string } | null = null;
 let failure: string | null = null;
 
-/** Applying the measurement's own suggestions doesn't make it stale. */
 export function benchApplied(next: Settings) {
   if (last) last = { ...last, on: suggestedOn(next) };
 }
 
-/** The estimate while measuring: 25 s, linear, held at 95 % until the answer comes. It runs under
- * reduced motion too, as the only sign of progress; no React render per frame. A clip, not a scale,
- * so the leading end stays round. */
 function Estimate({ started }: { started: number }) {
   const fill = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -96,11 +87,11 @@ function Estimate({ started }: { started: number }) {
   );
 }
 
-/** Measures the clients in a game, then offers what to turn on for them, each with its reason. */
 export function ForThisPc({ settings, previewFps, onReview }: { settings: Settings; previewFps: number; onReview: (p: Profile, facts: string[]) => void }) {
   const card = useRef<HTMLDivElement>(null);
   useJumpTarget("bench", card);
   const inGame = (useInstances().data ?? []).filter((i) => i.state === "inGame").length;
+  const preset = ownCaps(useAccounts().data ?? []) ? undefined : PRESETS.find((p) => isApplied(p.profile, settings))?.id;
   const [plan, setPlan] = useState<number | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const n = plan ?? Math.max(inGame, 1);
@@ -124,8 +115,11 @@ export function ForThisPc({ settings, previewFps, onReview }: { settings: Settin
     run = {
       started: Date.now(),
       done: api
-        .performanceBenchmark(n)
-        .then((result) => void (last = { result, on }), (e) => void (failure = errorText(e)))
+        .performanceBenchmark(n, preset)
+        .then((result) => {
+          last = { result, on };
+          if (result.saved) void queryClient.invalidateQueries({ queryKey: ["specs"] });
+        }, (e) => void (failure = errorText(e)))
         .finally(() => void (run = null)),
     };
     setOff(new Set());
@@ -133,9 +127,7 @@ export function ForThisPc({ settings, previewFps, onReview }: { settings: Settin
   }
 
   const result = last?.result;
-  // Built on settings changed since: they could loosen what was changed, so measure again.
   const stale = last !== null && last.on !== suggestedOn(settings);
-  // What is still lighter than now: the backend can't see Home's preview rate.
   const open = result?.advice.suggestions.filter((s) => (s.id === "previewFps" ? (s.profile.previewFps ?? 0) < previewFps : !isApplied(s.profile, settings))) ?? [];
   const ticked = open.filter((s) => !off.has(s.id));
   const toggle = (id: SuggestionId) => setOff((o) => {
@@ -145,10 +137,9 @@ export function ForThisPc({ settings, previewFps, onReview }: { settings: Settin
   });
   const b = result?.bench;
   const a = result?.advice;
+  const savedFor = PRESETS.find((p) => p.id === result?.saved);
   const offers = !!result && !stale && open.length > 0;
 
-  // A new answer rises in, line by line, and is told (the focus stays on Measure); one already there
-  // when the page opens just shows.
   const body = useRef<HTMLDivElement>(null);
   const seen = useRef(result);
   useLayoutEffect(() => {
@@ -177,7 +168,7 @@ export function ForThisPc({ settings, previewFps, onReview }: { settings: Settin
             onInvalid={setPlanError}
             describedBy={planError ? planId : undefined}
           />
-          {/* aria-disabled: it keeps the focus while measuring, and stays findable with its reason. */}
+          {/* aria-disabled: disabled would drop the focus. */}
           <Morph>
             <Button
               size="md"
@@ -210,6 +201,7 @@ export function ForThisPc({ settings, previewFps, onReview }: { settings: Settin
               <span>{t("performance.bench.pc", { cores: fmtNum(b.cores), gb: gb(b.ramMb) })}</span>
               <span>{t("performance.bench.each", { gb: gb(b.perMb), cores: num(b.perCores) })}</span>
               {a.room !== null && <span>{t("performance.bench.room", { n: fmtNum(a.room) })}</span>}
+              {savedFor && <span>{t("performance.bench.saved", { preset: t(savedFor.label) })}</span>}
             </div>
             {b.underLimits && <p className="text-[13px] text-fg-3" data-rise>{t("performance.bench.underLimits")}</p>}
             {!offers ? (

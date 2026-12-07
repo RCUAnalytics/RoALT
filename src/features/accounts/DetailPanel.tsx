@@ -6,17 +6,15 @@ import { t } from "../../i18n";
 import { IconButton } from "../../ui/Button";
 import { EASE } from "../../ui/motion";
 import { Tabs } from "../../ui/Tabs";
+import { copyText } from "../../ui/Toast";
 import { DetailCookie } from "./DetailCookie";
 import { DetailHistory } from "./DetailHistory";
 import { DetailOverrides } from "./DetailOverrides";
-import { clip, DetailOverview } from "./DetailOverview";
+import { DetailOverview } from "./DetailOverview";
 import { accountName, Avatar } from "./shared";
 
 export type DetailTab = "overview" | "overrides" | "history" | "cookie";
 
-/** One account: who it is (and the copies of its names) on top, then Overview, Overrides, History and Cookie.
- * Only the open tab is mounted. The parent keys this by account, so nothing typed or revealed for
- * one account carries over to the next. */
 export function DetailPanel({ account: a, groups, vaultMode, clipboardSeconds, checking, instance, tab, onTab, onValidate, onRemove, onLaunch, onMenu, menuOpen = false, onClose }: {
   account: AccountSummary;
   groups: Group[];
@@ -29,15 +27,11 @@ export function DetailPanel({ account: a, groups, vaultMode, clipboardSeconds, c
   onValidate: () => void;
   onRemove: () => void;
   onLaunch: () => void;
-  /** Opens the account's menu under its "…" button. */
   onMenu: (from: HTMLElement) => void;
-  /** That menu is open. */
   menuOpen?: boolean;
-  /** Shown as a sheet over the list: its close button. */
   onClose?: () => void;
 }) {
   const info = useAccountInfo(a.id);
-  // Only info that belongs to this Roblox user (local ids can be reused after a removal).
   const d = info.data?.userId === a.userId ? info.data : undefined;
   const username = d?.username || a.username;
   const panelId = useId();
@@ -57,11 +51,11 @@ export function DetailPanel({ account: a, groups, vaultMode, clipboardSeconds, c
           <h2 className="acc-detail-name truncate">{accountName(a)}</h2>
           <span className="flex items-center gap-0.5 min-w-0 text-fg-2">
             <span className="mono text-[13px] truncate selectable">@{username}</span>
-            <IconButton icon="copy" size="sm" iconSize={13} label={t("accounts.menu.copyUsername")} onClick={() => clip(username, t("accounts.menu.usernameCopied"))} />
+            <IconButton icon="copy" size="sm" iconSize={13} label={t("accounts.menu.copyUsername")} onClick={() => copyText(username, t("accounts.menu.usernameCopied"))} />
           </span>
           <span className="flex items-center gap-0.5 min-w-0 text-fg-3 -mt-1">
             <span className="mono text-[12px] truncate selectable">{t("accounts.detail.userId", { id: a.userId })}</span>
-            <IconButton icon="copy" size="sm" iconSize={13} label={t("accounts.menu.copyUserId")} onClick={() => clip(String(a.userId), t("accounts.menu.userIdCopied"))} />
+            <IconButton icon="copy" size="sm" iconSize={13} label={t("accounts.menu.copyUserId")} onClick={() => copyText(String(a.userId), t("accounts.menu.userIdCopied"))} />
           </span>
         </div>
         <span className="flex-none flex -mt-1">
@@ -83,7 +77,6 @@ export function DetailPanel({ account: a, groups, vaultMode, clipboardSeconds, c
         />
       </div>
       <div ref={body} id={panelId} role="tabpanel" aria-label={tabs.find((x) => x.value === tab)?.label} className="scroll flex-1 min-h-0 border-t border-line">
-        {/* The new tab's content fades in; the old one is gone at once (a revealed cookie with it). */}
         <motion.div key={tab} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: { duration: 0.12, ease: EASE.out } }}>
           {tab === "overview" ? (
             <DetailOverview account={a} groups={groups} checking={checking} instance={instance} onValidate={onValidate} onLaunch={onLaunch} onRemove={onRemove} />

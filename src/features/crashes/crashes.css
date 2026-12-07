@@ -1,4 +1,3 @@
-/* Crash history: Settings' width, one card per crash. */
 @layer views {
   .crashes-page {
     max-width: 840px;
@@ -39,5 +38,32 @@
     gap: 6px;
     max-inline-size: 180px;
     color: var(--fg-2);
+  }
+
+  .activity-list {
+    display: flex;
+    flex-direction: column;
+    padding-block: 4px;
+  }
+  .activity-row {
+    display: grid;
+    grid-template-columns: 9em 180px 1fr;
+    align-items: center;
+    gap: 4px 12px;
+    padding: 8px 12px;
+  }
+  .activity-row + .activity-row {
+    border-top: 1px solid var(--line);
+  }
+  .activity-row > .mono {
+    grid-column: 2 / -1;
+  }
+  @media (max-width: 640px) {
+    .activity-row {
+      grid-template-columns: 1fr;
+    }
+    .activity-row > .mono {
+      grid-column: auto;
+    }
   }
 }

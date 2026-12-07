@@ -1,4 +1,3 @@
--- Clients that crashed, were disconnected or hung; the newest 200 are kept.
 CREATE TABLE crashes (
   id          INTEGER PRIMARY KEY,
   instance_id TEXT    NOT NULL,

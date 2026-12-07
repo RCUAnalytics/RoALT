@@ -28,7 +28,6 @@ export function MonitorView({
 
   return (
     <div className="space-y-4">
-      {/* System stats */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="glass-card rounded-2xl p-4">
           <div className="text-xs text-zinc-400">PC CPU Usage</div>
@@ -52,7 +51,6 @@ export function MonitorView({
         </div>
       </div>
 
-      {/* Scheduled Shutdown & Panic Kill */}
       {!readonly && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="glass-card space-y-3 rounded-2xl p-4">
@@ -137,7 +135,6 @@ export function MonitorView({
         </div>
       )}
 
-      {/* Recent crashes */}
       <div className="glass-card rounded-2xl p-4">
         <div className="mb-3 text-sm font-semibold text-white">Recent crashes & disconnects ({snap.crashes.length})</div>
         {snap.crashes.length === 0 ? (

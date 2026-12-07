@@ -1,13 +1,28 @@
 import { useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, type AccountStatus, type AccountSummary, type Presence, type PresenceKind } from "../../api";
-import { qk, setAccounts, useHeadshot } from "../../data";
+import { qk, removeLater, setAccounts, useHeadshot } from "../../data";
 import { fmtDate, t, tx, type Key } from "../../i18n";
 import { ConfirmDialog } from "../../ui/Dialog";
 import { TONE_COLOR, type Shape, type Tone } from "../../ui/Status";
 import { toast } from "../../ui/Toast";
 
-/** The "MAIN" tag beside the user's own account: identity, not status, so no hue. */
+export function checkedToast(list: AccountSummary[], started: number, ids?: number[]) {
+  const asked = ids ? list.filter((a) => ids.includes(a.id)) : list;
+  const done = asked.filter((a) => (a.statusCheckedAt ?? 0) >= started - 1000);
+  const missed = asked.length - done.length;
+  const bad = done.filter((a) => a.status === "invalid").length;
+  const ch = done.filter((a) => a.status === "challenged").length;
+  return [
+    t("accounts.toast.checked", { count: done.length }),
+    missed && t("accounts.toast.missed", { count: missed }),
+    bad && t("accounts.toast.needSignIn", { count: bad }),
+    ch && t("accounts.toast.challenged", { count: ch }),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 export function MainBadge() {
   return (
     <span className="tag flex-none text-[12px] font-semibold text-fg bg-transparent" style={{ boxShadow: "inset 0 0 0 1px var(--edge)" }}>
@@ -16,24 +31,23 @@ export function MainBadge() {
   );
 }
 
-/** Colours offered for accounts and groups (from the design canvas). */
 export const SWATCHES = ["#C6F432", "#7AB0FF", "#5FE0C8", "#FFA05C", "#B49CFF", "#FF8FC7", "#ECEEF1", "#5E6672"];
 
 export const accountName = (a: AccountSummary) => a.alias || a.displayName || a.username;
 
-/** Removing accounts: a confirm, then a second, explicit one when the MAIN is among them. Render
- * `dialogs`. `onRemoved` runs with the ids once they are gone, before the dialogs close. */
 export function useRemoveAccounts(accounts: AccountSummary[], onRemoved?: (ids: number[]) => void) {
   const qc = useQueryClient();
   const [ids, setIds] = useState<number[]>([]);
   const [step, setStep] = useState<"ask" | "main" | null>(null);
+  const forget = (gone: number[]) => {
+    setAccounts(qc, (list) => list.filter((a) => !gone.includes(a.id)));
+    for (const id of gone) qc.removeQueries({ queryKey: qk.info(id) });
+  };
   const remove = useMutation({
     mutationFn: (ids: number[]) => api.accountsRemove(ids),
     onSuccess: (_, ids) => {
       onRemoved?.(ids);
-      setAccounts(qc, (list) => list.filter((a) => !ids.includes(a.id)));
-      // Ids can be reused by the next account added: drop what belonged to these.
-      for (const id of ids) qc.removeQueries({ queryKey: qk.info(id) });
+      forget(ids);
       setStep(null);
       toast(t("accounts.toast.removed", { count: ids.length }));
     },
@@ -45,7 +59,6 @@ export function useRemoveAccounts(accounts: AccountSummary[], onRemoved?: (ids: 
       <ConfirmDialog
         open={step === "ask"}
         onClose={() => setStep(null)}
-        // The MAIN goes only after a second, explicit confirm.
         onConfirm={() => (main ? setStep("main") : remove.mutate(ids))}
         busy={remove.isPending}
         title={t("accounts.removeTitle", { count: ids.length })}
@@ -71,27 +84,29 @@ export function useRemoveAccounts(accounts: AccountSummary[], onRemoved?: (ids: 
     </>
   );
   const ask = (next: number[]) => {
-    setIds(next);
-    setStep("ask");
+    if (accounts.some((a) => a.main && next.includes(a.id))) {
+      setIds(next);
+      setStep("ask");
+      return;
+    }
+    onRemoved?.(next);
+    removeLater("accounts", next, t("accounts.toast.removed", { count: next.length }), () => api.accountsRemove(next).then(() => forget(next)));
   };
   return { ask, dialogs, open: step !== null };
 }
 
-export function initials(a: AccountSummary) {
+function initials(a: AccountSummary) {
   return accountName(a).replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase() || "?";
 }
 
-/** Accounts without a colour get a stable one from their user id. */
 export const avatarColor = (a: AccountSummary) => a.color ?? SWATCHES[Math.abs(a.userId) % 6];
 
-/** Dark ink on light colours, white on dark ones (custom #rrggbb can be anything). */
 function inkOn(hex: string) {
   const n = parseInt(hex.slice(1), 16);
   const lum = 0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255);
   return lum > 110 ? "#0A0B0D" : "#FFFFFF";
 }
 
-/** The Roblox headshot over the account colour; the initials show until it loads, or if it fails. */
 export function Avatar({ account, size, url }: { account: AccountSummary; size: number; url?: string | null }) {
   const src = useHeadshot(account.id) ?? url ?? null;
   const [loaded, setLoaded] = useState<string | null>(null);
@@ -103,7 +118,7 @@ export function Avatar({ account, size, url }: { account: AccountSummary; size: 
     <span
       aria-hidden="true"
       className="relative flex-none grid place-content-center font-bold overflow-hidden rounded-full"
-      // The colour backs the initials only: a headshot has a transparent background of its own.
+      // Roblox headshots have a transparent background of their own.
       style={{ width: size, height: size, background: done ? "transparent" : bg, color: inkOn(bg), fontSize: Math.round(size * 0.36) }}
     >
       <span className={done ? "opacity-0" : undefined}>{initials(account)}</span>
@@ -112,6 +127,7 @@ export function Avatar({ account, size, url }: { account: AccountSummary; size: 
           key={src}
           src={src}
           alt=""
+          data-private=""
           loading="lazy"
           decoding="async"
           className={`absolute inset-0 w-full h-full object-cover ${done ? "opacity-100" : "opacity-0"}`}
@@ -123,8 +139,6 @@ export function Avatar({ account, size, url }: { account: AccountSummary; size: 
   );
 }
 
-/** Status is told apart by shape and word, never by colour alone. Status hues only: a user's
- * accent must not repaint "valid" or "in game". */
 type Look = { label: Key; tone: Tone; shape: Shape; text: string };
 
 const LOOK: Record<AccountStatus, Look> = {
@@ -152,8 +166,22 @@ function Mark({ look, label, detail, pulse }: { look: Look; label: string; detai
   );
 }
 
-/** Swaps in what it shows when `k` changes after the first render (a check's result arriving),
- * not on mount: a long list doesn't play it for every row. */
+export function StandingTag({ account: a }: { account: AccountSummary }) {
+  if (a.standing !== "banned" && a.standing !== "warned") return null;
+  const banned = a.standing === "banned";
+  const label = !banned
+    ? t("accounts.standing.warned")
+    : a.standingUntil
+      ? t("accounts.standing.bannedUntil", { date: fmtDate(a.standingUntil, { dateStyle: "medium" }) })
+      : t("accounts.standing.banned");
+  return (
+    <span className="tag flex-none" style={{ color: "var(--attention)" }} title={t(banned ? "accounts.standing.bannedHint" : "accounts.standing.warnedHint")}>
+      <span aria-hidden="true" className="status-mark" data-shape={banned ? "diamond" : "triangle"} />
+      {label}
+    </span>
+  );
+}
+
 function Swapped({ k, children }: { k: string; children: ReactNode }) {
   const [seen, setSeen] = useState({ k, moved: false });
   if (seen.k !== k) setSeen({ k, moved: true });
@@ -164,7 +192,6 @@ function Swapped({ k, children }: { k: string; children: ReactNode }) {
   );
 }
 
-/** "In game · Sky Islands" where Roblox names the game. */
 export function PresenceStatus({ presence: p }: { presence: Presence }) {
   const label = p.kind === "inGame" && p.lastLocation ? t("accounts.presence.inGameAt", { place: p.lastLocation }) : t(PRESENCE[p.kind].label);
   return <Mark look={PRESENCE[p.kind]} label={label} />;
@@ -172,8 +199,6 @@ export function PresenceStatus({ presence: p }: { presence: Presence }) {
 
 const CHECKING: Look = { label: "accounts.status.checking", tone: "neutral", shape: "ring", text: "var(--fg-3)" };
 
-/** Cookie status; a valid account shows its presence instead once that is known. `swap`: a change
- * pops in; only where few show at once (a check of 300 rows would pop 300). */
 export function Status({ status, presence, checking, detail, swap }: {
   status: AccountStatus;
   presence?: Presence;
@@ -183,7 +208,6 @@ export function Status({ status, presence, checking, detail, swap }: {
 }) {
   const p = status === "valid" && presence && presence.kind !== "unknown" ? presence : null;
   const mark = checking ? (
-    // Long lists (swap false) get a still ring: hundreds of endless pulses cost every frame.
     <Mark look={CHECKING} label={t(CHECKING.label)} pulse={swap !== false} />
   ) : p ? (
     <PresenceStatus presence={p} />
@@ -204,7 +228,6 @@ export function ago(ms: number | null, now = Date.now()) {
 
 export const formatDate = (ms: number) => fmtDate(ms, { day: "numeric", month: "short", year: "numeric" });
 
-/** "7 y 7 m" since an ISO date; null when the date doesn't parse. */
 export function accountAge(created: string, now = new Date()) {
   const c = new Date(created);
   if (Number.isNaN(c.getTime())) return null;

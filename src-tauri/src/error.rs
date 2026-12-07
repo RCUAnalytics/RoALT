@@ -1,8 +1,6 @@
 use serde::{Serialize, Serializer};
 use ts_rs::TS;
 
-/// Every error the UI can see. Messages are user-facing and must never contain a cookie,
-/// ticket, link code or anything else from the vault.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("The vault is locked.")]
@@ -27,11 +25,8 @@ pub enum AppError {
     Cancelled,
     #[error("{0}")]
     Invalid(String),
-    /// Refused for now, for a reason that may pass by itself (`temporary`); to the UI, `Invalid`.
     #[error("{0}")]
     Wait(String),
-    /// This one account is busy (its client runs, or another launch has it): temporary like
-    /// `Wait`, but about that account only, so a batch goes on with the others.
     #[error("{0}")]
     Busy(String),
     #[error("Storage error: {0}")]
@@ -62,8 +57,6 @@ impl AppError {
         }
     }
 
-    /// May pass by itself (the network, Roblox, a locked vault), so the same thing is worth trying
-    /// again later. A bad cookie or a refused target (Roblox's 4xx) stays until someone acts.
     pub fn temporary(&self) -> bool {
         match self {
             Self::Locked | Self::RateLimited(_) | Self::Network(_) | Self::Wait(_) | Self::Busy(_) => true,
@@ -72,18 +65,14 @@ impl AppError {
         }
     }
 
-    /// Roblox answered 403, and not with a human check (`Challenge`) or for a CSRF token, which
-    /// the API client handles itself.
     pub fn is_forbidden(&self) -> bool {
         matches!(self, Self::Roblox(why) if why == "HTTP 403")
     }
 
-    /// One a VPN often causes: Roblox refusing, checking or limiting its address, or unreachable.
     fn vpn_may_cause(&self) -> bool {
         matches!(self, Self::Challenge | Self::RateLimited(_) | Self::Network(_)) || self.is_forbidden()
     }
 
-    /// Logs this error (English, secret-free like every message) at a level fit for its kind.
     pub fn log(&self) {
         let level = match self {
             Self::Cancelled | Self::Invalid(_) | Self::Wait(_) | Self::Busy(_) | Self::Locked | Self::WrongPassword | Self::NotFound => log::Level::Debug,
@@ -93,7 +82,6 @@ impl AppError {
         log::log!(level, "{} error: {self}", self.kind());
     }
 
-    /// The message in the current language (Display stays English, for logs).
     pub fn message(&self) -> String {
         match self {
             Self::Locked => tr!("The vault is locked."),
@@ -115,17 +103,14 @@ impl AppError {
     }
 }
 
-/// What a rejected `invoke` carries to the UI.
 #[derive(Serialize, TS)]
 #[ts(export)]
 pub struct ErrorPayload {
     pub kind: String,
     pub message: String,
-    /// Optional sub-kind for friendly UI messages (e.g. `"forbidden"` for a Roblox HTTP 403).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub code: Option<String>,
-    /// What may help, in the current language (a VPN is on and this is an error one causes).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub hint: Option<String>,
@@ -133,7 +118,6 @@ pub struct ErrorPayload {
 
 impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        // Only IPC serializes an AppError: every command error the UI gets is logged here once.
         self.log();
         ErrorPayload {
             kind: self.kind().into(),

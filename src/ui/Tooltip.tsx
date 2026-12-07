@@ -1,10 +1,6 @@
 import { useEffect, useRef, type CSSProperties } from "react";
 import { prefersReducedMotion } from "./motion";
 
-/** The app's one tooltip, for anything with `data-tip` (icon buttons above all): after a short
- * delay on hover, at once on keyboard focus and while moving between triggers. `data-tip-kbd` adds a
- * shortcut, `data-tip-side="top"` puts it above. It is passive: names come from aria-label, and it
- * never counts as an open overlay (shortcuts keep working). */
 export function TooltipHost() {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -14,8 +10,7 @@ export function TooltipHost() {
     const kbd = tip.querySelector<HTMLElement>("[data-kbd]")!;
     let timer = 0;
     let current: HTMLElement | null = null;
-    // The trigger wearing our anchor name (a popover's trigger keeps its own). Kept past hide(): the
-    // fade-out still needs the anchor, else the tip jumps to the window's corner. The next show() takes it.
+    // Kept past hide(): the fade-out still needs the anchor, else the tip jumps to the window's corner.
     let lentTo: HTMLElement | null = null;
     let warmUntil = 0;
     const open = () => tip.matches(":popover-open");
@@ -43,7 +38,6 @@ export function TooltipHost() {
       if (!open()) tip.showPopover();
       flow();
     };
-    // Moving from trigger to trigger, the tip flows from where it was instead of blinking there.
     let lastRect: DOMRect | null = null;
     let lastAt = 0;
     const flow = () => {

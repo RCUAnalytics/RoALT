@@ -1,4 +1,3 @@
-/* The first-run setup (a dialog of steps) and its tour's bubble. */
 @layer views {
   .onb-body {
     display: flex;
@@ -46,7 +45,6 @@
     font-size: 13px;
     color: var(--fg-2);
   }
-  /* The picked colour: a ring (Settings draws its own, moving one). */
   .onb-field .swatch[aria-pressed="true"] {
     box-shadow:
       0 0 0 2px var(--float),
@@ -100,7 +98,6 @@
     background: var(--accent);
   }
 
-  /* The tour's bubble, under the island tile that lends it `--tour`. */
   .menu.onb-tour {
     position-anchor: --tour;
     position-area: block-end;

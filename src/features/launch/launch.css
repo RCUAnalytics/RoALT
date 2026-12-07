@@ -1,13 +1,10 @@
 @layer views {
-  /* Play: Who | Where + Ready. Two columns while the composer has room (data-wide, from its own width);
-     each column hugs its content up to the height there is and scrolls inside, the Play button staying
-     at the foot of its column. Stacked, the page scrolls and the button sticks to the bottom. */
   .play {
     display: flex;
     flex-direction: column;
     gap: 16px;
     max-width: 1440px;
-    /* The page's bottom room, here and not on <main>: a sticky bar stops short of its padding. */
+    /* Here, not on <main>: a sticky bar stops short of its container's padding. */
     padding-bottom: 24px;
   }
   .play[data-wide] {
@@ -22,7 +19,6 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    /* A big window's extra width goes to more tile columns. */
     grid-template-columns: minmax(0, 1fr) minmax(0, min(56%, 640px));
     align-items: start;
     gap: 20px;
@@ -58,16 +54,12 @@
     min-height: 0;
     overflow-y: auto;
     scrollbar-width: thin;
-    /* While more is below, the bottom edge fades (a scroll timeline: nothing when it all fits). */
     mask: linear-gradient(#000 calc(100% - 32px), transparent) 0 0 / 100% calc(100% + 32px) no-repeat; /* taste-skill-ignore: an alpha mask, not a fill */
     animation: play-more-below linear both;
     animation-timeline: scroll(self);
-    /* Only the last 32px moves the fade, so the mask is not repainted on every scroll frame. After
-       the shorthand, which resets it. */
+    /* After the `animation` shorthand, which resets it. */
     animation-range: calc(100% - 32px) 100%;
   }
-  /* A short window: Where and its Play button would leave the fields a sliver, so the whole column
-     scrolls instead. */
   @media (height < 680px) {
     .play[data-wide] .play-col:has(> .play-scroll) {
       overflow-y: auto;
@@ -110,17 +102,14 @@
     position: sticky;
     bottom: 0;
     z-index: 2;
-    /* Off the panel's own hairline, which it would cover; the panel rounds its corners. */
     margin: 0 1px 1px;
     padding-top: 14px;
     border-top: 1px solid var(--line);
     background: var(--surface-1);
   }
-  /* Stacked, the tiles scroll inside a box that leaves the page some of the window. */
   .play:not([data-wide]) .play-picker {
     max-height: min(560px, 70vh);
   }
-  /* Stacked, a picked Who reads as one line until it is opened again. */
   .play-who-sum {
     display: flex;
     align-items: center;
@@ -152,7 +141,6 @@
     outline-color: var(--surface-3);
   }
 
-  /* The options: one line each, this launch's apart from every launch's. */
   .play-options .disclosure-body {
     max-width: none;
     padding-top: 6px;
@@ -198,8 +186,6 @@
     text-wrap: pretty;
   }
 
-  /* LaunchButton: the primary launch control, and the pill it becomes on its way into the island (the
-     island's own material, so it reads as part of it before it gets there). */
   .launch-slot {
     display: inline-flex;
     flex-direction: column;
@@ -278,10 +264,8 @@
     text-wrap: pretty;
   }
 
-  /* LaunchProgress: four pips per account; each fills as its step finishes, the live one half. */
   .launch-row-grid {
     display: grid;
-    /* Room for each step's name over its pip, in the longer languages too. */
     grid-template-columns: minmax(0, 1fr) 184px;
     column-gap: 16px;
   }
@@ -341,7 +325,6 @@
     rotate: 180deg;
   }
 
-  /* AccountPicker. Ticks pop in; Select all sends them in as a short cascade (--i, capped). */
   .launch-tile .tick svg {
     opacity: 0;
     scale: 0.5;
@@ -373,11 +356,16 @@
   .launch-option {
     cursor: pointer;
   }
+  .launch-suggest {
+    padding: 4px;
+    border-radius: var(--r-lg);
+    background: var(--float);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
   .launch-option[data-active] {
     background: var(--press);
   }
 
-  /* TargetField: the parse's mark (a circle, a square or a diamond; a pulsing dot while it reads). */
   .launch-mark {
     position: relative;
     display: inline-grid;
@@ -397,8 +385,6 @@
     animation: pulse 1.1s ease-in-out infinite;
   }
 
-  /* Favourites: pills that fill the target. One is dragged (or moved with Alt and the arrows) by all
-     of it; its ⋯ opens its menu. */
   .launch-favs {
     display: flex;
     flex-wrap: wrap;
@@ -435,7 +421,6 @@
     color: var(--fg-3);
   }
 
-  /* Join someone's people. */
   .launch-person {
     display: flex;
     align-items: center;

@@ -1,7 +1,3 @@
-//! SQLite storage. One connection behind a mutex; every query is short. A database file is
-//! encrypted whole (`cipher`).
-// ponytail: queries run on the calling (tokio) thread; move to spawn_blocking if any grows slow.
-
 mod cipher;
 
 use std::path::{Path, PathBuf};
@@ -13,10 +9,9 @@ use rusqlite_migration::{M, Migrations};
 
 use crate::commands::now_ms;
 use crate::error::{AppError, Result};
-use crate::model::{AccountPatch, AccountStatus, AccountSummary, Crash, CrashKind, Group, GroupDefaults, GroupInput, PlayedServer, PlaytimeDay, PlaytimeRow, RemoteRole, ServerVisit, Settings, VaultMode};
+use crate::model::{AccountPatch, AccountStatus, AccountSummary, ActivityEvent, ActivityKind, Crash, CrashKind, Group, GroupDefaults, GroupInput, PlayedServer, PlaytimeDay, PlaytimeRow, RemoteRole, SecurityEvent, SecurityEventKind, ServerVisit, Settings, Standing, VaultMode};
 use crate::vault::{Kdf, RecoveryRecord, VaultRecord};
 
-/// What `upsert_account` writes. `cookie` is the encrypted blob.
 pub struct NewAccount<'a> {
     pub user_id: i64,
     pub username: &'a str,
@@ -26,7 +21,6 @@ pub struct NewAccount<'a> {
     pub checked_at: Option<i64>,
 }
 
-/// User-editable details, set wholesale by a backup import.
 pub struct AccountMeta {
     pub alias: String,
     pub notes: String,
@@ -36,26 +30,19 @@ pub struct AccountMeta {
 
 pub struct Db {
     conn: Mutex<Connection>,
-    /// Held across a read, change and save of the settings (`settings_change`), so two changes
-    /// at once don't drop one.
     settings_change: Mutex<()>,
-    /// The database file (its key is `cipher::read_key(file)`); None in memory.
     file: Option<PathBuf>,
 }
 
-/// The key file beside a database: `roalt.db` → `roalt.db.key`.
 pub fn key_path(db: &Path) -> PathBuf {
     cipher::beside(db, ".key")
 }
 
-/// A pending device's first session (`Db::remote_device_touch_seen`): the device rows it replaced
-/// and deleted.
 #[derive(Debug, PartialEq)]
 pub struct FirstSession {
     pub replaced: Vec<String>,
 }
 
-/// One paired browser/device row from `remote_devices` (stored inside the SQLCipher DB).
 #[derive(Clone, Debug)]
 pub struct RemoteDeviceRow {
     pub id: String,
@@ -67,7 +54,6 @@ pub struct RemoteDeviceRow {
     pub last_seen_at: Option<i64>,
 }
 
-/// A `favourites` row; `target` is the encrypted `LaunchTarget` JSON (link codes are bearer secrets).
 pub struct FavouriteRow {
     pub id: i64,
     pub name: String,
@@ -78,19 +64,18 @@ pub struct FavouriteRow {
     pub options: crate::model::FavouriteOptions,
 }
 
-/// Set once `Db::public_guard_off_once` has run.
 const PUBLIC_GUARD_OFF_ONCE: &str = "public_guard_default_v2";
-/// Set once `Db::background_cover_once` has run.
 const BACKGROUND_COVER_ONCE: &str = "background_cover_v2";
 const MAX_ALIAS: usize = 64;
 const MAX_NOTES: usize = 2000;
 const MAX_GROUP_NAME: usize = 40;
 const MAX_CRASHES: i64 = 200;
 const MAX_SERVERS: i64 = 50;
-/// Days of `playtime_days` kept.
 const PLAYTIME_DAYS: i64 = 90;
+const ACTIVITY_MS: i64 = 14 * 24 * 3_600_000;
+const MAX_ACTIVITY_ROWS: i64 = 5000;
+const MAX_SECURITY_EVENTS: i64 = 500;
 
-/// What `add_crash` writes: one client that ended badly. `log_path` never reaches the UI.
 pub struct NewCrash<'a> {
     pub instance_id: &'a str,
     pub account_id: i64,
@@ -102,19 +87,27 @@ pub struct NewCrash<'a> {
     pub log_path: Option<&'a str>,
 }
 
+pub struct NewEvent<'a> {
+    pub at: i64,
+    pub account_id: Option<i64>,
+    pub instance_id: Option<&'a str>,
+    pub kind: ActivityKind,
+    pub detail: Option<&'a str>,
+}
+
 const ACCOUNT_SELECT: &str = "SELECT a.id, a.user_id, a.username, a.display_name, a.alias, a.notes, a.color, \
      a.favourite, a.sort_order, \
      (SELECT group_concat(ag.group_id ORDER BY g.sort_order, g.id) \
         FROM account_groups ag JOIN groups g ON g.id = ag.group_id WHERE ag.account_id = a.id), \
      a.status, a.status_checked_at, a.created_at, a.allow_disconnect, a.launch_args, a.discord_muted, a.fps_cap, a.full_quality, a.is_main, \
-     a.custom_flags, a.client_limits, a.profile \
+     a.custom_flags, a.client_limits, a.profile, a.refreshed_at, a.standing, a.standing_until, a.rejoin_same_server \
      FROM accounts a";
 
 const GROUP_SELECT: &str = "SELECT id, name, color, sort_order, defaults FROM groups";
 
+pub type AccountCacheRow = (i64, i64, Option<(String, i64)>);
+
 impl Db {
-    /// Opens (creating if needed) and migrates. Encrypted (`cipher`: a new database gets a new
-    /// key, a plain one from before is encrypted first), WAL, foreign keys on.
     pub fn open(path: &Path) -> Result<Db> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -140,12 +133,18 @@ impl Db {
 
     fn init(mut conn: Connection, file: Option<PathBuf>) -> Result<Db> {
         conn.busy_timeout(Duration::from_secs(5))?;
-        // secure_delete: freed pages (removed cookies, old key wraps) are zeroed, not left behind.
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
+        if let Some(file) = &file {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if (1..STEPS.len() as i64).contains(&version)
+                && let Err(e) = snapshot(&conn, file, version)
+            {
+                log::error!("no snapshot before migrating the database from version {version}: {e}");
+            }
+        }
         migrations().to_latest(&mut conn).map_err(|e| {
             log::error!("database migration failed: {e}");
             match e {
-                // An older RoALT installed over a newer one's data: say so, the data is fine.
                 rusqlite_migration::Error::MigrationDefinition(rusqlite_migration::MigrationDefinitionError::DatabaseTooFarAhead) => {
                     AppError::Invalid(tr!("This data was saved by a newer RoALT. Install the newest RoALT to open it. Nothing was changed."))
                 }
@@ -158,9 +157,6 @@ impl Db {
         Ok(db)
     }
 
-    /// The public-network guard is off by default now. A stored "guard on" can't be told apart
-    /// from the old default nobody chose, so it goes off once for everyone; choices made after
-    /// that stay. Corrupt settings are left for `settings` to report.
     fn public_guard_off_once(&self) -> Result<()> {
         if self.setting_value(PUBLIC_GUARD_OFF_ONCE)?.is_some() {
             return Ok(());
@@ -174,8 +170,6 @@ impl Db {
         self.set_setting_value(PUBLIC_GUARD_OFF_ONCE, Some("1"))
     }
 
-    /// The theme used to cover a background image by 70 to 90 %, which hid most pictures. A stored
-    /// value over today's default goes down to it once; choices made after that stay.
     fn background_cover_once(&self) -> Result<()> {
         if self.setting_value(BACKGROUND_COVER_ONCE)?.is_some() {
             return Ok(());
@@ -190,26 +184,13 @@ impl Db {
         self.set_setting_value(BACKGROUND_COVER_ONCE, Some("1"))
     }
 
-    /// A consistent copy of the open database, written to `path` (compacted: no freed pages
-    /// come along) and encrypted with the same key, which goes beside it (`key_path`); then
-    /// `then` with the database still locked, so nothing is written to it after the copy
-    /// meanwhile. Fails when `path` exists.
     pub fn copy_to<T>(&self, path: &Path, then: impl FnOnce() -> Result<T>) -> Result<T> {
         if path.exists() {
             return Err(AppError::Invalid(tr!("That folder already has a RoALT database.")));
         }
         let conn = self.conn();
         match &self.file {
-            Some(file) => {
-                let key = cipher::read_key(file)?;
-                // Under its final name only when whole: a kill here must not leave a folder
-                // that looks as if it already had a database.
-                let partial = path.with_extension("db.partial");
-                let _ = std::fs::remove_file(&partial);
-                cipher::export(&conn, &partial, &key)?;
-                cipher::write_key(&key_path(path), &key)?;
-                std::fs::rename(&partial, path)?;
-            }
+            Some(file) => export_to(&conn, file, path)?,
             None => {
                 let path = path.to_str().ok_or_else(|| AppError::Invalid(tr!("That folder's name can't be used.")))?;
                 conn.execute("VACUUM INTO ?1", [path])?;
@@ -223,7 +204,6 @@ impl Db {
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| {
             log::warn!("database lock was poisoned by an earlier panic; recovering");
-            // Cleared so this is logged once, not on every query.
             self.conn.clear_poison();
             e.into_inner()
         })
@@ -256,7 +236,6 @@ impl Db {
         self.save_vault(rec, None)
     }
 
-    /// Both or neither: a recovery is only done, and its old code void, with the new password.
     pub fn save_vault_and_recovery(&self, rec: &VaultRecord, recovery: &RecoveryRecord) -> Result<()> {
         self.save_vault(rec, Some(recovery))
     }
@@ -273,7 +252,6 @@ impl Db {
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
             params![mode, rec.wrapped_key, kdf.map(|k| &k.salt), kdf.map(|k| k.m_kib), kdf.map(|k| k.t), kdf.map(|k| k.p)],
         )?;
-        // A recovery code belongs to the master password: it goes when that does.
         if rec.mode == VaultMode::Dpapi {
             tx.execute("DELETE FROM vault_recovery", [])?;
         }
@@ -295,28 +273,32 @@ impl Db {
         Ok(rec)
     }
 
-    /// Replaces the record, which revokes the old code.
     pub fn save_recovery_record(&self, recovery: &RecoveryRecord) -> Result<()> {
         let c = self.conn();
         write_recovery(&c, recovery)?;
         flush_old_wraps(&c)
     }
 
-    /// Ordered by `sort_order`, then `id`.
     pub fn accounts(&self) -> Result<Vec<AccountSummary>> {
         let c = self.conn();
-        // The MAIN account first, everywhere accounts are listed.
         let mut st = c.prepare(&format!("{ACCOUNT_SELECT} ORDER BY a.is_main DESC, a.sort_order, a.id"))?;
         Ok(st.query_map([], account_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// `NotFound` if missing.
+    pub fn account_count(&self) -> Result<u32> {
+        Ok(self.conn().query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))?)
+    }
+
+    pub fn account_ids(&self) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id FROM accounts ORDER BY is_main DESC, sort_order, id")?;
+        Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn account(&self, id: i64) -> Result<AccountSummary> {
         Ok(self.conn().query_row(&format!("{ACCOUNT_SELECT} WHERE a.id = ?1"), [id], account_row)?)
     }
 
-    /// The accounts that are Full quality, by their own mark or their groups' (read every poll: only
-    /// their ids, and the groups' members only while a group sets it).
     pub fn full_quality_accounts(&self) -> Result<Vec<i64>> {
         let groups = self.groups()?;
         let c = self.conn();
@@ -332,7 +314,6 @@ impl Db {
                 if ids.contains(&account) {
                     continue;
                 }
-                // The first of its groups, in their order, that says anything.
                 let says = groups.iter().filter(|g| pairs.contains(&(account, g.id))).find_map(|g| g.defaults.full_quality);
                 if says == Some(true) {
                     ids.push(account);
@@ -347,11 +328,7 @@ impl Db {
         Ok(self.conn().query_row(sql, [user_id], |r| r.get(0)).optional()?)
     }
 
-    /// Inserts, or updates username / display name / cookie / status of the row with this
-    /// `user_id` (keeping alias, notes, colour, favourite, groups, order). New rows go last.
-    /// Returns the account id.
     pub fn upsert_account(&self, a: &NewAccount) -> Result<i64> {
-        // One statement, so atomic without an explicit transaction.
         let sql = "INSERT INTO accounts \
              (id, user_id, username, display_name, cookie, status, status_checked_at, sort_order, created_at, updated_at) \
              VALUES (MAX((SELECT COALESCE(MAX(id), 0) FROM accounts), \
@@ -365,30 +342,48 @@ impl Db {
         Ok(self.conn().query_row(sql, p, |r| r.get(0))?)
     }
 
-    /// What the account's next client starts with (`ClientPrefs`), kept as given; None: nothing of
-    /// its own (then its groups', or the defaults). `commands::remember_client` decides which.
     pub fn set_client_limits(&self, id: i64, prefs: Option<&crate::model::ClientPrefs>) -> Result<()> {
         let json = prefs.map(serde_json::to_string).transpose().map_err(|e| AppError::Internal(e.to_string()))?;
         found(self.conn().execute("UPDATE accounts SET client_limits = ?2 WHERE id = ?1", params![id, json])?)
     }
 
-    /// Each account's own performance profile, by account id; the accounts without one are absent.
     pub fn account_profiles(&self) -> Result<std::collections::HashMap<i64, crate::performance::Profile>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT id, profile FROM accounts WHERE profile IS NOT NULL")?;
         let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        // An unreadable one counts as none, as `account_row` reads it.
         Ok(rows.into_iter().filter_map(|(id, j)| Some((id, serde_json::from_str(&j).ok()?))).collect())
+    }
+
+    pub fn game_rules(&self) -> Result<std::collections::HashMap<i64, crate::model::GameRule>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT universe_id, name, profile FROM game_rules")?;
+        let rows: Vec<(i64, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(universe_id, name, j)| Some((universe_id, crate::model::GameRule { universe_id, name, profile: serde_json::from_str(&j).ok()? })))
+            .collect())
+    }
+
+    pub fn game_rule_for(&self, i: &crate::model::Instance) -> Option<crate::performance::Profile> {
+        self.game_rules().ok()?.remove(&i.universe_id?).map(|r| r.profile)
+    }
+
+    pub fn set_game_rule(&self, universe_id: i64, name: &str, profile: &crate::performance::Profile) -> Result<()> {
+        let json = serde_json::to_string(profile).map_err(|e| AppError::Internal(e.to_string()))?;
+        let sql = "INSERT OR REPLACE INTO game_rules (universe_id, name, profile, created_at) VALUES (?1, ?2, ?3, ?4)";
+        self.conn().execute(sql, params![universe_id, name, json, now_ms()])?;
+        Ok(())
+    }
+
+    pub fn remove_game_rule(&self, universe_id: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM game_rules WHERE universe_id = ?1", [universe_id])?;
+        Ok(())
     }
 
     pub fn set_meta(&self, id: i64, meta: &AccountMeta) -> Result<()> {
         write_meta(&self.conn(), id, meta)
     }
 
-    /// Applies a UI patch. `color` must be `#rrggbb` or `""` (clear); alias ≤ 64 chars,
-    /// notes ≤ 2000 chars; `group_ids` must exist and replace the current set; `launch_args`
-    /// blank clears the override, `fps_cap` 0 likewise (the caller validates the rest).
-    /// Bad input → `AppError::Invalid`, unknown id → `NotFound`.
     pub fn update_account(&self, id: i64, patch: &AccountPatch) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -415,6 +410,9 @@ impl Db {
         if let Some(v) = patch.allow_disconnect {
             tx.execute("UPDATE accounts SET allow_disconnect = ?2 WHERE id = ?1", params![id, v])?;
         }
+        if let Some(v) = patch.rejoin_same_server {
+            tx.execute("UPDATE accounts SET rejoin_same_server = ?2 WHERE id = ?1", params![id, v])?;
+        }
         if let Some(v) = &patch.launch_args {
             let v = Some(v.trim()).filter(|v| !v.is_empty());
             tx.execute("UPDATE accounts SET launch_args = ?2 WHERE id = ?1", params![id, v])?;
@@ -440,7 +438,6 @@ impl Db {
             tx.execute("UPDATE accounts SET profile = ?2 WHERE id = ?1", params![id, json])?;
         }
         if let Some(v) = patch.main {
-            // One MAIN: marking this one unmarks any other.
             if v {
                 tx.execute("UPDATE accounts SET is_main = 0 WHERE id <> ?1 AND is_main = 1", [id])?;
             }
@@ -450,13 +447,11 @@ impl Db {
         Ok(())
     }
 
-    /// `(user_id, encrypted cookie)`.
     pub fn account_cookie(&self, id: i64) -> Result<(i64, Vec<u8>)> {
         let sql = "SELECT user_id, cookie FROM accounts WHERE id = ?1";
         Ok(self.conn().query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
-    /// `(account_id, user_id, encrypted cookie)` for every stored account (used for key rotation).
     pub fn all_account_cookies(&self) -> Result<Vec<(i64, i64, Vec<u8>)>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT id, user_id, cookie FROM accounts")?;
@@ -464,15 +459,12 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Atomically commits a vault key rotation: updates the vault record, deletes any stale
-    /// recovery record (bound to the old key), and rewrites every encrypted cookie, favourite,
-    /// and Discord webhook in one transaction, then flushes old pages.
     pub fn commit_key_rotation(
         &self,
         rec: &VaultRecord,
         cookies: &[(i64, Vec<u8>)],
         favourites: &[(i64, Vec<u8>)],
-        webhook_hex: Option<&str>,
+        values: &[(&str, Option<String>)],
     ) -> Result<()> {
         let (mode, kdf) = match rec.mode {
             VaultMode::Dpapi => ("dpapi", None),
@@ -493,8 +485,10 @@ impl Db {
         for (id, blob) in favourites {
             tx.execute("UPDATE favourites SET target = ?2 WHERE id = ?1", params![id, blob])?;
         }
-        if let Some(hex) = webhook_hex {
-            tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('discord_webhook', ?1)", [hex])?;
+        for (key, value) in values {
+            if let Some(value) = value {
+                tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![key, value])?;
+            }
         }
         tx.commit()?;
         flush_old_wraps(&c)
@@ -505,7 +499,15 @@ impl Db {
         found(self.conn().execute(sql, params![id, blob, now_ms()])?)
     }
 
-    /// Also refreshes username / display name when given.
+    pub fn set_refreshed(&self, id: i64, at: i64) -> Result<()> {
+        found(self.conn().execute("UPDATE accounts SET refreshed_at = ?2 WHERE id = ?1", params![id, at])?)
+    }
+
+    pub fn set_standing(&self, id: i64, standing: Standing, until: Option<i64>) -> Result<()> {
+        let sql = "UPDATE accounts SET standing = ?2, standing_until = ?3 WHERE id = ?1";
+        found(self.conn().execute(sql, params![id, standing.as_str(), until])?)
+    }
+
     pub fn set_status(
         &self,
         id: i64,
@@ -519,8 +521,6 @@ impl Db {
         found(self.conn().execute(sql, params![id, status.as_str(), checked_at, username, display_name, now_ms()])?)
     }
 
-    /// `ids` get sort_order 0..n in that order; accounts not listed keep their relative
-    /// order after them. One transaction.
     pub fn reorder_accounts(&self, ids: &[i64]) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -528,7 +528,6 @@ impl Db {
             .prepare("SELECT id FROM accounts ORDER BY sort_order, id")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        // ponytail: O(n²) contains checks; fine for hundreds of accounts, use a HashSet past that.
         let mut order: Vec<i64> = Vec::with_capacity(current.len());
         for id in ids.iter().chain(&current) {
             if current.contains(id) && !order.contains(id) {
@@ -546,7 +545,6 @@ impl Db {
         let mut c = self.conn();
         let tx = c.transaction()?;
         for id in ids {
-            // Cached Roblox data (Robux, 2-step, presence, limiteds) goes with the account.
             tx.execute(
                 "DELETE FROM cache WHERE key IN \
                  (SELECT 'info:' || user_id FROM accounts WHERE id = ?1 \
@@ -554,14 +552,14 @@ impl Db {
                   UNION ALL SELECT 'value:' || user_id FROM accounts WHERE id = ?1)",
                 [id],
             )?;
-            // An id is never used again: a late cookie rotation, a running client or a favourite
-            // must not reach whoever is added next.
+            // SQLite reuses a deleted highest id: remember it so an id never returns.
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES ('last_account_id', ?1) ON CONFLICT (key) \
                  DO UPDATE SET value = MAX(CAST(value AS INTEGER), ?1)",
                 [id],
             )?;
             tx.execute("UPDATE favourites SET account_ids = (SELECT json_group_array(value) FROM json_each(account_ids) WHERE value <> ?1)", [id])?;
+            tx.execute("DELETE FROM events WHERE stream = 'activity' AND account_id = ?1", [id])?;
             tx.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         }
         tx.commit()?;
@@ -574,8 +572,6 @@ impl Db {
         Ok(st.query_map([], group_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Name trimmed, 1..=40 chars, unique (case-insensitive) → else `Invalid`.
-    /// Colour `#rrggbb` or none.
     pub fn save_group(&self, g: &GroupInput) -> Result<Group> {
         let c = self.conn();
         let id = write_group(&c, g.id, &g.name, g.color.as_deref())?;
@@ -585,19 +581,15 @@ impl Db {
         Ok(c.query_row(&format!("{GROUP_SELECT} WHERE id = ?1"), [id], group_row)?)
     }
 
-    /// What the group gives its accounts (the caller validates it).
     pub fn set_group_defaults(&self, id: i64, d: &GroupDefaults) -> Result<()> {
         write_group_defaults(&self.conn(), id, d)
     }
 
-    /// The account as its clients are run and told about: what it doesn't set itself comes from its
-    /// groups (`with_group_defaults`). `NotFound` if missing.
     pub fn effective(&self, id: i64) -> Result<AccountSummary> {
         Ok(with_group_defaults(self.account(id)?, &self.groups()?))
     }
 
-    /// Removes the group, also from the favourites that name it: SQLite gives its id to the next
-    /// group made, whose accounts those favourites would then launch.
+    /// SQLite gives a removed group's id to the next group made, so the favourites naming it drop it.
     pub fn remove_group(&self, id: i64) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -618,9 +610,6 @@ impl Db {
         Ok(())
     }
 
-    /// Clears per-account overrides (`fps_cap`, `launch_args`, `client_limits`) on members of
-    /// `group_id` for the fields that the group's own defaults specify, so the group defaults take
-    /// effect immediately. Returns how many accounts were updated.
     pub fn clear_group_overrides(&self, group_id: i64) -> Result<u32> {
         let g = self.groups()?.into_iter().find(|g| g.id == group_id).ok_or(AppError::NotFound)?;
         let d = &g.defaults;
@@ -640,6 +629,9 @@ impl Db {
         if d.allow_disconnect.is_some() {
             sets.push("allow_disconnect = 0");
         }
+        if d.rejoin_same_server.is_some() {
+            sets.push("rejoin_same_server = 0");
+        }
         if d.discord_muted.is_some() {
             sets.push("discord_muted = 0");
         }
@@ -654,7 +646,6 @@ impl Db {
         Ok(n as u32)
     }
 
-    /// Existing group id for this name (case-insensitive), or a new group.
     pub fn group_by_name_or_create(&self, name: &str, color: Option<&str>) -> Result<i64> {
         let c = self.conn();
         let sql = "SELECT id FROM groups WHERE name = ?1";
@@ -664,7 +655,6 @@ impl Db {
         }
     }
 
-    /// Replaces the account's group set.
     pub fn set_account_groups(&self, account_id: i64, group_ids: &[i64]) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -674,11 +664,10 @@ impl Db {
         Ok(())
     }
 
-    /// Defaults when nothing is stored yet (key `settings`, JSON).
     pub fn settings(&self) -> Result<Settings> {
         let sql = "SELECT value FROM settings WHERE key = 'settings'";
         let json: Option<String> = self.conn().query_row(sql, [], |r| r.get(0)).optional()?;
-        // The JSON may hold secrets (webhook URLs): only where it broke is logged.
+        // A serde error can quote the JSON, which may hold secrets.
         Ok(json
             .and_then(|j| {
                 serde_json::from_str(&j)
@@ -691,8 +680,6 @@ impl Db {
             .unwrap_or_default())
     }
 
-    /// Taken by whoever reads the settings to save a changed copy, until it is saved. Off the main
-    /// thread, never held while waiting for the main thread (`set_settings_on_main`).
     pub fn settings_change(&self) -> MutexGuard<'_, ()> {
         self.settings_change.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -703,12 +690,10 @@ impl Db {
         Ok(())
     }
 
-    /// A value kept beside the settings under its own key (not `settings`), e.g. a vault blob.
     pub fn setting_value(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
     }
 
-    /// Sets (Some) or removes (None) a value kept beside the settings.
     pub fn set_setting_value(&self, key: &str, value: Option<&str>) -> Result<()> {
         match value {
             Some(v) => self.conn().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![key, v])?,
@@ -717,8 +702,18 @@ impl Db {
         Ok(())
     }
 
-    /// Favourites in order:`(id, name, encrypted target, account ids, in tray, sort order)`. The
-    /// table's `last_used_at` column is no longer written or read.
+    pub fn blob(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.conn().query_row("SELECT data FROM blobs WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_blob(&self, key: &str, data: Option<&[u8]>) -> Result<()> {
+        match data {
+            Some(d) => self.conn().execute("INSERT OR REPLACE INTO blobs (key, data) VALUES (?1, ?2)", params![key, d])?,
+            None => self.conn().execute("DELETE FROM blobs WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
     pub fn favourites(&self) -> Result<Vec<FavouriteRow>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT id, name, target, account_ids, in_tray, sort_order, options FROM favourites ORDER BY sort_order, id")?;
@@ -742,13 +737,11 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// How favourite `id` launches (`FavouriteOptions`); the defaults are stored as none.
     pub fn set_favourite_options(&self, id: i64, options: &crate::model::FavouriteOptions) -> Result<()> {
         let json = if *options == Default::default() { None } else { Some(serde_json::to_string(options).map_err(|e| AppError::Internal(e.to_string()))?) };
         found(self.conn().execute("UPDATE favourites SET options = ?2 WHERE id = ?1", params![id, json])?)
     }
 
-    /// Insert (`id: None`, goes last) or update; the name is trimmed, 1..=60 chars.
     pub fn save_favourite(&self, id: Option<i64>, name: &str, target: &[u8], account_ids: &[i64], in_tray: bool) -> Result<i64> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 60 {
@@ -781,7 +774,6 @@ impl Db {
         Ok(())
     }
 
-    /// `ids` get sort_order 0..n; others keep their order after them.
     pub fn reorder_favourites(&self, ids: &[i64]) -> Result<()> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -797,8 +789,6 @@ impl Db {
         Ok(())
     }
 
-    /// Records a server the account's client reached, unless it was already the latest; only its
-    /// newest `MAX_SERVERS` are kept.
     pub fn add_server(&self, account_id: i64, v: &ServerVisit) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -820,14 +810,12 @@ impl Db {
         Ok(())
     }
 
-    /// The servers of `place_id` any account joined since `since` (Unix ms), by job id.
     pub fn servers_since(&self, place_id: i64, since: i64) -> Result<Vec<String>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT DISTINCT job_id FROM server_history WHERE place_id = ?1 AND joined_at >= ?2")?;
         Ok(st.query_map([place_id, since], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The account's servers, newest first.
     pub fn servers(&self, account_id: i64) -> Result<Vec<ServerVisit>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT place_id, job_id, private, joined_at FROM server_history WHERE account_id = ?1 ORDER BY id DESC")?;
@@ -835,7 +823,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The servers all accounts reached, newest first: one row a server, with who was in it.
     pub fn recent_servers(&self) -> Result<Vec<PlayedServer>> {
         let c = self.conn();
         let mut st = c.prepare(
@@ -855,8 +842,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Adds time in a game, as (account id, place id, ms) from `Tracker::take_playtime`, played up
-    /// to `at` (Unix ms). An account removed meanwhile is skipped.
     pub fn add_playtime(&self, rows: &[(i64, i64, i64)], at: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -867,7 +852,6 @@ impl Db {
                  ON CONFLICT (account_id, place_id) DO UPDATE SET ms = ms + excluded.ms, last_played = MAX(last_played, excluded.last_played)",
                 params![account_id, place_id, ms, at],
             )?;
-            // The same time under the local day it ended on (`at`).
             tx.execute(
                 "INSERT INTO playtime_days (account_id, day, ms) \
                  SELECT ?1, CAST(strftime('%Y%m%d', ?3 / 1000, 'unixepoch', 'localtime') AS INTEGER), ?2 \
@@ -884,7 +868,6 @@ impl Db {
         Ok(())
     }
 
-    /// Every account's time in games per local day, the oldest day first.
     pub fn playtime_days(&self) -> Result<Vec<PlaytimeDay>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT account_id, day, ms FROM playtime_days ORDER BY day, account_id")?;
@@ -892,8 +875,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The recorded ends as a CSV's cells, newest first: local time, account, kind, seconds it
-    /// ran, place id, reason, verdict.
     pub fn crash_cells(&self) -> Result<Vec<[String; 7]>> {
         let c = self.conn();
         let mut st = c.prepare(
@@ -905,7 +886,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Playtime by day as a CSV's cells, oldest first: date (YYYY-MM-DD), account, minutes.
     pub fn playtime_day_cells(&self) -> Result<Vec<[String; 3]>> {
         let c = self.conn();
         let mut st = c.prepare(
@@ -916,7 +896,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// What the autopsy made of the newest recorded end of `instance_id`.
     pub fn set_crash_verdict(&self, instance_id: &str, verdict: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE crashes SET verdict = ?2 WHERE id = (SELECT MAX(id) FROM crashes WHERE instance_id = ?1)",
@@ -925,7 +904,6 @@ impl Db {
         Ok(())
     }
 
-    /// Every account's time in each place, the most played first.
     pub fn playtime(&self) -> Result<Vec<PlaytimeRow>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT account_id, place_id, ms, last_played FROM playtime ORDER BY ms DESC")?;
@@ -933,7 +911,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records a client that ended badly; only the newest 200 are kept.
     pub fn add_crash(&self, c: &NewCrash) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -947,7 +924,69 @@ impl Db {
         Ok(())
     }
 
-    /// Newest first.
+    pub fn add_event(&self, e: &NewEvent) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO events (stream, at, account_id, instance_id, kind, detail) VALUES ('activity', ?1, ?2, ?3, ?4, ?5)",
+            params![e.at, e.account_id, e.instance_id, e.kind.as_str(), e.detail],
+        )?;
+        tx.execute("DELETE FROM events WHERE stream = 'activity' AND at < ?1", [e.at - ACTIVITY_MS])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn events(&self, since: i64) -> Result<Vec<ActivityEvent>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, at, account_id, instance_id, kind, detail FROM events \
+             WHERE stream = 'activity' AND at >= ?1 ORDER BY at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![since, MAX_ACTIVITY_ROWS], |r| {
+            let kind: String = r.get(4)?;
+            let Some(kind) = ActivityKind::parse(&kind) else { return Ok(None) };
+            Ok(Some(ActivityEvent { id: r.get(0)?, at: r.get(1)?, account_id: r.get(2)?, instance_id: r.get(3)?, kind, detail: r.get(5)? }))
+        })?;
+        Ok(rows.filter_map(Result::transpose).collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_security_event(&self, kind: SecurityEventKind, account_id: Option<i64>, detail: Option<&str>, at: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO events (stream, at, account_id, kind, detail) VALUES ('security', ?1, ?2, ?3, ?4)",
+            params![at, account_id, kind.as_str(), detail],
+        )?;
+        tx.execute(
+            "DELETE FROM events WHERE stream = 'security' AND id NOT IN (SELECT id FROM events WHERE stream = 'security' ORDER BY id DESC LIMIT ?1)",
+            [MAX_SECURITY_EVENTS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn security_events(&self) -> Result<Vec<SecurityEvent>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, at, account_id, kind, detail FROM events WHERE stream = 'security' ORDER BY id DESC")?;
+        let rows = st.query_map([], |r| {
+            let kind: String = r.get(3)?;
+            let Some(kind) = SecurityEventKind::parse(&kind) else { return Ok(None) };
+            Ok(Some(SecurityEvent { id: r.get(0)?, at: r.get(1)?, account_id: r.get(2)?, kind, detail: r.get(4)? }))
+        })?;
+        Ok(rows.filter_map(Result::transpose).collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn event_cells(&self) -> Result<Vec<[String; 5]>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT COALESCE(strftime('%Y-%m-%d %H:%M:%S', e.at / 1000, 'unixepoch', 'localtime'), ''), COALESCE(a.username, ''), e.kind, \
+             COALESCE(e.instance_id, ''), COALESCE(e.detail, '') \
+             FROM events e LEFT JOIN accounts a ON a.id = e.account_id WHERE e.stream = 'activity' ORDER BY e.at DESC, e.id DESC",
+        )?;
+        let rows = st.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn crashes(&self) -> Result<Vec<Crash>> {
         let c = self.conn();
         let mut st = c.prepare(
@@ -955,6 +994,7 @@ impl Db {
              FROM crashes ORDER BY id DESC",
         )?;
         let rows = st.query_map([], |r| {
+            let reason: Option<String> = r.get(6)?;
             Ok(Crash {
                 id: r.get(0)?,
                 instance_id: r.get(1)?,
@@ -969,22 +1009,21 @@ impl Db {
                 },
                 at: r.get(4)?,
                 uptime_ms: r.get(5)?,
-                reason: r.get(6)?,
                 place_id: r.get(7)?,
                 has_log: r.get(8)?,
                 verdict: r.get(9)?,
+                advice: reason.as_deref().and_then(crate::instances::reasons::advice),
+                reason,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The client log of a recorded crash (`NotFound` when there is none).
     pub fn crash_log(&self, id: i64) -> Result<String> {
         let path: Option<String> = self.conn().query_row("SELECT log_path FROM crashes WHERE id = ?1", [id], |r| r.get(0))?;
         path.ok_or(AppError::NotFound)
     }
 
-    /// A cached API answer no older than `max_age_ms`, with when it was fetched (unix ms).
     pub fn cache_get(&self, key: &str, max_age_ms: i64, now: i64) -> Result<Option<(String, i64)>> {
         Ok(self
             .conn()
@@ -996,6 +1035,24 @@ impl Db {
             .optional()?)
     }
 
+    pub fn accounts_cached(&self, prefix: &str, only: Option<&[i64]>) -> Result<Vec<AccountCacheRow>> {
+        let only = only.map(serde_json::to_string).transpose().map_err(|e| AppError::Internal(e.to_string()))?;
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT a.id, a.user_id, c.value, c.fetched_at FROM accounts a LEFT JOIN cache c ON c.key = ?1 || a.user_id \
+             WHERE ?2 IS NULL OR a.id IN (SELECT value FROM json_each(?2)) \
+             ORDER BY a.is_main DESC, a.sort_order, a.id",
+        )?;
+        let rows = st.query_map(params![prefix, only], |r| {
+            let cached = match (r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?) {
+                (Some(value), Some(at)) => Some((value, at)),
+                _ => None,
+            };
+            Ok((r.get(0)?, r.get(1)?, cached))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn cache_put(&self, key: &str, value: &str, fetched_at: i64) -> Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)",
@@ -1004,20 +1061,21 @@ impl Db {
         Ok(())
     }
 
-    /// At start: drops what Browse left behind and nothing reads any more. Profiles and game
-    /// stats over a day old (the longest `cache_minutes`), and the limiteds counted for players
-    /// who aren't accounts here once they are a month old (an account's own count is kept: it is
-    /// shown at any age). Without this the table only grows. How many rows went.
     pub fn prune_cache(&self, now: i64) -> Result<usize> {
         const DAY_MS: i64 = 24 * 3_600_000;
-        Ok(self.conn().execute(
-            "DELETE FROM cache WHERE (fetched_at < ?1 AND (key LIKE 'player:%' OR key LIKE 'gamestats:%')) \
-             OR (fetched_at < ?2 AND key LIKE 'value:%' AND CAST(substr(key, 7) AS INTEGER) NOT IN (SELECT user_id FROM accounts))",
-            params![now - DAY_MS, now - 30 * DAY_MS],
-        )?)
+        let c = self.conn();
+        let mut gone = 0;
+        for (from, to) in [("player:", "player;"), ("gamestats:", "gamestats;"), ("search:", "search;")] {
+            gone += c.execute("DELETE FROM cache WHERE key >= ?1 AND key < ?2 AND fetched_at < ?3", params![from, to, now - DAY_MS])?;
+        }
+        gone += c.execute(
+            "DELETE FROM cache WHERE key >= 'value:' AND key < 'value;' \
+             AND CAST(substr(key, 7) AS INTEGER) NOT IN (SELECT user_id FROM accounts) AND fetched_at < ?1",
+            [now - 30 * DAY_MS],
+        )?;
+        Ok(gone)
     }
 
-    /// Replaces the saved tracked clients with `rows` (instance id, JSON).
     pub fn save_tracked(&self, rows: &[(String, String)]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1029,7 +1087,6 @@ impl Db {
         Ok(())
     }
 
-    /// The saved tracked clients (JSON each).
     pub fn tracked(&self) -> Result<Vec<String>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT data FROM tracked")?;
@@ -1037,7 +1094,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Paired devices, pending ones included (`remote_devices_spend_pending` drops those).
     pub fn remote_devices(&self) -> Result<Vec<RemoteDeviceRow>> {
         let c = self.conn();
         let mut st = c.prepare(
@@ -1084,9 +1140,6 @@ impl Db {
         Ok(row)
     }
 
-    /// Adds a newly paired device, pending until its first session (`remote_device_touch_seen`) and
-    /// deleted once `remote_devices_spend_pending` used up its `pending_ms` without one; refuses an
-    /// id that is already paired. The first session also deletes the devices `replaces` names.
     pub fn remote_device_insert(&self, d: &RemoteDeviceRow, pending_ms: i64, replaces: &[String]) -> Result<()> {
         let role_str = match d.role {
             RemoteRole::Control => "control",
@@ -1099,6 +1152,17 @@ impl Db {
             params![d.id, d.label, d.pubkey, d.room_token, role_str, d.created_at, d.last_seen_at, pending_ms, replaces],
         )?;
         Ok(())
+    }
+
+    pub fn remote_device_set_push(&self, id: &str, push: Option<&str>) -> Result<bool> {
+        Ok(self.conn().execute("UPDATE remote_devices SET push = ?1 WHERE id = ?2", params![push, id])? > 0)
+    }
+
+    pub fn remote_device_pushes(&self) -> Result<Vec<(String, String)>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, push FROM remote_devices WHERE push IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn remote_device_remove(&self, id: &str) -> Result<bool> {
@@ -1125,8 +1189,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Records a session the device authenticated. The first one confirms its pending pairing and
-    /// deletes the devices it replaces: then the result names those it deleted.
     pub fn remote_device_touch_seen(&self, id: &str, at: i64) -> Result<Option<FirstSession>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -1143,7 +1205,6 @@ impl Db {
         Ok(pending.map(|_| FirstSession { replaced }))
     }
 
-    /// Ids of devices still waiting for their first session.
     pub fn remote_pending_ids(&self) -> Result<Vec<String>> {
         let c = self.conn();
         let mut st = c.prepare("SELECT id FROM remote_devices WHERE pending_ms IS NOT NULL")?;
@@ -1151,8 +1212,6 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Takes `ms` off the time every pending device has left for its first session, and deletes
-    /// those with none left; returns their labels.
     pub fn remote_devices_spend_pending(&self, ms: i64) -> Result<Vec<String>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -1170,32 +1229,83 @@ fn parse_remote_role(raw: &str) -> RemoteRole {
     if raw == "control" { RemoteRole::Control } else { RemoteRole::Readonly }
 }
 
+const STEPS: [&str; 26] = [
+    include_str!("migrations/001_init.sql"),
+    include_str!("migrations/002_account_options.sql"),
+    include_str!("migrations/003_crashes.sql"),
+    include_str!("migrations/004_discord_mute.sql"),
+    include_str!("migrations/005_fps_cap.sql"),
+    include_str!("migrations/006_tracked.sql"),
+    include_str!("migrations/007_full_quality.sql"),
+    include_str!("migrations/008_server_history.sql"),
+    include_str!("migrations/009_vault_recovery.sql"),
+    include_str!("migrations/010_main_account.sql"),
+    include_str!("migrations/011_macros.sql"),
+    include_str!("migrations/012_drop_macros.sql"),
+    include_str!("migrations/013_custom_flags.sql"),
+    include_str!("migrations/014_playtime.sql"),
+    include_str!("migrations/015_client_limits.sql"),
+    include_str!("migrations/016_favourite_options.sql"),
+    include_str!("migrations/017_history.sql"),
+    include_str!("migrations/018_group_defaults.sql"),
+    include_str!("migrations/019_account_profile.sql"),
+    include_str!("migrations/020_remote.sql"),
+    include_str!("migrations/021_remote_role_default.sql"),
+    include_str!("migrations/022_remote_pending.sql"),
+    include_str!("migrations/023_remote_pending_time.sql"),
+    include_str!("migrations/024_foundation.sql"),
+    include_str!("migrations/025_remote_push.sql"),
+    include_str!("migrations/026_blobs.sql"),
+];
+
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![
-        M::up(include_str!("migrations/001_init.sql")),
-        M::up(include_str!("migrations/002_account_options.sql")),
-        M::up(include_str!("migrations/003_crashes.sql")),
-        M::up(include_str!("migrations/004_discord_mute.sql")),
-        M::up(include_str!("migrations/005_fps_cap.sql")),
-        M::up(include_str!("migrations/006_tracked.sql")),
-        M::up(include_str!("migrations/007_full_quality.sql")),
-        M::up(include_str!("migrations/008_server_history.sql")),
-        M::up(include_str!("migrations/009_vault_recovery.sql")),
-        M::up(include_str!("migrations/010_main_account.sql")),
-        M::up(include_str!("migrations/011_macros.sql")),
-        M::up(include_str!("migrations/012_drop_macros.sql")),
-        M::up(include_str!("migrations/013_custom_flags.sql")),
-        M::up(include_str!("migrations/014_playtime.sql")),
-        M::up(include_str!("migrations/015_client_limits.sql")),
-        M::up(include_str!("migrations/016_favourite_options.sql")),
-        M::up(include_str!("migrations/017_history.sql")),
-        M::up(include_str!("migrations/018_group_defaults.sql")),
-        M::up(include_str!("migrations/019_account_profile.sql")),
-        M::up(include_str!("migrations/020_remote.sql")),
-        M::up(include_str!("migrations/021_remote_role_default.sql")),
-        M::up(include_str!("migrations/022_remote_pending.sql")),
-        M::up(include_str!("migrations/023_remote_pending_time.sql")),
-    ])
+    Migrations::new(STEPS.iter().map(|s| M::up(s)).collect())
+}
+
+const KEEP_SNAPSHOTS: usize = 3;
+
+pub fn snapshot_dir(db: &Path) -> PathBuf {
+    db.with_file_name("snapshots")
+}
+
+pub fn drop_snapshots(db: &Path) {
+    match std::fs::remove_dir_all(snapshot_dir(db)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("database snapshots not deleted: {e}"),
+        _ => {}
+    }
+}
+
+fn export_to(conn: &Connection, file: &Path, to: &Path) -> Result<()> {
+    let key = cipher::read_key(file)?;
+    let partial = to.with_extension("db.partial");
+    let _ = std::fs::remove_file(&partial);
+    cipher::export(conn, &partial, &key)?;
+    cipher::write_key(&key_path(to), &key)?;
+    std::fs::rename(&partial, to)?;
+    Ok(())
+}
+
+fn snapshot(conn: &Connection, file: &Path, version: i64) -> Result<()> {
+    let dir = snapshot_dir(file);
+    std::fs::create_dir_all(&dir)?;
+    let to = dir.join(format!("roalt-v{version}-{}.db", crate::cookie_export::stamp(crate::cookie_export::local_now())));
+    export_to(conn, file, &to)?;
+    log::info!("database snapshot before migrating: {}", to.display());
+    let names: Vec<String> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    for name in stale_snapshots(&names, KEEP_SNAPSHOTS) {
+        let old = dir.join(&name);
+        if let Err(e) = std::fs::remove_file(&old).and_then(|()| std::fs::remove_file(key_path(&old))) {
+            log::warn!("old database snapshot {name} not deleted: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn stale_snapshots(names: &[String], keep: usize) -> Vec<String> {
+    let mut snaps: Vec<&String> = names.iter().filter(|n| n.starts_with("roalt-v") && n.ends_with(".db")).collect();
+    snaps.sort_by_key(|n| n.splitn(3, '-').nth(2).unwrap_or_default().to_owned());
+    let stale = snaps.len().saturating_sub(keep);
+    snaps.into_iter().take(stale).cloned().collect()
 }
 
 fn write_recovery(c: &Connection, r: &RecoveryRecord) -> Result<()> {
@@ -1207,11 +1317,8 @@ fn write_recovery(c: &Connection, r: &RecoveryRecord) -> Result<()> {
     Ok(())
 }
 
-/// The previous wrap of the data key must not survive in the WAL: it would open the vault
-/// without the new (or any) master password, or with a revoked code.
+/// The old data-key wrap stays in the database files until a WAL checkpoint.
 fn flush_old_wraps(c: &Connection) -> Result<()> {
-    // Committed by now: a failure here must not be reported as a failed save. The next
-    // checkpoint removes the old wrap.
     match c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)) {
         Ok(0) => {}
         Ok(_) => log::warn!("database journal not flushed after a vault change: busy"),
@@ -1261,16 +1368,18 @@ fn account_row(r: &Row) -> rusqlite::Result<AccountSummary> {
             let json: Option<String> = r.get(21)?;
             json.and_then(|j| serde_json::from_str(&j).inspect_err(|e| log::warn!("account profile unreadable, none used: {e}")).ok())
         },
+        refreshed_at: r.get(22)?,
+        standing: Standing::parse(&r.get::<_, String>(23)?),
+        standing_until: r.get(24)?,
+        rejoin_same_server: r.get(25)?,
     })
 }
 
 fn group_row(r: &Row) -> rusqlite::Result<Group> {
-    // Unreadable defaults (a newer RoALT's?) count as none.
     let defaults = r.get::<_, Option<String>>(4)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
     Ok(Group { id: r.get(0)?, name: r.get(1)?, color: r.get(2)?, sort_order: r.get(3)?, defaults })
 }
 
-/// Rows changed by a write → `NotFound` when none.
 fn found(changed: usize) -> Result<()> {
     if changed == 0 { Err(AppError::NotFound) } else { Ok(()) }
 }
@@ -1279,7 +1388,6 @@ fn invalid(msg: impl Into<String>) -> AppError {
     AppError::Invalid(msg.into())
 }
 
-/// `None` / `""` → no colour; `#rrggbb` → lower-cased; anything else → `Invalid`.
 fn color(c: Option<&str>) -> Result<Option<String>> {
     match c.map(str::trim) {
         None | Some("") => Ok(None),
@@ -1290,7 +1398,6 @@ fn color(c: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// One unreadable value (from a newer version, say) costs that value, not every setting.
 fn readable_settings(json: &str) -> Option<Settings> {
     let stored: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).ok()?;
     let mut good = serde_json::to_value(Settings::default()).ok()?;
@@ -1306,7 +1413,6 @@ fn readable_settings(json: &str) -> Option<Settings> {
     serde_json::from_value(good).ok()
 }
 
-/// The limits on what `write_meta` stores.
 pub fn check_meta(m: &AccountMeta) -> Result<()> {
     if m.alias.trim().chars().count() > MAX_ALIAS {
         return Err(invalid(tr!("Alias can be at most {max} characters.", max = MAX_ALIAS)));
@@ -1325,7 +1431,6 @@ fn write_meta(c: &Connection, id: i64, m: &AccountMeta) -> Result<()> {
     found(c.execute(sql, params![id, alias, m.notes, color, m.favourite, now_ms()])?)
 }
 
-/// Caller holds a transaction.
 fn replace_groups(c: &Connection, account_id: i64, group_ids: &[i64]) -> Result<()> {
     c.execute("DELETE FROM account_groups WHERE account_id = ?1", [account_id])?;
     for &gid in group_ids {
@@ -1338,23 +1443,19 @@ fn replace_groups(c: &Connection, account_id: i64, group_ids: &[i64]) -> Result<
     Ok(())
 }
 
-/// Validates, then inserts (`id: None`) or updates a group; returns its id.
-/// `a` with what it doesn't set itself taken from its groups: each field from the first of them, in
-/// `groups`' order (the list's), that sets it. An account's own switch only counts when it is on
-/// (it has no "off on purpose"), and limits it keeps of its own win over a group's. Pure.
 pub fn with_group_defaults(mut a: AccountSummary, groups: &[Group]) -> AccountSummary {
     let mine: Vec<&GroupDefaults> = groups.iter().filter(|g| a.group_ids.contains(&g.id)).map(|g| &g.defaults).collect();
     let switch = |own: bool, of: fn(&GroupDefaults) -> Option<bool>| own || mine.iter().find_map(|d| of(d)).unwrap_or(false);
     a.full_quality = switch(a.full_quality, |d| d.full_quality);
     a.discord_muted = switch(a.discord_muted, |d| d.discord_muted);
     a.allow_disconnect = switch(a.allow_disconnect, |d| d.allow_disconnect);
+    a.rejoin_same_server = switch(a.rejoin_same_server, |d| d.rejoin_same_server);
     a.fps_cap = a.fps_cap.or_else(|| mine.iter().find_map(|d| d.fps_cap));
     a.launch_args = a.launch_args.or_else(|| mine.iter().find_map(|d| d.launch_args.clone()));
     a.client_limits = a.client_limits.or_else(|| mine.iter().find_map(|d| d.client));
     a
 }
 
-/// Stores a group's defaults; blank arguments and a 0 cap are "not set", and all unset is NULL.
 fn write_group_defaults(c: &Connection, id: i64, d: &GroupDefaults) -> Result<()> {
     let d = GroupDefaults {
         fps_cap: d.fps_cap.filter(|f| *f > 0),
@@ -1372,7 +1473,6 @@ fn write_group(c: &Connection, id: Option<i64>, name: &str, color_in: Option<&st
         return Err(invalid(tr!("Group names need 1 to {max} characters.", max = MAX_GROUP_NAME)));
     }
     let color = color(color_in)?;
-    // `name` is COLLATE NOCASE, so `=` compares case-insensitively.
     let sql = "SELECT EXISTS (SELECT 1 FROM groups WHERE name = ?1 AND id IS NOT ?2)";
     if c.query_row(sql, params![name, id], |r| r.get::<_, bool>(0))? {
         return Err(invalid(tr!("A group called \"{name}\" already exists.", name = name)));
@@ -1452,6 +1552,30 @@ mod tests {
     }
 
     #[test]
+    fn a_device_push_subscription_is_set_cleared_and_goes_with_the_device() {
+        let db = Db::open_in_memory().unwrap();
+        let row = RemoteDeviceRow {
+            id: "d".into(),
+            label: "Phone".into(),
+            pubkey: vec![4; 65],
+            room_token: "t".into(),
+            role: RemoteRole::Readonly,
+            created_at: 1,
+            last_seen_at: None,
+        };
+        db.remote_device_insert(&row, i64::MAX, &[]).unwrap();
+        assert!(db.remote_device_pushes().unwrap().is_empty());
+        assert!(db.remote_device_set_push("d", Some("{}")).unwrap());
+        assert_eq!(db.remote_device_pushes().unwrap(), [("d".to_owned(), "{}".to_owned())]);
+        db.remote_device_set_push("d", None).unwrap();
+        assert!(db.remote_device_pushes().unwrap().is_empty());
+        db.remote_device_set_push("d", Some("{}")).unwrap();
+        db.remote_device_remove("d").unwrap();
+        assert!(db.remote_device_pushes().unwrap().is_empty());
+        assert!(!db.remote_device_set_push("gone", Some("{}")).unwrap());
+    }
+
+    #[test]
     fn a_re_pairing_that_proved_two_old_devices_drops_both_on_its_first_session() {
         let db = Db::open_in_memory().unwrap();
         let row = |id: &str| RemoteDeviceRow {
@@ -1493,7 +1617,6 @@ mod tests {
         assert_eq!(db.favourites().unwrap().iter().find(|x| x.id == f).unwrap().account_ids, [a]);
         let c = add(3);
         assert!(c > b, "{c} after {b}");
-        // The same user added again is new too, and an update keeps its id.
         assert_eq!(add(3), c);
     }
 
@@ -1569,12 +1692,10 @@ mod tests {
         let copy = dir.join("moved").join("roalt.db");
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         db.copy_to(&copy, || Ok(())).unwrap();
-        // The original keeps working; the copy has what it had then.
         add(&db, 3);
         let users = |db: &Db| db.accounts().unwrap().iter().map(|a| a.user_id).collect::<Vec<_>>();
         assert_eq!(users(&Db::open(&copy).unwrap()), [1, 2]);
         assert_eq!(users(&db), [1, 2, 3]);
-        // Never over an existing database.
         assert!(db.copy_to(&copy, || Ok(())).is_err());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1594,7 +1715,6 @@ mod tests {
             kdf: Some(Kdf { salt: vec![7; 16], m_kib: 65536, t: 3, p: 4 }),
         };
         db.save_vault_record(&master).unwrap();
-        // The process may exit without closing the connection: check the files as they are.
         for f in ["roalt.db", "roalt.db-wal"] {
             let bytes = std::fs::read(dir.join(f)).unwrap_or_default();
             assert!(!bytes.windows(old.len()).any(|w| w == old.as_slice()), "old wrap left in {f}");
@@ -1663,6 +1783,62 @@ mod tests {
     }
 
     #[test]
+    fn a_behind_database_is_snapshotted_before_migrating() {
+        let dir = std::env::temp_dir().join(format!("roalt-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roalt.db");
+        let mut plain = Connection::open(&path).unwrap();
+        migrations().to_version(&mut plain, 8).unwrap();
+        plain
+            .execute(
+                "INSERT INTO accounts (user_id, username, display_name, sort_order, cookie, status, created_at, updated_at) VALUES (42, 'n', 'n', 0, x'00', 'valid', 0, 0)",
+                [],
+            )
+            .unwrap();
+        drop(plain);
+        drop(Db::open(&path).unwrap());
+        let snaps = snapshot_dir(&path);
+        let names = || {
+            let mut n: Vec<String> = std::fs::read_dir(&snaps).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+        let found = names();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("roalt-v8-") && found[0].ends_with(".db") && found[1] == format!("{}.key", found[0]));
+        let snap = snaps.join(&found[0]);
+        let c = Connection::open(&snap).unwrap();
+        cipher::unlock(&c, &cipher::read_key(&snap).unwrap()).unwrap();
+        assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+        assert_eq!(c.query_row("SELECT user_id FROM accounts", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
+        drop(c);
+        drop(Db::open(&path).unwrap());
+        assert_eq!(names(), found);
+        drop_snapshots(&path);
+        assert!(!snaps.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_snapshots_keeps_newest_three() {
+        let names: Vec<String> = ["roalt-v23-20261201-090000.db", "roalt-v23-20261201-090000.db.key", "roalt-v9-20261203-120000.db", "roalt-v22-20261130-235959.db", "roalt-v8-20261202-000000.db", "notes.txt", "roalt-v23-20261204-080000.db.partial"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(stale_snapshots(&names, 3), ["roalt-v22-20261130-235959.db"]);
+        assert!(stale_snapshots(&names[..3], 3).is_empty());
+    }
+
+    #[test]
+    fn key_rotation_writes_the_values_it_is_given() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting_value("kept", Some("old")).unwrap();
+        db.commit_key_rotation(&master_record(2), &[], &[], &[("discord_webhook", Some("aa".into())), ("kept", None)]).unwrap();
+        assert_eq!(db.setting_value("discord_webhook").unwrap().as_deref(), Some("aa"));
+        assert_eq!(db.setting_value("kept").unwrap().as_deref(), Some("old"));
+        assert_eq!(db.vault_record().unwrap(), Some(master_record(2)));
+    }
+
+    #[test]
     fn replaced_recovery_wrap_leaves_no_trace_on_disk() {
         let dir = std::env::temp_dir().join(format!("roalt-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("roalt.db");
@@ -1695,6 +1871,21 @@ mod tests {
     }
 
     #[test]
+    fn set_cookie_keeps_the_rest_of_the_row() {
+        let db = Db::open_in_memory().unwrap();
+        let id = add(&db, 1);
+        let g = group(&db, "Alts");
+        let p = AccountPatch { alias: Some("farm".into()), group_ids: Some(vec![g]), main: Some(true), ..Default::default() };
+        db.update_account(id, &p).unwrap();
+        let before = db.account(id).unwrap();
+        db.set_cookie(id, b"fresh").unwrap();
+        let a = db.account(id).unwrap();
+        assert_eq!(db.account_cookie(id).unwrap(), (1, b"fresh".to_vec()));
+        assert_eq!((a.alias.as_str(), a.group_ids.clone(), a.main), ("farm", vec![g], true));
+        assert_eq!(a.profile, before.profile);
+    }
+
+    #[test]
     fn upsert_updates_and_keeps_user_details() {
         let db = Db::open_in_memory().unwrap();
         let other = add(&db, 1);
@@ -1707,6 +1898,7 @@ mod tests {
             favourite: Some(true),
             group_ids: Some(vec![g2, g1]),
             allow_disconnect: Some(true),
+            rejoin_same_server: Some(true),
             launch_args: Some(" --fast ".into()),
             discord_muted: Some(true),
             fps_cap: None,
@@ -1719,11 +1911,9 @@ mod tests {
 
         db.update_account(id, &p).unwrap();
         db.reorder_accounts(&[id, other]).unwrap();
-        // What a client was given stays with its account (also over a new sign-in, below), until cleared.
         let prefs = crate::model::ClientPrefs { limits: crate::model::Limits { cpu_cap: Some(25), eco: true, ..Default::default() }, anti_afk: false };
         db.set_client_limits(id, Some(&prefs)).unwrap();
         assert_eq!(db.account(other).unwrap().client_limits, None);
-        // Kept as given, the defaults too: that is how an account opts out of its group's.
         db.set_client_limits(other, Some(&Default::default())).unwrap();
         assert_eq!(db.account(other).unwrap().client_limits, Some(Default::default()));
         db.set_client_limits(other, None).unwrap();
@@ -1743,7 +1933,7 @@ mod tests {
         assert_eq!((a.status, a.status_checked_at), (AccountStatus::Valid, Some(5)));
         assert_eq!((a.alias.as_str(), a.notes.as_str()), ("farm", "n"));
         assert_eq!(a.color.as_deref(), Some("#a1b2c3"));
-        assert!(a.favourite && a.allow_disconnect && a.discord_muted);
+        assert!(a.favourite && a.allow_disconnect && a.discord_muted && a.rejoin_same_server);
         assert_eq!(a.launch_args.as_deref(), Some("--fast"));
         assert_eq!(a.group_ids, vec![g1, g2]);
         assert_eq!(a.sort_order, 0);
@@ -1786,6 +1976,8 @@ mod tests {
             ("player:5", now - 2 * DAY, false),
             ("player:6", now - DAY / 2, true),
             ("gamestats:7", now - 2 * DAY, false),
+            ("search:blox", now - 2 * DAY, false),
+            ("search:bee", now - DAY / 2, true),
             ("game:8", 0, true),
             ("rolimons", 0, true),
             ("value:999", now - 31 * DAY, false),
@@ -1796,12 +1988,36 @@ mod tests {
         }
         db.cache_put(&format!("value:{own}"), "{}", 0).unwrap();
         db.cache_put(&format!("info:{own}"), "{}", 0).unwrap();
-        assert_eq!(db.prune_cache(now).unwrap(), 3);
+        assert_eq!(db.prune_cache(now).unwrap(), 4);
         for (k, _, kept) in rows {
             assert_eq!(db.cache_get(k, i64::MAX / 2, now).unwrap().is_some(), kept, "{k}");
         }
         assert!(db.cache_get(&format!("value:{own}"), i64::MAX / 2, now).unwrap().is_some(), "an account's own count");
         assert!(db.cache_get(&format!("info:{own}"), i64::MAX / 2, now).unwrap().is_some());
+    }
+
+    #[test]
+    fn migration_moves_the_background_to_raw_bytes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 25).unwrap();
+        conn.execute("INSERT INTO settings (key, value) VALUES ('background', '89504e47ff')", []).unwrap();
+        let db = Db::init(conn, None).unwrap();
+        assert_eq!(db.blob("background").unwrap(), Some(vec![0x89, b'P', b'N', b'G', 0xff]));
+        assert_eq!(db.setting_value("background").unwrap(), None);
+        db.set_blob("background", None).unwrap();
+        assert_eq!(db.blob("background").unwrap(), None);
+    }
+
+    #[test]
+    fn accounts_cached_reads_each_accounts_row() {
+        let db = Db::open_in_memory().unwrap();
+        let (a, b) = (add(&db, 1), add(&db, 2));
+        db.cache_put("value:1", "one", 5).unwrap();
+        db.cache_put("value:3", "stranger", 5).unwrap();
+        assert_eq!(db.accounts_cached("value:", None).unwrap(), vec![(a, 1, Some(("one".to_owned(), 5))), (b, 2, None)]);
+        assert_eq!(db.accounts_cached("value:", Some([b].as_slice())).unwrap(), vec![(b, 2, None)]);
+        assert_eq!(db.account_count().unwrap(), 2);
+        assert_eq!(db.account_ids().unwrap(), db.accounts().unwrap().iter().map(|x| x.id).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1841,7 +2057,6 @@ mod tests {
         assert_eq!(err.to_string(), "Colour must look like #a1b2c3.");
         assert!(matches!(db.update_account(404, &AccountPatch::default()), Err(AppError::NotFound)));
 
-        // A rejected patch writes nothing, even the valid fields in it.
         let mixed = AccountPatch { alias: Some("kept?".into()), group_ids: Some(vec![77]), ..Default::default() };
         assert!(is_invalid(db.update_account(id, &mixed)));
         assert_eq!(db.account(id).unwrap().alias, "");
@@ -1903,18 +2118,17 @@ mod tests {
     fn settings_default_and_round_trip() {
         let db = Db::open_in_memory().unwrap();
         assert_eq!(db.settings().unwrap(), Settings::default());
-        let s = Settings { auto_lock_minutes: 3, clipboard_clear_seconds: 9, ..Settings::default() };
+        let discord = crate::model::DiscordEvents { report_at: "07:00".into(), ..Default::default() };
+        let s = Settings { auto_lock_minutes: 3, clipboard_clear_seconds: 9, discord, ..Settings::default() };
         db.save_settings(&s).unwrap();
         db.save_settings(&s).unwrap();
         assert_eq!(db.settings().unwrap(), s);
         db.conn().execute("UPDATE settings SET value = 'nope' WHERE key = 'settings'", []).unwrap();
         assert_eq!(db.settings().unwrap(), Settings::default());
-        // Settings saved before the web dashboard was removed still load.
         let old = r#"{"autoLockMinutes":3,"remote":{"enabled":true}}"#;
         db.conn().execute("UPDATE settings SET value = ?1 WHERE key = 'settings'", [old]).unwrap();
         assert_eq!(db.settings().unwrap().auto_lock_minutes, 3);
 
-        // The guard goes off once for settings saved with it on; later choices stay.
         let on = Settings { allow_public_networks: false, ..Settings::default() };
         let db2 = Db::open_in_memory().unwrap();
         db2.set_setting_value(PUBLIC_GUARD_OFF_ONCE, None).unwrap();
@@ -1926,7 +2140,6 @@ mod tests {
         assert!(!db2.settings().unwrap().allow_public_networks, "the user's later choice stays");
         assert!(Settings::default().allow_public_networks);
 
-        // The background's cover comes down once, and a later choice stays.
         let heavy = Settings { background_dim: 90, ..Settings::default() };
         db2.set_setting_value(BACKGROUND_COVER_ONCE, None).unwrap();
         db2.save_settings(&heavy).unwrap();
@@ -1936,7 +2149,6 @@ mod tests {
         db2.background_cover_once().unwrap();
         assert_eq!(db2.settings().unwrap().background_dim, 90, "the user's later choice stays");
 
-        // Values kept beside the settings leave them alone.
         assert_eq!(db.setting_value("discord_webhook").unwrap(), None);
         db.set_setting_value("discord_webhook", Some("00ff")).unwrap();
         db.save_settings(&s).unwrap();
@@ -1998,28 +2210,25 @@ mod tests {
         let first = group("first", GroupDefaults { fps_cap: Some(30), full_quality: Some(false), client: Some(prefs), ..Default::default() });
         let second = group(
             "second",
-            GroupDefaults { fps_cap: Some(60), full_quality: Some(true), launch_args: Some("  -x ".into()), allow_disconnect: Some(true), ..Default::default() },
+            GroupDefaults { fps_cap: Some(60), full_quality: Some(true), launch_args: Some("  -x ".into()), allow_disconnect: Some(true), rejoin_same_server: Some(true), ..Default::default() },
         );
         assert_eq!(second.defaults.launch_args.as_deref(), Some("-x"), "trimmed");
         db.set_account_groups(a, &[second.id, first.id]).unwrap();
 
-        // Each field from the first group, in the list's order, that sets it.
         let e = db.effective(a).unwrap();
         assert_eq!((e.fps_cap, e.full_quality, e.launch_args.as_deref(), e.allow_disconnect, e.discord_muted), (Some(30), false, Some("-x"), true, false));
         assert_eq!(e.client_limits, Some(prefs));
+        assert!(e.rejoin_same_server && !db.account(a).unwrap().rejoin_same_server);
         assert!(db.full_quality_accounts().unwrap().is_empty(), "the first group says no");
-        // What is stored for the account is untouched, and so is an account outside the groups.
         assert_eq!(db.account(a).unwrap().fps_cap, None);
         assert_eq!(db.effective(b).unwrap(), db.account(b).unwrap());
 
-        // The account's own values win.
         db.update_account(a, &patch(|p| p.fps_cap = Some(15))).unwrap();
         db.update_account(a, &patch(|p| p.full_quality = Some(true))).unwrap();
         let e = db.effective(a).unwrap();
         assert_eq!((e.fps_cap, e.full_quality), (Some(15), true));
         assert_eq!(db.full_quality_accounts().unwrap(), [a]);
 
-        // Only the second group: Full quality comes from it. Nothing set is nothing stored.
         db.update_account(a, &patch(|p| p.full_quality = Some(false))).unwrap();
         db.set_account_groups(a, &[second.id]).unwrap();
         db.set_account_groups(b, &[second.id]).unwrap();
@@ -2028,7 +2237,6 @@ mod tests {
         assert_eq!(db.groups().unwrap().iter().find(|g| g.id == second.id).unwrap().defaults, GroupDefaults::default());
         assert!(db.full_quality_accounts().unwrap().is_empty());
 
-        // A removed group leaves the favourites that named it: its id goes to the next group made.
         let fav = db.save_favourite(None, "f", b"target", &[], false).unwrap();
         db.set_favourite_options(fav, &crate::model::FavouriteOptions { group_ids: vec![first.id, second.id], ..Default::default() }).unwrap();
         db.remove_group(second.id).unwrap();
@@ -2057,7 +2265,6 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let a = add(&db, 1);
         const DAY: i64 = 86_400_000;
-        // Noon UTC is the same date in every timezone but the far ones, and 100 days apart is 100 dates apart everywhere.
         let then = 1_700_000_000_000 / DAY * DAY + DAY / 2;
         db.add_playtime(&[(a, 7, 1_000), (a, 9, 500), (9_999, 7, 1)], then).unwrap();
         let days = db.playtime_days().unwrap();
@@ -2089,6 +2296,22 @@ mod tests {
     }
 
     #[test]
+    fn game_rules_are_kept_replaced_and_removed() {
+        let db = Db::open_in_memory().unwrap();
+        let p = crate::performance::Profile { fps_cap: Some(10), ..Default::default() };
+        db.set_game_rule(7, "Farm", &p).unwrap();
+        db.set_game_rule(8, "Other", &Default::default()).unwrap();
+        assert_eq!(db.game_rules().unwrap()[&7], crate::model::GameRule { universe_id: 7, name: "Farm".into(), profile: p });
+        let q = crate::performance::Profile { tiny_on_launch: Some(true), ..Default::default() };
+        db.set_game_rule(7, "Farm 2", &q).unwrap();
+        assert_eq!((db.game_rules().unwrap()[&7].name.as_str(), &db.game_rules().unwrap()[&7].profile), ("Farm 2", &q));
+        db.conn().execute("UPDATE game_rules SET profile = 'nope' WHERE universe_id = 8", []).unwrap();
+        assert_eq!(db.game_rules().unwrap().keys().collect::<Vec<_>>(), [&7], "an unreadable profile counts as none");
+        db.remove_game_rule(7).unwrap();
+        assert!(!db.game_rules().unwrap().contains_key(&7));
+    }
+
+    #[test]
     fn custom_flags_are_kept() {
         let db = Db::open_in_memory().unwrap();
         let id = add(&db, 1);
@@ -2098,6 +2321,45 @@ mod tests {
         assert_eq!(db.account(id).unwrap().custom_flags, flags);
         db.update_account(id, &patch(|p| p.custom_flags = Some(Default::default()))).unwrap();
         assert!(db.account(id).unwrap().custom_flags.is_empty());
+    }
+
+    #[test]
+    fn events_are_pruned_after_14_days_and_go_with_their_account() {
+        let db = Db::open_in_memory().unwrap();
+        let (a, b) = (add(&db, 1), add(&db, 2));
+        let now = now_ms();
+        let ev = |at, account_id, kind| NewEvent { at, account_id, instance_id: Some("i"), kind, detail: Some("why") };
+        db.add_event(&ev(now - 15 * 24 * 3_600_000, Some(a), ActivityKind::Crash)).unwrap();
+        db.add_event(&ev(now - 3_600_000, Some(a), ActivityKind::Drop)).unwrap();
+        db.add_event(&ev(now - 60_000, None, ActivityKind::BatchDone)).unwrap();
+        db.add_event(&ev(now, Some(b), ActivityKind::Launch)).unwrap();
+        let kinds = |since| db.events(since).unwrap().into_iter().map(|e| e.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(0), [ActivityKind::Launch, ActivityKind::BatchDone, ActivityKind::Drop]);
+        assert_eq!(kinds(now - 120_000), [ActivityKind::Launch, ActivityKind::BatchDone]);
+        db.remove_accounts(&[a]).unwrap();
+        assert_eq!(kinds(0), [ActivityKind::Launch, ActivityKind::BatchDone]);
+        let cells = db.event_cells().unwrap();
+        assert_eq!(cells[1][1..], ["", "batch_done", "i", "why"].map(String::from));
+        assert_eq!(cells[0][1], "user2");
+    }
+
+    #[test]
+    fn security_events_keep_newest_500_and_outlive_their_account() {
+        let db = Db::open_in_memory().unwrap();
+        let a = add(&db, 1);
+        db.add_security_event(SecurityEventKind::CookieRevealed, Some(a), None, 1).unwrap();
+        for i in 0..500 {
+            db.add_security_event(SecurityEventKind::UnlockFailed, None, Some(&i.to_string()), i).unwrap();
+        }
+        db.add_event(&NewEvent { at: now_ms(), account_id: None, instance_id: None, kind: ActivityKind::Woke, detail: None }).unwrap();
+        let all = db.security_events().unwrap();
+        assert_eq!(all.len(), 500);
+        assert_eq!((all[0].detail.as_deref(), all[499].detail.as_deref()), (Some("499"), Some("0")));
+        assert_eq!(db.events(0).unwrap().len(), 1, "the activity stream is left alone");
+        db.add_security_event(SecurityEventKind::DeviceApproved, Some(a), Some("Phone"), 2).unwrap();
+        db.remove_accounts(&[a]).unwrap();
+        let newest = &db.security_events().unwrap()[0];
+        assert_eq!((newest.kind, newest.account_id, newest.detail.as_deref()), (SecurityEventKind::DeviceApproved, Some(a), Some("Phone")));
     }
 
     #[test]
@@ -2134,7 +2396,6 @@ mod tests {
         assert_eq!((list[0].at, list[0].kind, list[0].has_log), (204, CrashKind::Hang, true));
         assert_eq!((list[1].kind, list[1].has_log, list[199].at), (CrashKind::Disconnect, false, 5));
         assert_eq!(db.crash_log(list[0].id).unwrap(), log);
-        // The verdict lands on the newest end of that instance.
         assert_eq!(list[0].verdict, None);
         db.set_crash_verdict("i", "early").unwrap();
         db.set_crash_verdict("no such instance", "hang").unwrap();
@@ -2145,7 +2406,6 @@ mod tests {
         assert_eq!(cells[0][1..], ["user1", "hang", "0", "", "Reason: 267", "early"].map(String::from), "when: {}", cells[0][0]);
         assert_eq!(cells[0][0].len(), 19, "a local date and time");
         assert!(matches!(db.crash_log(list[1].id), Err(AppError::NotFound)));
-        // They go with the account.
         db.remove_accounts(&[id]).unwrap();
         assert!(db.crashes().unwrap().is_empty());
     }
@@ -2159,7 +2419,6 @@ mod tests {
         let mut got = db.tracked().unwrap();
         got.sort();
         assert_eq!(got, [row("a").1, row("b").1]);
-        // "a" ended.
         db.save_tracked(&[row("b")]).unwrap();
         assert_eq!(db.tracked().unwrap(), [row("b").1]);
         db.save_tracked(&[]).unwrap();
@@ -2177,8 +2436,7 @@ mod tests {
         assert_eq!(list.iter().map(|f| (f.id, f.name.as_str())).collect::<Vec<_>>(), vec![(a, "Sky"), (b, "VIP")]);
         assert_eq!((list[0].account_ids.clone(), list[0].in_tray, list[0].target.clone()), (vec![1, 2], true, b"t1".to_vec()));
         db.save_favourite(Some(a), "Sky 2", b"t3", &[3], false).unwrap();
-        // How it launches is kept beside it, and an edit of the rest leaves that alone.
-        let options = crate::model::FavouriteOptions { same_server: Some(crate::model::SameServer::RandomPublic), fps_cap: Some(30), group_ids: vec![4], hotkey: "Ctrl+Alt+1".into() };
+        let options = crate::model::FavouriteOptions { same_server: Some(crate::model::SameServer::RandomPublic), fps_cap: Some(30), group_ids: vec![4], hotkey: "Ctrl+Alt+1".into(), profile: Some(crate::performance::Profile { fps_cap: Some(20), low_graphics: Some(true), ..Default::default() }) };
         db.set_favourite_options(a, &options).unwrap();
         db.save_favourite(Some(a), "Sky 2", b"t3", &[3], false).unwrap();
         let rows = db.favourites().unwrap();
@@ -2234,6 +2492,17 @@ mod tests {
         assert!(matches!(db.account_cookie(404), Err(AppError::NotFound)));
         assert!(matches!(db.set_cookie(404, b"x"), Err(AppError::NotFound)));
         assert!(matches!(db.set_status(404, AccountStatus::Valid, 1, None, None), Err(AppError::NotFound)));
+
+        assert_eq!(db.account(id).unwrap().refreshed_at, None);
+        db.set_refreshed(id, 12).unwrap();
+        assert_eq!(db.account(id).unwrap().refreshed_at, Some(12));
+        assert!(matches!(db.set_refreshed(404, 1), Err(AppError::NotFound)));
+
+        assert_eq!((db.account(id).unwrap().standing, db.account(id).unwrap().standing_until), (Standing::Unknown, None));
+        db.set_standing(id, Standing::Banned, Some(99)).unwrap();
+        let a = db.account(id).unwrap();
+        assert_eq!((a.standing, a.standing_until), (Standing::Banned, Some(99)));
+        assert!(matches!(db.set_standing(404, Standing::Good, None), Err(AppError::NotFound)));
     }
 
     #[test]

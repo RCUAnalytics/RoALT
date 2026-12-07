@@ -12,7 +12,6 @@ import { DISCORD_INVITE } from "../donate/links";
 import { useOpenCount } from "../vault/useOpenCount";
 import "./hallOfFame.css";
 
-/** Contributors and beta testers who have helped build and test RoALT (Discord usernames). */
 const CONTRIBUTORS: readonly string[] = [
   "foolish",
   "kurai",
@@ -23,7 +22,6 @@ const CONTRIBUTORS: readonly string[] = [
   "endles_gluttony",
 ];
 
-/** Recognises the contributors and beta testers who helped shape RoALT. */
 export function HallOfFameDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const opened = useOpenCount(open);
   const textId = useId();

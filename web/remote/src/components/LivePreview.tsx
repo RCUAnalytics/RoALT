@@ -1,7 +1,6 @@
 import { useEffect, useRef, type CanvasHTMLAttributes } from "react";
 import type { RemoteManager } from "../transport";
 
-/** One client's live picture, drawn straight onto a canvas as frames arrive (no React render per frame). */
 export function LivePreview({
   manager,
   pcId,

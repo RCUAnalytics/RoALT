@@ -1,11 +1,8 @@
 import { useState } from "react";
 
-// localStorage, which can be missing, blocked or full: on this PC only. What it could not keep
-// lasts until RoALT closes, and is read first: storage that still reads but no longer writes holds
-// an older value.
+// localStorage can be missing, blocked or full: what it could not keep lives here until RoALT closes, and is read first.
 const unsaved = new Map<string, string | null>();
 
-/** The text stored under `key`; null when there is none. */
 export function readStored(key: string): string | null {
   if (unsaved.has(key)) return unsaved.get(key) ?? null;
   try {
@@ -15,7 +12,6 @@ export function readStored(key: string): string | null {
   }
 }
 
-/** Stores `text` under `key`; null removes it. */
 export function writeStored(key: string, text: string | null) {
   try {
     if (text === null) localStorage.removeItem(key);
@@ -26,7 +22,6 @@ export function writeStored(key: string, text: string | null) {
   }
 }
 
-/** Stored JSON, parsed; null when there is none or it doesn't parse. */
 export function json(text: string | null): unknown {
   try {
     return JSON.parse(text ?? "null");
@@ -35,8 +30,6 @@ export function json(text: string | null): unknown {
   }
 }
 
-/** State kept under `key`. Each key keeps its own format on disk: `parse` reads it (null: nothing
- * stored), `text` writes it. */
 export function useStored<T>(key: string, parse: (text: string | null) => T, text: (v: T) => string): [T, (v: T) => void] {
   const [value, setValue] = useState(() => parse(readStored(key)));
   return [value, (next) => {

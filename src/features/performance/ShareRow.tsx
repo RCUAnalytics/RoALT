@@ -15,20 +15,16 @@ import { errorText } from "../settings/kit/rowError";
 import { SettingSection } from "../settings/kit/SettingSection";
 
 const profileFilter = () => [{ name: t("performance.profileFilter"), extensions: ["json"] }];
-/** A share code: this prefix, then the profile's JSON as base64url. */
 const CODE = "RoALT-PERF:";
 const toCode = (json: string) => shareCode(CODE, json);
 const fromCode = (code: string) => readCode(CODE, code);
 
-/** Export, import and share the settings above. What happened shows under the buttons. `block`: its
- * name on Settings' page. */
 export function ShareRow({ onProfile, block }: { onProfile: (p: Profile) => void; block?: string }) {
   const ref = useRef<HTMLDivElement>(null);
   useJumpTarget("share", ref);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [note, setNote] = useState<{ text: string; failed?: boolean } | null>(null);
 
-  /** Runs one action; its answer (if any) is the result line, a failure the error line. */
   const act = (job: () => Promise<string | void>) => {
     setNote(null);
     job().then(
@@ -91,13 +87,11 @@ export function ShareRow({ onProfile, block }: { onProfile: (p: Profile) => void
   );
 }
 
-/** A pasted share code goes to the review once the backend has checked it. */
 function PasteDialog({ open, onClose, onProfile }: { open: boolean; onClose: () => void; onProfile: (p: Profile) => void }) {
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [wasOpen, setWasOpen] = useState(open);
-  // Closed, it forgets what was pasted.
   if (wasOpen !== open) {
     setWasOpen(open);
     if (!open) {

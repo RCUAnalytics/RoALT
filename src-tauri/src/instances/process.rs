@@ -1,10 +1,8 @@
-//! Roblox client processes: listing, liveness, closing. Handles are short-lived and
-//! limited-rights (Roblox's anti-cheat has flagged long-held full handles).
-//!
-//! Listing uses a Toolhelp snapshot (no process handles at all); sysinfo would open every
-//! process with PROCESS_VM_READ and keep those handles, so it is not used here.
+// Handles stay short-lived and limited: Roblox's anti-cheat has flagged long-held full handles. Not sysinfo:
+// it opens every process with PROCESS_VM_READ and keeps those handles.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -36,61 +34,47 @@ const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 unsafe extern "system" {
     fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut std::ffi::c_void, len: u32, ret_len: *mut u32) -> i32;
 }
-/// 1601-01-01 (FILETIME's epoch) to 1970-01-01, in 100 ns ticks.
+// 1601-01-01 (FILETIME's epoch) to 1970-01-01, in 100 ns ticks.
 const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+
+pub const UNREAD_START: u64 = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcInfo {
     pub pid: u32,
-    /// Process start, seconds since the Unix epoch (pid + start time identify a process).
     pub start_time: u64,
 }
 
-/// Running `RobloxPlayerBeta.exe` processes.
 pub fn roblox_processes() -> Vec<ProcInfo> {
     named(CLIENT_EXE)
 }
 
-/// Live `RobloxPlayerBeta.exe` PIDs that `start_time` couldn't open (e.g. running as
-/// administrator). Exited processes still lingered by a handle are excluded.
 pub fn unreadable_roblox_pids() -> Vec<u32> {
     let mut out = Vec::new();
-    // SAFETY: as in `named`.
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let snap = Owned::new(snap);
-        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(*snap, &mut e).is_ok();
-        while more {
-            if is_named(&e.szExeFile, CLIENT_EXE) && start_time(e.th32ProcessID).is_none() && unreadable_client(e.th32ProcessID) {
-                out.push(e.th32ProcessID);
-            }
-            more = Process32NextW(*snap, &mut e).is_ok();
+    let _ = each_process(|e| {
+        if is_named(&e.szExeFile, CLIENT_EXE) && start_time(e.th32ProcessID).is_none() && unreadable_client(e.th32ProcessID) {
+            out.push(e.th32ProcessID);
         }
-    }
+        ControlFlow::Continue(())
+    });
     out
 }
 
-/// Roblox's own helper executables that can inherit or hold `ROBLOX_singletonEvent` even after
-/// `RobloxPlayerBeta.exe` has exited.
+// These can inherit or hold `ROBLOX_singletonEvent` after `RobloxPlayerBeta.exe` has exited.
 pub fn is_roblox_helper(exe: &str) -> bool {
     exe.eq_ignore_ascii_case("RobloxCrashHandler.exe") || exe.eq_ignore_ascii_case("RobloxPlayerLauncher.exe")
 }
 
-/// Whether Roblox's own installer (or its launcher, which can update too) runs: it updates the
-/// client, then starts it again.
 pub fn installer_running() -> bool {
     !named(INSTALLER_EXE).is_empty() || !named("RobloxPlayerLauncher.exe").is_empty()
 }
 
-/// Roblox's idle tray copies: started with `--launch-to-tray` (at logon, or as a game window
-/// closes) and showing no window. The next launch hands its game to one and exits at once.
+// Roblox's idle `--launch-to-tray` copies show no window; the next launch hands its game to one and exits.
 pub fn idle_tray_copies() -> Vec<ProcInfo> {
     roblox_processes().into_iter().filter(|p| main_window(p.pid).is_none() && command_line_has(p.pid, TRAY_ARG)).collect()
 }
 
-/// Whether `pid`'s command line contains `needle`. The copy read is wiped: a client's command
-/// line carries its sign-in ticket.
+// A client's command line carries its sign-in ticket: the copy read is wiped.
 fn command_line_has(pid: u32, needle: &str) -> bool {
     let Some(h) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
     let mut len = 0u32;
@@ -101,8 +85,7 @@ fn command_line_has(pid: u32, needle: &str) -> bool {
     }
     let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     let needle: Vec<u16> = needle.encode_utf16().collect();
-    // SAFETY: `buf` is 8-aligned and at least `len` bytes; on success it starts with a
-    // UNICODE_STRING whose buffer lies inside `buf`.
+    // SAFETY: `buf` is 8-aligned and at least `len` bytes; on success it starts with a UNICODE_STRING inside `buf`.
     let found = unsafe {
         NtQueryInformationProcess(*h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), len, &mut len) >= 0 && {
             let s = &*buf.as_ptr().cast::<UnicodeString>();
@@ -113,43 +96,71 @@ fn command_line_has(pid: u32, needle: &str) -> bool {
     found
 }
 
-/// Running processes whose executable is `exe`.
 fn named(exe: &str) -> Vec<ProcInfo> {
     let mut out = Vec::new();
-    // SAFETY: the snapshot handle is owned and closed on drop; `e` is a zeroed PROCESSENTRY32W
-    // with dwSize set, as Process32FirstW/NextW require.
-    unsafe {
-        let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(snap) => snap,
-            Err(e) => {
-                // Polled every second: said once.
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| log::warn!("could not list processes: {e}"));
-                return out;
+    let listed = each_process(|e| {
+        if is_named(&e.szExeFile, exe) {
+            match start_time(e.th32ProcessID) {
+                Some(start_time) => out.push(ProcInfo { pid: e.th32ProcessID, start_time }),
+                None => log::debug!("{exe} process {} can't be opened; left out", e.th32ProcessID),
             }
-        };
-        let snap = Owned::new(snap);
+        }
+        ControlFlow::Continue(())
+    });
+    if let Err(e) = listed {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| log::warn!("could not list processes: {e}"));
+    }
+    out
+}
+
+fn each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> ControlFlow<()>) -> windows::core::Result<()> {
+    // SAFETY: the snapshot handle is closed on drop; `e` is a zeroed PROCESSENTRY32W with dwSize set.
+    unsafe {
+        let snap = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?);
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(*snap, &mut e).is_ok();
-        while more {
-            if is_named(&e.szExeFile, exe) {
-                match start_time(e.th32ProcessID) {
-                    Some(start_time) => out.push(ProcInfo { pid: e.th32ProcessID, start_time }),
-                    None => log::debug!("{exe} process {} can't be opened; left out", e.th32ProcessID),
-                }
-            }
+        while more && visit(&e).is_continue() {
             more = Process32NextW(*snap, &mut e).is_ok();
+        }
+    }
+    Ok(())
+}
+
+pub fn descendants(root: u32) -> Vec<ProcInfo> {
+    let Some(t0) = start_time(root) else { return Vec::new() };
+    let mut pairs = Vec::new();
+    let _ = each_process(|e| {
+        if is_named(&e.szExeFile, "msedgewebview2.exe") {
+            pairs.push((e.th32ProcessID, e.th32ParentProcessID));
+        }
+        ControlFlow::Continue(())
+    });
+    tree(&pairs, root)
+        .into_iter()
+        .filter_map(|pid| Some(ProcInfo { pid, start_time: start_time(pid).filter(|&t| t >= t0)? }))
+        .collect()
+}
+
+fn tree(pairs: &[(u32, u32)], root: u32) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::from([root]);
+    let mut out = Vec::new();
+    let mut next = vec![root];
+    while let Some(parent) = next.pop() {
+        for &(pid, _) in pairs.iter().filter(|&&(_, p)| p == parent) {
+            if seen.insert(pid) {
+                out.push(pid);
+                next.push(pid);
+            }
         }
     }
     out
 }
 
-/// Start time of a running process, `None` if it is gone or can't be read (`unreadable_client`).
 pub fn start_time(pid: u32) -> Option<u64> {
     started(*open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)?)
 }
 
-/// The executable a running process was started from; None if it is gone or can't be read.
 pub fn exe_path(pid: u32) -> Option<std::path::PathBuf> {
     let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let mut buf = [0u16; 1024];
@@ -159,8 +170,6 @@ pub fn exe_path(pid: u32) -> Option<std::path::PathBuf> {
     Some(String::from_utf16_lossy(&buf[..len as usize]).into())
 }
 
-/// `start_time` said None, yet this is a Roblox client that hasn't exited: Windows still lists
-/// it (no handle needed) and it isn't signalled. Anything else with its pid doesn't count.
 pub fn unreadable_client(pid: u32) -> bool {
     // SAFETY: `h` is a live handle with PROCESS_SYNCHRONIZE.
     if open(pid, PROCESS_SYNCHRONIZE).is_some_and(|h| unsafe { WaitForSingleObject(*h, 0) } == WAIT_OBJECT_0) {
@@ -169,36 +178,26 @@ pub fn unreadable_client(pid: u32) -> bool {
     exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(CLIENT_EXE))
 }
 
-/// The executable name the process list has for `pid` (no handle needed); None if not listed.
 pub fn exe_name(pid: u32) -> Option<String> {
-    // SAFETY: as in `named`.
-    unsafe {
-        let snap = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
-        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(*snap, &mut e).is_ok();
-        while more {
-            if e.th32ProcessID == pid {
-                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                return Some(String::from_utf16_lossy(&e.szExeFile[..len]));
-            }
-            more = Process32NextW(*snap, &mut e).is_ok();
+    let mut found = None;
+    let _ = each_process(|e| {
+        if e.th32ProcessID != pid {
+            return ControlFlow::Continue(());
         }
-    }
-    None
+        let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+        found = Some(String::from_utf16_lossy(&e.szExeFile[..len]));
+        ControlFlow::Break(())
+    });
+    found
 }
 
-/// Asks the client to close: WM_CLOSE to its top-level windows, again after ~400 ms (Roblox may
-/// show a leave prompt), then TerminateProcess if it is still alive after `grace`. `force`
-/// terminates at once. `expected` is the start time the process was seen with; another
-/// process now holding `pid` is left alone. Already gone → Ok. A client that can't be read is
-/// only asked, and it stays an error: it may not close.
+// WM_CLOSE goes again after ~400 ms: Roblox may show a leave prompt.
 pub fn close(pid: u32, expected: Option<u64>, force: bool, grace: Duration) -> Result<()> {
     let seen = start_time(pid);
     if seen.is_none() && unreadable_client(pid) {
         post_close(pid);
         return Err(AppError::Internal(tr!("Could not close Roblox (process {pid}): {why}", pid = pid, why = tr!("access denied"))));
     }
-    // Pid + start time, so a pid already reused, or reused while we wait, is never touched.
     let Some(t0) = seen.filter(|t| expected.is_none_or(|e| e == *t)) else { return Ok(()) };
     let alive = || start_time(pid) == Some(t0);
     if !force {
@@ -235,8 +234,7 @@ fn terminate(pid: u32, t0: u64) -> Result<()> {
         {
             return Err(failed(e.message()));
         }
-        // Termination is asynchronous: wait (≤ 3 s) until its objects are gone, so taking the
-        // multi-instance lock right after doesn't find Roblox's event still there.
+        // Termination is asynchronous: wait until its objects (Roblox's event among them) are gone.
         if WaitForSingleObject(*h, 3_000) == WAIT_TIMEOUT {
             log::debug!("process {pid} still not gone 3 s after TerminateProcess");
         }
@@ -244,7 +242,6 @@ fn terminate(pid: u32, t0: u64) -> Result<()> {
     Ok(())
 }
 
-/// Posts WM_CLOSE to every top-level window (visible or not) of `pid`.
 fn post_close(pid: u32) {
     unsafe extern "system" fn each(hwnd: HWND, pid: LPARAM) -> BOOL {
         let mut owner = 0u32;
@@ -261,20 +258,15 @@ fn post_close(pid: u32) {
     let _ = unsafe { EnumWindows(Some(each), LPARAM(pid as isize)) };
 }
 
-/// Every process's top-level windows in Z order, from one `EnumWindows` for all: the tracker, the
-/// tiny sweep and the previews each ask for one client's many times a second.
 struct Windows {
     at: Instant,
     by_pid: HashMap<u32, Vec<isize>>,
 }
 
 static WINDOWS: Mutex<Option<Windows>> = Mutex::new(None);
-/// The list is made again once it is this old...
 const WINDOWS_FRESH: Duration = Duration::from_millis(500);
-/// ...or a window of the client asked about is gone, or it has none and the list is this old.
 const WINDOWS_RETRY: Duration = Duration::from_millis(100);
 
-/// `pid`'s top-level windows (visible or not), in Z order as of at most `WINDOWS_FRESH` ago.
 fn top_windows(pid: u32) -> Vec<HWND> {
     let mut w = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
     let stale = w.as_ref().is_none_or(|w| {
@@ -292,7 +284,6 @@ fn top_windows(pid: u32) -> Vec<HWND> {
     w.as_ref().and_then(|w| w.by_pid.get(&pid)).map_or_else(Vec::new, |l| l.iter().map(|&h| HWND(h as _)).collect())
 }
 
-/// Every top-level window by its process (window queries only).
 fn all_windows() -> HashMap<u32, Vec<isize>> {
     unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the map passed to EnumWindows below, alive for the whole call.
@@ -309,15 +300,11 @@ fn all_windows() -> HashMap<u32, Vec<isize>> {
     map
 }
 
-/// A visible top-level window of `pid` is not responding (`IsHungAppWindow`: it handled no
-/// messages for 5 s). Window queries only: no process handle is opened.
 pub fn hung(pid: u32) -> bool {
     // SAFETY: reads windows' state; a stale handle answers false.
     top_windows(pid).into_iter().any(|h| unsafe { IsWindowVisible(h).as_bool() && IsHungAppWindow(h).as_bool() })
 }
 
-/// The client's main window: its best visible top-level window without an owner (window
-/// queries only), skipping tool windows and zero-area helper windows, and whether it is minimized.
 pub fn main_window(pid: u32) -> Option<(HWND, bool)> {
     let mut best: Option<(HWND, bool, (bool, i64))> = None;
     for h in top_windows(pid) {
@@ -356,7 +343,6 @@ pub fn main_window(pid: u32) -> Option<(HWND, bool)> {
     best.map(|(h, iconic, _)| (h, iconic))
 }
 
-/// The process owning the window in front (window queries only), for the adaptive manager.
 pub fn foreground_pid() -> Option<u32> {
     let mut pid = 0u32;
     // SAFETY: reads which window is in front and its owner into a local; no handle is opened.
@@ -376,8 +362,6 @@ pub(super) fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> Option<Owned<HAND
         // SAFETY: as above.
         Ok(h) => Some(unsafe { Owned::new(h) }),
         Err(e) => {
-            // Polled every second; a process that is gone is normal, access denied (an elevated
-            // client) is said once.
             if e.code() == E_ACCESSDENIED {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| log::warn!("process {pid}: access denied (is Roblox running as administrator?)"));
@@ -388,12 +372,10 @@ pub(super) fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> Option<Owned<HAND
     }
 }
 
-/// Start of the process behind `h` in Unix seconds, `None` once it has exited (signalled).
 pub(super) fn started(h: HANDLE) -> Option<u64> {
     let (mut created, mut exited, mut kernel, mut user) =
         (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    // SAFETY: `h` is a live handle with PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE; the out
-    // pointers are locals.
+    // SAFETY: `h` is live with PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE; the out pointers are locals.
     unsafe {
         let wait = WaitForSingleObject(h, 0);
         if wait != WAIT_TIMEOUT {
@@ -410,7 +392,6 @@ pub(super) fn started(h: HANDLE) -> Option<u64> {
     Some(ticks.saturating_sub(UNIX_EPOCH_TICKS) / 10_000_000)
 }
 
-/// Whether a snapshot's NUL-terminated executable name is `name` (pure).
 fn is_named(exe: &[u16], name: &str) -> bool {
     let len = exe.iter().position(|&c| c == 0).unwrap_or(exe.len());
     String::from_utf16_lossy(&exe[..len]).eq_ignore_ascii_case(name)
@@ -427,7 +408,6 @@ mod tests {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// A windowless child from System32 (never Roblox).
     fn spawn(exe: &str, args: &[&str]) -> Child {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
         Command::new(root.join("System32").join(exe))
@@ -442,6 +422,28 @@ mod tests {
 
     fn sleeper() -> Child {
         spawn("PING.EXE", &["-n", "30", "127.0.0.1"])
+    }
+
+    #[test]
+    fn a_process_tree_follows_parents_once() {
+        let sorted = |mut v: Vec<u32>| {
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(sorted(tree(&[(2, 1), (3, 2), (4, 3)], 1)), [2, 3, 4], "a chain");
+        assert_eq!(sorted(tree(&[(2, 1), (3, 1), (4, 2), (9, 8)], 1)), [2, 3, 4], "siblings; others left out");
+        assert_eq!(sorted(tree(&[(2, 1), (1, 2), (3, 2)], 1)), [2, 3], "a cycle back to the root");
+        assert_eq!(sorted(tree(&[(5, 6), (6, 5), (2, 1), (5, 2)], 1)), [2, 5, 6], "a cycle below the root");
+        assert!(tree(&[(9, 8), (1, 0)], 1).is_empty(), "no children");
+    }
+
+    #[test]
+    fn descendants_leave_out_a_started_non_webview_child() {
+        let mut child = sleeper();
+        let own = descendants(std::process::id());
+        assert!(own.iter().all(|p| p.pid != child.id() && p.pid != std::process::id()), "{own:?}");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
@@ -462,7 +464,6 @@ mod tests {
         let own = start_time(std::process::id()).unwrap();
         assert!(own <= now && own > now - 3600, "{own} vs {now}");
         assert_eq!(start_time(u32::MAX), None);
-        // Exited, but our Child still holds its handle so the process object lingers: still gone.
         let mut done = spawn("cmd.exe", &["/c", "exit", "0"]);
         done.wait().unwrap();
         assert_eq!(start_time(done.id()), None);
@@ -476,7 +477,7 @@ mod tests {
         assert!(t0.is_some());
         close(pid, t0, true, Duration::from_secs(5)).unwrap();
         assert_eq!(child.try_wait().unwrap().and_then(|s| s.code()), Some(1));
-        close(pid, t0, true, Duration::from_secs(5)).unwrap(); // already gone
+        close(pid, t0, true, Duration::from_secs(5)).unwrap();
     }
 
     #[test]
@@ -525,7 +526,6 @@ mod tests {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: w!("roalt-test-windows"), ..Default::default() });
             let make = || CreateWindowExW(WINDOW_EX_STYLE(0), w!("roalt-test-windows"), w!("t"), WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, None, None, None, None).unwrap();
             let first = make();
-            // A new window shows once the list is old (other tests here look up this process too).
             std::thread::sleep(WINDOWS_FRESH);
             assert!(top_windows(pid).contains(&first));
             DestroyWindow(first).unwrap();

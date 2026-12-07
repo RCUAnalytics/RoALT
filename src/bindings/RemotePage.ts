@@ -6,7 +6,4 @@ import type { RemoteFavourite } from "./RemoteFavourite";
 import type { RemoteGroup } from "./RemoteGroup";
 import type { RemoteInstance } from "./RemoteInstance";
 
-/**
- * The rest of one of the lists that can grow; accounts have `AccountsPage`.
- */
 export type RemotePage = { "list": "groups", "items": Array<RemoteGroup> } | { "list": "favourites", "items": Array<RemoteFavourite> } | { "list": "instances", "items": Array<RemoteInstance> } | { "list": "metrics", "items": Array<ClientMetrics> } | { "list": "crashes", "items": Array<RemoteCrash> } | { "list": "bulkItems", "items": Array<BulkItem> };

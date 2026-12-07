@@ -14,16 +14,9 @@ import "./vault.css";
 
 export type LockReason = "start" | "manual" | "idle";
 
-/** What a form tells the card: a failed try, its problem gone, the vault open. */
 type Card = { onFail: () => void; onFixed: () => void; onOpen: () => void };
-/** How long the shackle lifts before the card starts to leave. */
 const LIFT_MS = 120;
 
-/**
- * The locked vault: one card, the master password in it. With a recovery code, "Forgot password?"
- * morphs the card into a reset (code, new password, confirm) that unlocks too. The fresh code goes
- * to RecoveryCodeHost.
- */
 export function UnlockScreen({ status, reason }: { status: VaultStatus; reason: LockReason }) {
   const qc = useQueryClient();
   const [card, animate] = useAnimate<HTMLDivElement>();
@@ -34,19 +27,17 @@ export function UnlockScreen({ status, reason }: { status: VaultStatus; reason: 
   const events: Card = {
     onFail: () => {
       setWrong(true);
-      // Reduced motion: no shake; the red keyhole and the field's outline still say it.
       if (!prefersReducedMotion()) animate(card.current, { x: [0, -6, 5, -3, 2, 0] }, { duration: 0.42, ease: EASE.out });
     },
     onFixed: () => setWrong(false),
-    // The shackle lifts and the card leaves; then the shell takes its place. On a timer, not the
-    // animation's end: a window out of sight draws no frames, and the vault is open already.
+    // A timer, not the animation's end: a window out of sight draws no frames.
     onOpen: () => {
       setWrong(false);
       setOpen(true);
       animate(card.current, { opacity: 0, scale: 0.97 }, { ...TWEEN.exit, delay: LIFT_MS / 1000 });
       setTimeout(() => {
         qc.setQueryData<VaultStatus>(qk.vault, { ...status, locked: false });
-        qc.invalidateQueries();
+        qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== qk.background[0] });
       }, LIFT_MS + DUR.exit);
     },
   };
@@ -55,7 +46,6 @@ export function UnlockScreen({ status, reason }: { status: VaultStatus; reason: 
     setWrong(false);
   };
 
-  // From the tray with auto-lock off it comes as "idle" too.
   const why = reason === "idle" && status.autoLockMinutes > 0 ? t("vault.lockedIdle", { count: status.autoLockMinutes }) : reason === "start" ? "" : t("vault.lockedManual");
   const lead = [why, t("vault.prompt", { count: status.accounts })].filter(Boolean).join(" ");
 
@@ -63,7 +53,6 @@ export function UnlockScreen({ status, reason }: { status: VaultStatus; reason: 
     <main className="vault-stage scroll flex-1 min-w-0">
       <div ref={card} className="vault-card enter">
         <Lock open={open} wrong={wrong} />
-        {/* The card springs to the new mode's height; the old one fades out before the new one fades in. */}
         <Morph axis="height" transition={SPRING.size}>
           <div className="relative">
             <AnimatePresence mode="popLayout" initial={false}>
@@ -93,9 +82,7 @@ function UnlockForm({ lead, hasRecovery, onForgot, onFail, onFixed, onOpen }: Ca
   const label = t("settings.masterPassword");
   const [pw, setPw] = useState("");
   const [peek, setPeek] = useState(false);
-  // `field`: about the password (under it, the field outlined); else about the attempt (under the form).
   const [problem, setProblem] = useState<{ field: boolean; text: string } | null>(null);
-  // Without a code, a wrong password brings up how to start over; it stays as long as the card.
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
   useEffect(() => form.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus(), []);
@@ -113,7 +100,6 @@ function UnlockForm({ lead, hasRecovery, onForgot, onFail, onFixed, onOpen }: Ca
     setBusy(true);
     try {
       await api.vaultUnlock(pw);
-      // Busy until the card has gone.
       onOpen();
     } catch (err) {
       const e2 = asError(err);
@@ -160,7 +146,6 @@ function UnlockForm({ lead, hasRecovery, onForgot, onFail, onFixed, onOpen }: Ca
   );
 }
 
-/** Where a reset's problem shows: under its field, or under the form. */
 type Slot = "code" | "next" | "confirm" | "form";
 
 function RecoverForm({ onBack, onFail, onFixed, onOpen }: Card & { onBack: () => void }) {
@@ -178,7 +163,6 @@ function RecoverForm({ onBack, onFail, onFixed, onOpen }: Card & { onBack: () =>
   };
   const edit = (at: Slot, set: (v: string) => void) => (v: string) => {
     set(v);
-    // A mismatch is about both passwords: either edit hands it to the live check.
     if (problem?.at === at || (at === "next" && problem?.at === "confirm")) {
       setProblem(null);
       onFixed();
@@ -197,7 +181,6 @@ function RecoverForm({ onBack, onFail, onFixed, onOpen }: Card & { onBack: () =>
     onFixed();
     try {
       const fresh = await api.vaultRecover(code, pw.nw);
-      // At once: the old code is void now, and the card is about to go.
       publishRecoveryCode(fresh);
       onOpen();
     } catch (err) {
@@ -248,7 +231,6 @@ function RecoverForm({ onBack, onFail, onFixed, onOpen }: Card & { onBack: () =>
   );
 }
 
-/** After a failed try: to the field to fix, its text selected so typing replaces it. */
 function refocus(form: HTMLFormElement | null) {
   requestAnimationFrame(() => {
     const field = form?.querySelector<HTMLInputElement>("input[aria-invalid=true]");
@@ -266,8 +248,6 @@ function Head({ title, text }: { title: string; text: string }) {
   );
 }
 
-/** The lock, in 1.5 px outline. Its keyhole is the accent, red after a failed try. The shackle drops
- * shut as the card arrives and lifts when the vault opens. */
 function Lock({ open, wrong }: { open: boolean; wrong: boolean }) {
   const above = useId();
   return (
@@ -275,7 +255,6 @@ function Lock({ open, wrong }: { open: boolean; wrong: boolean }) {
       <clipPath id={above}>
         <rect width="40" height="19" />
       </clipPath>
-      {/* Cut at the body's top edge, so the long leg stays inside it when the shackle lifts. */}
       <g clipPath={`url(#${above})`}>
         <motion.path
           d="M14 25V13a6 6 0 0 1 12 0v6"

@@ -13,7 +13,6 @@ import { presetOf } from "../performance/presets";
 import { Row, Section } from "./DetailOverview";
 import { fromGroups } from "./GroupDefaultsDialog";
 
-/** What the account's next client starts with, in words: "CPU limit 25 %, Efficiency mode, Anti-AFK off". */
 function keptWords({ limits: l, antiAfk }: ClientPrefs) {
   return fmtList(
     [
@@ -26,23 +25,19 @@ function keptWords({ limits: l, antiAfk }: ClientPrefs) {
   );
 }
 
-/** What this account's clients do differently from Settings and Performance. A refused change is
- * toasted and put back (useUpdateAccount). */
 export function DetailOverrides({ account: a }: { account: AccountSummary }) {
   const update = useUpdateAccount();
-  // The flags dialog shows a refusal itself.
   const quietUpdate = useUpdateAccount({ quiet: true });
   const settings = useSettings().data;
   const save = (patch: AccountPatch) => update.mutate({ id: a.id, patch });
-  // Nothing brings a client back while both are off, whatever this switch says.
   const nothingBrings = !!settings && !settings.autoRejoin && !settings.autoRestartOnCrash;
   const [editing, setEditing] = useState(false);
   const count = Object.keys(a.customFlags).length;
-  // What its groups give it where nothing is set here, in words.
   const g = fromGroups(a, useGroups().data ?? []);
   const given = [
     g.fullQuality && t("accounts.detail.fullQuality"),
     g.allowDisconnect && `${t("accounts.detail.bringBack")}: ${t("common.off")}`,
+    g.rejoinSameServer && t("accounts.detail.sameServer"),
     g.fpsCap !== null && `${t("accounts.detail.fpsCap")} ${g.fpsCap}`,
     g.launchArgs !== null && `${t("accounts.detail.launchArgs")} ${g.launchArgs}`,
     g.discordMuted && t("accounts.detail.muteDiscord"),
@@ -66,6 +61,11 @@ export function DetailOverrides({ account: a }: { account: AccountSummary }) {
         <Row label={t("accounts.detail.bringBack")} hint={!nothingBrings && t("accounts.detail.bringBackHint")}>
           <Switch label={t("accounts.detail.bringBack")} checked={!a.allowDisconnect} onChange={(back) => save({ allowDisconnect: !back })} />
         </Row>
+        {!a.allowDisconnect && (
+          <Row label={t("accounts.detail.sameServer")} hint={t("accounts.detail.sameServerHint")}>
+            <Switch label={t("accounts.detail.sameServer")} checked={a.rejoinSameServer} onChange={(rejoinSameServer) => save({ rejoinSameServer })} />
+          </Row>
+        )}
         {nothingBrings && (
           <div className="flex flex-col items-start gap-2">
             <p className="alert text-[13px]">{t("accounts.detail.bringBackOff")}</p>
@@ -113,7 +113,6 @@ export function DetailOverrides({ account: a }: { account: AccountSummary }) {
           />
         </Section>
       )}
-      {/* Given on the Performance page ("Chosen accounts"): here it is only named and removed. */}
       {a.profile && (
         <Section>
           <Row label={t("accounts.detail.profile")} hint={t("accounts.detail.profileHint")}>
@@ -122,13 +121,11 @@ export function DetailOverrides({ account: a }: { account: AccountSummary }) {
           <p className="text-[13px] text-fg-2">{t(presetOf(a.profile)?.label ?? "performance.custom")}</p>
         </Section>
       )}
-      {/* Only once a client of its was given something: there is nothing to set here, only to forget. */}
       {a.clientLimits && (
         <Section>
           <Row label={t("accounts.detail.clientLimits")} hint={t("accounts.detail.clientLimitsHint")}>
             <Button size="md" onClick={() => save({ clearClientLimits: true })}>{t("accounts.detail.clientLimitsClear")}</Button>
           </Row>
-          {/* Nothing to list: it keeps "no limits", over what its group gives. */}
           <p className="text-[13px] text-fg-2">{keptWords(a.clientLimits) || t("common.default")}</p>
         </Section>
       )}

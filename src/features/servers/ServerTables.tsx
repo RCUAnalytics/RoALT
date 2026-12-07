@@ -1,12 +1,11 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { GameServer, PrivateServer } from "../../api";
 import { useAccounts, useInstances } from "../../data";
 import { Skeleton } from "../../ui/Bits";
 import { IconButton } from "../../ui/Button";
 import { riseIn, STAGGER, useFreshItems } from "../../ui/motion";
 import { StatusPill } from "../../ui/Status";
-import { toast, toastError } from "../../ui/Toast";
+import { copyText } from "../../ui/Toast";
 import { fmtList, fmtNum, isRtl, t } from "../../i18n";
 import { accountName } from "../accounts/shared";
 import { isRunning } from "../launch/Running";
@@ -16,11 +15,8 @@ import { NONE } from "../monitor/format";
 export type Pick = { kind: "public"; id: string } | { kind: "private"; id: number } | null;
 
 export const short = (id: string) => `${id.slice(0, 8)}…${id.slice(-4)}`;
-const copyJob = (id: string) => writeText(id).then(() => toast(t("servers.jobCopied")), toastError);
+const copyJob = (id: string) => copyText(id, t("servers.jobCopied"));
 
-/** Rows that arrive (the first page, the next one, a refresh) rise in 12 ms apart, capped at the
- * 12th: riseIn steps 24 ms, so half steps. A list past STAGGER.listLimit rows just shows them.
- * Returns the tbody's ref. */
 function useRowRise(ids: (string | number)[]) {
   const body = useRef<HTMLTableSectionElement>(null);
   const fresh = useFreshItems(ids);
@@ -34,8 +30,6 @@ function useRowRise(ids: (string | number)[]) {
   return body;
 }
 
-/** Eight placeholder rows at a real row's size while the first page loads; `cells` follow the
- * radio's column. */
 const ghosts = (cells: ReactNode) =>
   Array.from({ length: 8 }, (_, i) => (
     <tr key={i} aria-hidden="true" className="row h-11 pointer-events-none">
@@ -50,8 +44,6 @@ const SEATS_GHOST = (
   </div>
 );
 
-/** Seats taken, at the true ratio; a new count springs to its share (servers.css). A clip, not a
- * width: nothing is laid out per frame, and a long list costs no script. */
 function Players({ playing, max }: { playing: number; max: number }) {
   const open = 100 - Math.min(100, (playing / (max || 1)) * 100);
   return (
@@ -68,7 +60,6 @@ function Players({ playing, max }: { playing: number; max: number }) {
   );
 }
 
-/** Which servers the user's own running clients are in: job id to those accounts' names. */
 function useMine() {
   const instances = useInstances().data ?? [];
   const names = new Map((useAccounts().data ?? []).map((a) => [a.id, accountName(a)]));
@@ -80,15 +71,11 @@ function useMine() {
   return mine;
 }
 
-/** `servers` null: the first page is on its way. `fastest`: the list is in Roblox's best-ping order
- * for the asking account, so row 1 is fastest. A server one of the user's clients is in says so. */
 export function PublicTable({ servers, placeId, pick, fastest, radio, onPick }: {
   servers: GameServer[] | null;
-  /** The game the servers are of: their RoALT links need it. */
   placeId: number | null;
   pick: string | null;
   fastest: boolean;
-  /** The radio group's name, one per browser. */
   radio: string;
   onPick: (id: string) => void;
 }) {
@@ -174,9 +161,7 @@ export function PublicTable({ servers, placeId, pick, fastest, radio, onPick }: 
   );
 }
 
-/** Access codes stay out of the UI: a row only says whether this account can join. */
 export function PrivateTable({ servers, pick, radio, onPick }: {
-  /** Null: the first page is on its way. */
   servers: PrivateServer[] | null;
   pick: number | null;
   radio: string;

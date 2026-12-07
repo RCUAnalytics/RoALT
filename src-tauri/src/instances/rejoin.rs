@@ -1,13 +1,3 @@
-//! Auto-rejoin and auto-restart: the tracker loop hands over clients Roblox disconnected, that
-//! crashed, hung or stayed over the memory limit (`Tracker::take_rejoins`). With
-//! `settings.auto_rejoin` (disconnects), `settings.auto_restart_on_crash` (crashes, hangs) or
-//! `settings.mem_restart_mb` (memory) on, each still open is closed and the account launched again into the same target after a backoff
-//! (`launcher::bulk::jittered(backoff(settings.launch_delay_ms, recent))`), within the crash
-//! breaker: at most `settings.breaker_max` relaunches of one account per
-//! `settings.breaker_window_min` minutes. A client stays open until the launch looks possible, and
-//! what may pass by itself (no network, Roblox down, a batch, a locked vault) is tried again for
-//! `RETRY_FOR`: a short outage disconnects every client at once, and must not end them all.
-
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,21 +5,17 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 
+use super::reasons::Policy;
 use super::tracker::Rejoin;
 use crate::App;
 use crate::commands::{self, notice};
 use crate::error::AppError;
-use crate::launcher::bulk::{jittered, name_of};
-use crate::model::{AccountStatus, AccountSummary, CrashKind, Instance, InstanceState, LaunchTarget, Settings};
+use crate::launcher::bulk::{jittered, shown_name};
+use crate::model::{AccountStatus, AccountSummary, ActivityKind, CrashKind, Instance, InstanceState, LaunchTarget, Settings, Standing};
 
-/// Rejoins take turns: launches go one at a time, each after its own delay.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The crash breaker's memory: when each account was last relaunched (Unix ms), oldest first,
-/// persisted in `settings` under `RECENT_KEY` so restarting RoALT does not reset the breaker.
-/// Changed only while holding `TURN`.
 const RECENT_KEY: &str = "rejoin_recent";
-/// Upper bound on how long persisted breaker entries are kept (24 hours).
 const RECENT_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
 struct RecentStore {
@@ -39,23 +25,26 @@ struct RecentStore {
 
 static RECENT: Mutex<RecentStore> = Mutex::new(RecentStore { loaded: false, entries: Vec::new() });
 
-/// How long a relaunch that can't go ahead yet is tried again.
 const RETRY_FOR: Duration = Duration::from_secs(60 * 60);
-/// Wakes the relaunches waiting to try again (`retry_now`).
+static WOKE: Mutex<Option<Instant>> = Mutex::new(None);
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+const OUTAGE_MAX: Duration = Duration::from_secs(12 * 60 * 60);
+const WAVE_K: usize = 3;
+const WAVE_WINDOW: Duration = Duration::from_secs(30);
+const AWAY_MS: u32 = 10 * 60 * 1000;
+
+struct Outage {
+    drops: VecDeque<(Instant, i64)>,
+    since: Option<(i64, Instant)>,
+}
+
+static OUTAGE: Mutex<Outage> = Mutex::new(Outage { drops: VecDeque::new(), since: None });
 static RETRY_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
-/// One `launcher::launch_check` at a time, outside `TURN`, so a slow network holds up no launches.
 static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// When clients waiting for that were last mentioned, and how often: an outage holds up all of them.
 static WAITING_SAID: Mutex<Option<Instant>> = Mutex::new(None);
 const WAITING_SAY_EVERY: Duration = Duration::from_secs(5 * 60);
-/// Once per run, since closing Roblox's window by hand looks like a crash too.
 static CRASH_HINT_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Called by the tracker loop after each poll with what `take_rejoins` returned. Drops those
-/// whose setting is off (`enabled`) or whose account allows disconnects, silently. Otherwise,
-/// per rejoin, on the async runtime: wait the backoff, then go through `attempt`, again after
-/// `retry_wait` for as long as it says the problem may pass (at most `RETRY_FOR`, then note "Gave
-/// up after ..." and an error notice). A crash with only auto-rejoin on is said once per run.
 pub fn handle(app: &AppHandle, rejoins: Vec<Rejoin>) {
     if rejoins.is_empty() {
         return;
@@ -75,8 +64,8 @@ pub fn handle(app: &AppHandle, rejoins: Vec<Rejoin>) {
     {
         notice(app, true, tr!("A client closed unexpectedly and wasn't relaunched: {rejoin} only covers disconnects. To relaunch crashed clients too, turn on {restart} in Settings.", rejoin = tr!("Auto-rejoin"), restart = tr!("Auto-restart after a crash")));
     }
+    let mut dropped = Vec::new();
     for r in on {
-        // Who the account is now, so an id removed and reused during the wait is told apart.
         let account = s
             .db
             .effective(r.account_id)
@@ -89,7 +78,17 @@ pub fn handle(app: &AppHandle, rejoins: Vec<Rejoin>) {
         if account.as_ref().is_some_and(|a| a.allow_disconnect) {
             continue;
         }
-        // One is at work on it already (the client recovered for a moment and got into trouble again).
+        if r.outage {
+            dropped.push(r.account_id);
+        }
+        if r.policy == Policy::Never {
+            let Some(advice) = s.tracker.get(&r.from).and_then(|i| i.advice) else { continue };
+            let note = tr!("Not rejoined: {what}", what = advice.what);
+            s.tracker.give_up(&r.from, note.clone());
+            record_gave_up(app, account.as_ref(), r.account_id, note);
+            commands::instances_changed(app);
+            continue;
+        }
         if !s.tracker.begin_relaunch(&r.from, commands::now_ms()) {
             continue;
         }
@@ -102,20 +101,119 @@ pub fn handle(app: &AppHandle, rejoins: Vec<Rejoin>) {
             commands::instances_changed(&app);
         });
     }
+    if !dropped.is_empty() {
+        note_drops(app, &dropped);
+    }
 }
 
-/// Relaunches waiting to try again do so now, say once the network is back.
+fn outage() -> std::sync::MutexGuard<'static, Outage> {
+    OUTAGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn outage_since() -> Option<i64> {
+    outage().since.map(|(ms, _)| ms)
+}
+
+fn note_drops(app: &AppHandle, accounts: &[i64]) {
+    let now = Instant::now();
+    let clients = {
+        let mut o = outage();
+        o.drops.extend(accounts.iter().map(|&a| (now, a)));
+        let n = wave(&mut o.drops, now);
+        if o.since.is_some() || n < WAVE_K {
+            return;
+        }
+        o.since = Some((commands::now_ms(), now));
+        n
+    };
+    log::warn!("outage: {clients} accounts dropped within {} s; relaunches wait up to {} h", WAVE_WINDOW.as_secs(), OUTAGE_MAX.as_secs() / 3600);
+    notice(app, true, tr!("Roblox or the connection seems to be down (clients dropped at once: {n}). RoALT waits and brings them back.", n = clients));
+    crate::activity::record(app, None, None, ActivityKind::Outage, Some(&clients.to_string()));
+    crate::discord::notify(app, crate::discord::Event::Outage { clients });
+    commands::instances_changed(app);
+}
+
+fn wave(drops: &mut VecDeque<(Instant, i64)>, now: Instant) -> usize {
+    drops.retain(|(t, _)| now.saturating_duration_since(*t) <= WAVE_WINDOW);
+    let mut ids: Vec<i64> = drops.iter().map(|(_, a)| *a).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}
+
+pub fn got_through(app: &AppHandle) {
+    let Some((since_ms, started)) = ({
+        let mut o = outage();
+        o.since.take().inspect(|_| o.drops.clear())
+    }) else {
+        return;
+    };
+    let minutes = started.elapsed().as_secs() / 60;
+    log::info!("outage over after {minutes} min");
+    forget_since(&app.state::<App>().db, since_ms);
+    let back = tr!("Back after {minutes} min: clients are coming back.", minutes = minutes);
+    notice(app, false, back);
+    crate::activity::record(app, None, None, ActivityKind::Recovered, Some(&format!("{minutes} min")));
+    crate::discord::notify(app, crate::discord::Event::Recovered { minutes });
+    retry_now();
+    commands::instances_changed(app);
+}
+
+pub fn end_outage_if_idle(app: &AppHandle) {
+    if outage_since().is_none() || app.state::<App>().tracker.any_returning() {
+        return;
+    }
+    outage().since = None;
+    log::info!("outage: nothing waits any more");
+    commands::instances_changed(app);
+}
+
+fn forget_since(db: &crate::storage::Db, since_ms: i64) {
+    let window_ms = db.settings().map_or(0, |v| i64::from(v.breaker_window_min) * 60_000);
+    let encoded = {
+        let mut store = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        if !store.loaded {
+            return;
+        }
+        drop_since(&mut store.entries, since_ms);
+        encode_recent(&store.entries, commands::now_ms(), window_ms.max(RECENT_KEEP_MS))
+    };
+    if let Err(e) = db.set_setting_value(RECENT_KEY, Some(&encoded)) {
+        log::debug!("auto-rejoin: could not persist breaker history: {e}");
+    }
+}
+
+fn drop_since(entries: &mut [(i64, VecDeque<i64>)], since_ms: i64) {
+    for (_, times) in entries.iter_mut() {
+        times.retain(|&t| t < since_ms);
+    }
+}
+
 pub fn retry_now() {
     RETRY_NOW.notify_waiters();
 }
 
-/// `enabled` for `r`, under its account's own performance profile (it can set the memory limit).
-fn wanted(s: &App, v: &Settings, r: &Rejoin) -> bool {
-    let own = s.db.account(r.account_id).ok().and_then(|a| a.profile);
-    enabled(&crate::performance::overlay(v, own.as_ref()), r.cause)
+pub fn woke() {
+    *WOKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    ASLEEP.store(false, Ordering::Relaxed);
+    retry_now();
 }
 
-/// Disconnects follow auto-rejoin; crashes and hangs auto-restart; memory the memory limit.
+// A task can thaw before Windows' resume message arrives.
+pub fn sleeping() {
+    ASLEEP.store(true, Ordering::Relaxed);
+}
+
+fn woke_at() -> Option<Instant> {
+    *WOKE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wanted(s: &App, v: &Settings, r: &Rejoin) -> bool {
+    let own = s.db.account(r.account_id).ok().and_then(|a| a.profile);
+    let rule = s.tracker.get(&r.from).and_then(|i| s.db.game_rule_for(&i));
+    enabled(&crate::performance::layered(v, rule.as_ref(), own.as_ref()), r.cause)
+}
+
 fn enabled(v: &Settings, cause: CrashKind) -> bool {
     match cause {
         CrashKind::Disconnect => v.auto_rejoin,
@@ -133,45 +231,53 @@ async fn rejoin(app: &AppHandle, r: Rejoin, user_id: Option<i64>) {
     });
     let window_ms = i64::from(v.breaker_window_min) * 60_000;
     let n = with_recent(&s.db, r.account_id, |t| recent_ms(t, commands::now_ms(), window_ms));
-    let (kills, since) = (s.bulk.kills(), Instant::now());
+    let (kills, started) = (s.bulk.kills(), Instant::now());
+    let mut since = started;
     let (mut closed, mut tries) = (false, 0);
-    // The waits are outside `attempt`'s turn, so one account's don't hold up the rest.
-    let mut wait = jittered(backoff(v.launch_delay_ms, n));
+    let mut wait = first_wait(r.policy, jittered(backoff(v.launch_delay_ms, n)));
     let mut press = RETRY_NOW.notified();
+    let mut parked = false;
     loop {
-        // Ok: `retry_now`; Err: the wait is over.
+        s.tracker.set_relaunch_at(&r.from, Some(commands::now_ms() + wait.as_millis() as i64));
         let _ = tokio::time::timeout(wait, press).await;
-        // From here: a press during the attempt counts for the wait after it.
+        s.tracker.set_relaunch_at(&r.from, None);
         press = RETRY_NOW.notified();
-        let Some(why) = attempt(app, &s, &r, user_id, kills, &mut closed).await else { return };
+        let outage = outage_since().is_some();
+        parked |= outage;
+        if outage {
+            since = Instant::now();
+        }
+        let Some(why) = attempt(app, &s, &r, user_id, kills, &mut closed, parked).await else { return };
         s.tracker.set_relaunch_problem(&r.from, Some(why.clone()));
         commands::instances_changed(app);
         let again = if r.cause == CrashKind::Disconnect { "rejoin" } else { "restart" };
         log::info!("auto-{again} of instance {} waits (try {}): {why}", r.from, tries + 1);
-        if since.elapsed() >= RETRY_FOR {
-            let minutes = RETRY_FOR.as_secs() / 60;
+        let awake_since = |t: Instant| woke_at().map_or(t, |w| t.max(w)).elapsed();
+        let (total, waited) = (awake_since(started), awake_since(since));
+        if !ASLEEP.load(Ordering::Relaxed) && gives_up(total, waited) {
+            let minutes = if total >= OUTAGE_MAX { OUTAGE_MAX } else { RETRY_FOR }.as_secs() / 60;
             give_up(&s, &r, closed, tr!("Gave up after {minutes} minutes of trying", minutes = minutes));
             commands::instances_changed(app);
             let acct = s.db.effective(r.account_id).ok();
-            let name = acct.as_ref().map_or_else(|| tr!("An account"), name_of);
+            let streamer = s.db.settings().is_ok_and(|v| v.streamer_mode);
+            let name = acct.as_ref().map_or_else(|| tr!("An account"), |a| shown_name(a, streamer));
             let text = if r.cause == CrashKind::Disconnect {
                 tr!("{name} wasn't rejoined after {minutes} minutes of trying: {why}", name = name, minutes = minutes, why = why)
             } else {
                 tr!("{name} wasn't restarted after {minutes} minutes of trying: {why}", name = name, minutes = minutes, why = why)
             };
             notice(app, true, text);
-            discord_gave_up(app, acct.as_ref(), r.account_id, tr!("gave up after {minutes} minutes: {why}", minutes = minutes, why = why));
+            record_gave_up(app, acct.as_ref(), r.account_id, tr!("gave up after {minutes} minutes: {why}", minutes = minutes, why = why));
             return;
         }
-        if say_waiting(Instant::now()) {
+        if !outage && say_waiting(Instant::now()) {
             notice(app, false, tr!("Waiting to relaunch clients. RoALT keeps trying for up to {minutes} minutes. Last problem: {why}", minutes = RETRY_FOR.as_secs() / 60, why = why));
         }
-        wait = retry_wait(tries);
+        wait = if outage { outage_wait(tries) } else { retry_wait(tries) };
         tries += 1;
     }
 }
 
-/// `Tracker::give_up`, with the note shown also when RoALT itself closed the client (`closed`).
 fn give_up(s: &App, r: &Rejoin, closed: bool, note: String) {
     if closed {
         s.tracker.clear_closing(&r.from);
@@ -179,30 +285,16 @@ fn give_up(s: &App, r: &Rejoin, closed: bool, note: String) {
     s.tracker.give_up(&r.from, note);
 }
 
-/// One go at the relaunch; `Some(why)` when it may work later, None when it is over one way or
-/// another. It is dropped silently when Kill all was pressed or it is no longer wanted
-/// (`Tracker::relaunch_wanted`). A public network waits. A client still open stays so until
-/// `launcher::update::update_hold` and `launcher::launch_check` pass; both go before the turn,
-/// so waiting on the network holds up no launches. Then, in its turn and in flight
-/// (`Bulk::begin_rejoin`), whether it is still wanted is asked again; skip it (`skip_reason`;
-/// logged, plus an `app://notice`, unless it may pass); give up (note "Gave up after N ...", error
-/// notice) when the breaker trips; close the client (graceful for `close_grace_s`, then forced;
-/// marked as closed by RoALT); `commands::launch_tracked(account, target, the old
-/// client's FPS cap)` and `tracker.set_rejoins(new id, r.rejoins)`. Only a launch that happened
-/// counts for the breaker. `closed`: the old client was closed by an earlier go too.
-async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kills: u64, closed: &mut bool) -> Option<String> {
+async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kills: u64, closed: &mut bool, parked: bool) -> Option<String> {
     let v = s.db.settings().unwrap_or_else(|e| {
         log::warn!("auto-rejoin of instance {}: could not read settings, using defaults: {e}", r.from);
         Settings::default()
     });
     let window_ms = i64::from(v.breaker_window_min) * 60_000;
-    // Kill all, Close all, cleared, or back in a game (the player pressed Reconnect), responding
-    // again or closed by the user: nothing to do.
     let over = |closed: bool| s.bulk.kills() != kills || !s.tracker.relaunch_wanted(&r.from, closed);
     if over(*closed) {
         return None;
     }
-    // The client may have recovered and got into other trouble during the wait: its setting counts.
     let r = &Rejoin { cause: if *closed { r.cause } else { s.tracker.cause_of(&r.from).unwrap_or(r.cause) }, ..r.clone() };
     let account = s
         .db
@@ -214,29 +306,36 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         })
         .ok()
         .filter(|a| Some(a.user_id) == user_id);
-    let name = account.as_ref().map_or_else(|| tr!("An account"), name_of);
+    let streamer = s.db.settings().is_ok_and(|v| v.streamer_mode);
+    let name = account.as_ref().map_or_else(|| tr!("An account"), |a| shown_name(a, streamer));
     let rejoin = r.cause == CrashKind::Disconnect;
     let again = if rejoin { "rejoins" } else { "restarts" };
     if let Some(why) = crate::network::blocked(s) {
         return Some(why);
     }
-    // Target for this relaunch: after a 288 shutdown, failed join, or repeat rejoin, a fixed
-    // Server job id falls back to its Place so RoALT doesn't loop on a dead server.
-    let target = effective_target(&r.target, r.fallback_place);
-    // Before anything is closed: the relaunch would be refused, and the old client gone for nothing.
+    let target = effective_target(r, account.as_ref().is_some_and(|a| a.rejoin_same_server));
+    if let LaunchTarget::Server { job_id, .. } = &target
+        && r.last_server.as_ref() == Some(&target)
+    {
+        log::info!("auto-rejoin of {}: same server {job_id}", r.from);
+    }
+    if let LaunchTarget::Server { job_id, .. } = &target
+        && r.rescue.as_ref() == Some(&target)
+    {
+        log::info!("instance {}: teleport failed, rejoining to sibling server {job_id}", r.from);
+    }
     let open = |s: &App| s.tracker.get(&r.from).is_some_and(|i| i.state != InstanceState::Exited);
     if open(s) && account.is_some() {
         let _one = CHECK.lock().await;
         if over(*closed) {
             return None;
         }
-        // All those waiting go anyway, so they don't wait for each other.
         let hold = crate::launcher::update::update_hold(s, s.tracker.relaunches_open()).await;
         if over(*closed) {
             return None;
         }
-        if hold.is_some() {
-            return hold;
+        if let Some(hold) = hold {
+            return Some(fleet_or_hold(app, s, hold));
         }
         crate::launcher::update::publish(app);
         let check = crate::launcher::launch_check(s, r.account_id, &target).await;
@@ -251,8 +350,6 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         }
     }
     let _turn = TURN.lock().await;
-    // Until the launch is done, batches and single launches wait (one at a time).
-    // A Roblox install waits out first: after `busy` is set, one starting now sees this rejoin.
     let wait_until = Instant::now() + crate::launcher::update::INSTALL_TIMEOUT;
     let busy = loop {
         let busy = s.bulk.begin_rejoin();
@@ -262,7 +359,6 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         drop(busy);
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
-    // Things may have moved during those waits; from here to the close nothing waits.
     if over(*closed) {
         return None;
     }
@@ -281,12 +377,12 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         };
         notice(app, false, text);
         if notify_discord {
-            discord_gave_up(app, account.as_ref(), r.account_id, why);
+            record_gave_up(app, account.as_ref(), r.account_id, why);
         }
         return None;
     }
     let n = with_recent(&s.db, r.account_id, |t| recent_ms(t, commands::now_ms(), window_ms));
-    if n >= v.breaker_max {
+    if n >= v.breaker_max && outage_since().is_none() {
         log::info!("instance {}: crash breaker tripped ({n} relaunches in {} min)", r.from, v.breaker_window_min);
         let (note, text) = if rejoin {
             (
@@ -314,6 +410,7 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         give_up(s, r, *closed, note);
         commands::instances_changed(app);
         notice(app, true, text);
+        crate::activity::record(app, Some(r.account_id), Some(&r.from), ActivityKind::Breaker, Some(&format!("{n}/{} min", v.breaker_window_min)));
         if !account.as_ref().is_some_and(|a| a.discord_muted) {
             let name = crate::discord::name_of(account.as_ref(), r.account_id);
             crate::discord::notify(app, crate::discord::Event::Breaker { name, count: n, window_min: v.breaker_window_min });
@@ -321,7 +418,6 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         return None;
     }
     *closed |= open(s);
-    // The client stuck on its disconnect dialog or hung; its exit is ours, not unexpected.
     if let Some((pid, started)) = s.tracker.mark_restart(&r.from, Some(r.cause)) {
         let grace = Duration::from_secs(u64::from(v.close_grace_s));
         let ended =
@@ -336,11 +432,9 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
                 tr!("{name} couldn't be restarted: its old client didn't close.", name = name)
             };
             notice(app, true, text);
-            discord_gave_up(app, account.as_ref(), r.account_id, tr!("its old client didn't close"));
+            record_gave_up(app, account.as_ref(), r.account_id, tr!("its old client didn't close"));
             return None;
         }
-        // A hung client is still live in the tracker until the next poll ends it; launching
-        // before that would be refused as "already running".
         let deadline = Instant::now() + Duration::from_secs(5);
         while s.tracker.get(&r.from).is_some_and(|i| i.state != InstanceState::Exited) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -349,15 +443,12 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
             log::debug!("auto-{again}: instance {} still not exited after 5 s; launching anyway", r.from);
         }
     }
-    // Kill all or Close all pressed while the old client was closing.
     if over(*closed) {
         log::debug!("auto-{again} of instance {} dropped: Kill all or Close all was pressed", r.from);
         return None;
     }
-    // The launch's own FPS cap carries over.
     let fps_cap = s.tracker.get(&r.from).and_then(|i| i.fps_cap);
     match commands::launch_tracked(app, s, r.account_id, target, None, fps_cap, !*closed).await {
-        // Close all pressed during the launch: this client goes too.
         Ok((_, inst)) if !s.tracker.is_relaunching(&r.from) => {
             log::debug!("auto-{again} of instance {} dropped during the launch: closing {}", r.from, inst.id);
             if let Some((pid, started)) = s.tracker.mark_closing(&inst.id) {
@@ -371,18 +462,17 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         }
         Ok((_, inst)) => {
             record_relaunch(&s.db, r.account_id, commands::now_ms(), window_ms);
-            s.tracker.set_rejoins(&inst.id, r.rejoins);
-            // "Close after" counts the whole run, relaunches included.
+            s.tracker.set_rejoins(&inst.id, r.rejoins, &r.target);
             s.tracker.carry_session(&inst.id, &r.from);
             commands::instances_changed(app);
             log::info!("auto-{again} ({}/{} in the window): instance {} relaunched as {}", n + 1, v.breaker_max, r.from, inst.id);
-            if !account.as_ref().is_some_and(|a| a.discord_muted) {
+            crate::activity::record(app, Some(r.account_id), Some(&inst.id), ActivityKind::Restart, Some(r.cause.as_str()));
+            if !parked && !account.as_ref().is_some_and(|a| a.discord_muted) {
                 let name = crate::discord::name_of(account.as_ref(), r.account_id);
                 crate::discord::notify(app, crate::discord::Event::Restart { name, cause: r.cause });
             }
             None
         }
-        // Kill all during the launch: dropped, as above.
         Err(_) if s.bulk.kills() != kills => None,
         Err(e) => {
             log::warn!("auto-{again} of instance {} failed: {e}", r.from);
@@ -391,25 +481,51 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
     }
 }
 
-/// Maps a fixed `Server` target to its `Place` when `fallback_place` is set (after a 288 shutdown,
-/// failed join, or repeat rejoin), so RoALT doesn't loop on a dead job id.
-fn effective_target(target: &LaunchTarget, fallback_place: bool) -> LaunchTarget {
-    if fallback_place && let LaunchTarget::Server { place_id, .. } = target {
-        return LaunchTarget::Place { place_id: *place_id, launch_data: None };
+fn fleet_or_hold(app: &AppHandle, s: &App, hold: String) -> String {
+    if !s.db.settings().is_ok_and(|v| v.restart_fleet_for_updates) {
+        return hold;
     }
-    target.clone()
+    let c = crate::launcher::update::client(s);
+    let list = s.tracker.list();
+    let loading = list.iter().filter(|i| matches!(i.state, InstanceState::Starting | InstanceState::Joining)).count();
+    let tracked_live = list.iter().filter(|i| i.state != InstanceState::Exited).count();
+    let roblox_running = super::process::roblox_processes().len().saturating_sub(super::process::idle_tray_copies().len());
+    let held = list.iter().any(|i| i.held && i.state != InstanceState::Exited);
+    let busy = held || s.bulk.any_busy() || s.update.installing() || s.self_update.installing() || s.update.restarting_fleet();
+    let tried = s.update.fleet_tried(c.latest.as_deref());
+    let gate = |away| crate::launcher::update::may_restart_fleet(true, &c, tracked_live, roblox_running, loading, away, busy, tried);
+    if gate(crate::session::locked() || super::afk::user_idle_ms() >= AWAY_MS) {
+        tauri::async_runtime::spawn(crate::launcher::update::restart_fleet(app.clone()));
+        tr!("Roblox has an update: restarting every client for it.")
+    } else if gate(true) {
+        tr!("Roblox has an update. Once nobody has used this PC for 10 minutes, RoALT closes every client, updates Roblox and starts them again.")
+    } else {
+        hold
+    }
 }
 
-/// Tells Discord when a relaunch stops for good (respecting `discord_muted`).
-fn discord_gave_up(app: &AppHandle, account: Option<&AccountSummary>, account_id: i64, reason: String) {
+fn effective_target(r: &Rejoin, same_server: bool) -> LaunchTarget {
+    if let Some(rescue) = &r.rescue {
+        return rescue.clone();
+    }
+    if same_server && r.cause == CrashKind::Disconnect && let Some(server) = &r.last_server {
+        return server.clone();
+    }
+    if r.fallback_place && let LaunchTarget::Server { place_id, .. } = &r.target {
+        return LaunchTarget::Place { place_id: *place_id, launch_data: None };
+    }
+    r.target.clone()
+}
+
+fn record_gave_up(app: &AppHandle, account: Option<&AccountSummary>, account_id: i64, reason: String) {
+    crate::activity::record(app, Some(account_id), None, ActivityKind::GaveUp, Some(&reason));
     if !account.is_some_and(|a| a.discord_muted) {
         let name = crate::discord::name_of(account, account_id);
         crate::discord::notify(app, crate::discord::Event::GaveUp { name, reason });
     }
 }
 
-/// A launch (or its check) failed: `Some(why)` when it may work later; else the user is told. Roblox
-/// missing counts as passing: its updater swaps the install, and that closes clients too.
+// Roblox missing counts as passing: its updater swaps the install, and that closes clients too.
 fn failed(app: &AppHandle, account: Option<&AccountSummary>, account_id: i64, name: &str, rejoin: bool, e: &AppError) -> Option<String> {
     let why = e.message();
     if e.temporary() || crate::launcher::client::find().is_err() {
@@ -421,16 +537,28 @@ fn failed(app: &AppHandle, account: Option<&AccountSummary>, account_id: i64, na
         tr!("{name} couldn't be restarted: {why}", name = name, why = why)
     };
     notice(app, true, text);
-    discord_gave_up(app, account, account_id, why);
+    record_gave_up(app, account, account_id, why);
     None
 }
 
-/// The wait before trying again after `tries` retries: 15 s, doubling up to 2 minutes (pure).
+const BACK_OFF: Duration = Duration::from_secs(90);
+
+fn first_wait(policy: Policy, base: Duration) -> Duration {
+    if policy == Policy::BackOff { base.max(BACK_OFF) } else { base }
+}
+
 fn retry_wait(tries: u32) -> Duration {
     Duration::from_secs(15 << tries.min(3))
 }
 
-/// Whether waiting clients should be mentioned now; at most every `WAITING_SAY_EVERY`.
+fn outage_wait(tries: u32) -> Duration {
+    Duration::from_secs([60, 120, 300, 600][tries.min(3) as usize])
+}
+
+fn gives_up(total: Duration, since_outage: Duration) -> bool {
+    total >= OUTAGE_MAX || since_outage >= RETRY_FOR
+}
+
 fn say_waiting(now: Instant) -> bool {
     let mut said = WAITING_SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_some_and(|t| now.saturating_duration_since(t) < WAITING_SAY_EVERY) {
@@ -440,7 +568,6 @@ fn say_waiting(now: Instant) -> bool {
     true
 }
 
-/// Runs `f` on the account's relaunch times (Unix ms), loading persisted history once.
 fn with_recent<T>(db: &crate::storage::Db, account_id: i64, f: impl FnOnce(&mut VecDeque<i64>) -> T) -> T {
     let mut store = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if !store.loaded {
@@ -459,7 +586,6 @@ fn with_recent<T>(db: &crate::storage::Db, account_id: i64, f: impl FnOnce(&mut 
     f(&mut store.entries[i].1)
 }
 
-/// Records a relaunch timestamp for `account_id` and persists the pruned breaker history to SQLite.
 fn record_relaunch(db: &crate::storage::Db, account_id: i64, now_ms: i64, window_ms: i64) {
     let encoded = {
         let mut store = RECENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -480,7 +606,6 @@ fn record_relaunch(db: &crate::storage::Db, account_id: i64, now_ms: i64, window
     }
 }
 
-/// Forgets relaunches older than `window_ms`; how many are left (pure).
 fn recent_ms(times: &mut VecDeque<i64>, now_ms: i64, window_ms: i64) -> u32 {
     while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= window_ms) {
         times.pop_front();
@@ -488,7 +613,6 @@ fn recent_ms(times: &mut VecDeque<i64>, now_ms: i64, window_ms: i64) -> u32 {
     times.len() as u32
 }
 
-/// Serializes breaker entries, pruning timestamps older than `max_age_ms` (pure).
 fn encode_recent(entries: &[(i64, VecDeque<i64>)], now_ms: i64, max_age_ms: i64) -> String {
     let pruned: Vec<(i64, Vec<i64>)> = entries
         .iter()
@@ -500,7 +624,6 @@ fn encode_recent(entries: &[(i64, VecDeque<i64>)], now_ms: i64, max_age_ms: i64)
     serde_json::to_string(&pruned).unwrap_or_else(|_| "[]".into())
 }
 
-/// Parses persisted breaker entries; returns empty on corrupt or unknown data (pure).
 fn decode_recent(raw: &str) -> Vec<(i64, VecDeque<i64>)> {
     serde_json::from_str::<Vec<(i64, Vec<i64>)>>(raw)
         .unwrap_or_default()
@@ -510,15 +633,10 @@ fn decode_recent(raw: &str) -> Vec<(i64, VecDeque<i64>)> {
         .collect()
 }
 
-/// The wait before a relaunch: the launch delay doubled for each recent relaunch of the
-/// account (`jittered` then caps it at 60 s).
 pub(crate) fn backoff(delay_ms: u32, recent: u32) -> u32 {
     delay_ms.saturating_mul(1 << recent.min(16))
 }
 
-/// Why the rejoin can't go ahead now, whether that may pass by itself, and whether Discord should
-/// be told when it is permanent (None: launch it).
-/// `account` is None when it was removed or its id now belongs to another user; `batch`: a batch is running.
 fn skip_reason(s: &App, r: &Rejoin, account: Option<&AccountSummary>, batch: bool) -> Option<(String, bool, bool)> {
     let busy = |i: &Instance| {
         i.id != r.from
@@ -544,6 +662,8 @@ fn skip_reason(s: &App, r: &Rejoin, account: Option<&AccountSummary>, batch: boo
         Some((tr!("it was removed"), false, false))
     } else if account.is_some_and(|a| a.allow_disconnect) {
         Some((tr!("it is set to allow disconnects"), false, false))
+    } else if account.is_some_and(|a| a.standing == Standing::Banned) {
+        Some((tr!("Roblox banned it"), false, false))
     } else if account.is_some_and(|a| a.status != AccountStatus::Valid) {
         Some((tr!("its cookie isn't valid. Sign in to it again"), false, true))
     } else if s.tracker.list().iter().any(busy) {
@@ -561,6 +681,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_back_off_waits_at_least_90_seconds() {
+        let base = Duration::from_secs(12);
+        assert_eq!(first_wait(Policy::BackOff, base), BACK_OFF);
+        assert_eq!(first_wait(Policy::BackOff, Duration::from_secs(120)), Duration::from_secs(120));
+        assert_eq!(first_wait(Policy::Rejoin, base), base);
+        assert_eq!(first_wait(Policy::ToPlace, base), base);
+    }
+
+    #[test]
     fn the_breaker_counts_relaunches_within_the_window() {
         let t0: i64 = 1_700_000_000_000;
         let min: i64 = 60_000;
@@ -571,7 +700,6 @@ mod tests {
             times.push_back(t0 + m * min);
         }
         assert_eq!(recent_ms(&mut times, t0 + 9 * min, window), 3, "3 in 10 minutes: a breaker of 3 trips");
-        // The first one leaves the window at 10 minutes, the next at 14.
         assert_eq!(recent_ms(&mut times, t0 + 10 * min, window), 2);
         assert_eq!(recent_ms(&mut times, t0 + 14 * min, window), 1);
         assert_eq!(times.front(), Some(&(t0 + 8 * min)));
@@ -598,8 +726,39 @@ mod tests {
     fn retries_slow_down_to_two_minutes() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 40].map(|t| retry_wait(t).as_secs()).to_vec();
         assert_eq!(secs, [15, 30, 60, 120, 120, 120]);
-        // The whole hour fits many tries, so a short outage is outlasted.
         assert!(RETRY_FOR > 10 * retry_wait(3));
+    }
+
+    #[test]
+    fn an_outage_slows_retries_and_lifts_the_hour_limit() {
+        let secs: Vec<u64> = [0, 1, 2, 3, 4].map(|t| outage_wait(t).as_secs()).to_vec();
+        assert_eq!(secs, [60, 120, 300, 600, 600]);
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert!(gives_up(min(61), min(61)));
+        assert!(!gives_up(min(120), min(1)));
+        assert!(!gives_up(min(180), min(59)));
+        assert!(gives_up(min(180), min(61)));
+        assert!(gives_up(OUTAGE_MAX, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_wave_needs_three_accounts_within_30_seconds() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut one: VecDeque<(Instant, i64)> = [(at(0), 1), (at(1), 1), (at(2), 1)].into();
+        assert_eq!(wave(&mut one, at(2)), 1);
+        let mut three: VecDeque<(Instant, i64)> = [(at(0), 1), (at(15), 2), (at(30), 3)].into();
+        assert_eq!(wave(&mut three, at(30)), WAVE_K);
+        let mut spread: VecDeque<(Instant, i64)> = [(at(0), 1), (at(15), 2), (at(31), 3)].into();
+        assert_eq!(wave(&mut spread, at(31)), 2);
+        assert_eq!(spread.len(), 2, "the old drop is forgotten");
+    }
+
+    #[test]
+    fn an_outage_forgets_only_its_own_relaunches() {
+        let mut entries = vec![(1, VecDeque::from([100, 200, 300])), (2, VecDeque::from([50]))];
+        drop_since(&mut entries, 200);
+        assert_eq!(entries, vec![(1, VecDeque::from([100])), (2, VecDeque::from([50]))]);
     }
 
     #[test]
@@ -629,17 +788,39 @@ mod tests {
         assert_eq!(backoff(6_000, 3), 48_000);
         assert_eq!(backoff(6_000, 40), backoff(6_000, 16));
         assert_eq!(backoff(u32::MAX, 1), u32::MAX, "saturates");
-        // jittered caps it at a minute, ± 1 s.
         assert!((59_000..=61_000).contains(&jittered(backoff(6_000, 5)).as_millis()));
     }
 
     #[test]
     fn server_rejoin_falls_back_to_place_when_flagged() {
         let srv = LaunchTarget::Server { place_id: 1818, job_id: "job-1".into() };
-        assert_eq!(effective_target(&srv, false), srv);
-        assert_eq!(effective_target(&srv, true), LaunchTarget::Place { place_id: 1818, launch_data: None });
+        let r = |target: &LaunchTarget, fallback_place| Rejoin {
+            from: "i".into(),
+            account_id: 1,
+            target: target.clone(),
+            rejoins: 1,
+            cause: CrashKind::Disconnect,
+            fallback_place,
+            policy: Policy::Rejoin,
+            last_server: None,
+            rescue: None,
+            outage: false,
+        };
+        assert_eq!(effective_target(&r(&srv, false), false), srv);
+        assert_eq!(effective_target(&r(&srv, true), true), LaunchTarget::Place { place_id: 1818, launch_data: None });
         let place = LaunchTarget::Place { place_id: 1818, launch_data: Some("hi".into()) };
-        assert_eq!(effective_target(&place, true), place, "non-Server targets stay untouched");
+        assert_eq!(effective_target(&r(&place, true), false), place, "non-Server targets stay untouched");
+
+        let last = LaunchTarget::Server { place_id: 1818, job_id: "job-2".into() };
+        let lost = Rejoin { last_server: Some(last.clone()), ..r(&place, true) };
+        assert_eq!(effective_target(&lost, true), last, "the account opted in");
+        assert_eq!(effective_target(&lost, false), place);
+        assert_eq!(effective_target(&Rejoin { cause: CrashKind::Crash, ..lost.clone() }, true), place, "a crash keeps its target");
+
+        let siblings = LaunchTarget::Server { place_id: 1919, job_id: "job-3".into() };
+        let rescued = Rejoin { rescue: Some(siblings.clone()), ..lost };
+        assert_eq!(effective_target(&rescued, true), siblings, "a failed teleport follows its siblings first");
+        assert_eq!(effective_target(&Rejoin { last_server: None, ..rescued }, false), siblings);
     }
 
     #[test]

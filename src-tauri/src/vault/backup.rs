@@ -1,8 +1,3 @@
-//! Password-protected `.roalt` backup files (portable: no DPAPI).
-//!
-//! Layout: `b"ROALTBK1" | m_kib u32le | t u32le | p u32le | salt[16] | seal(key, header, json)`
-//! where `header` is every byte before the sealed part and `key = Argon2id(password, salt)`.
-
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,13 +19,12 @@ pub struct BackupPayload {
     pub groups: Vec<BackupGroup>,
     #[serde(default)]
     pub favourites: Vec<BackupFavourite>,
-    /// The settings as stored (`model::Settings`), absent in older backups. Restored only when the
-    /// import asks for it, and then through the same checks as a change made in the UI.
     #[serde(default)]
     pub settings: Option<serde_json::Value>,
-    /// The Discord webhook URL, if one was set.
     #[serde(default)]
     pub discord_webhook: Option<Zeroizing<String>>,
+    #[serde(default)]
+    pub game_rules: Vec<crate::model::GameRule>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,10 +34,8 @@ pub struct BackupFavourite {
     pub target: crate::model::LaunchTarget,
     pub user_ids: Vec<i64>,
     pub in_tray: bool,
-    // Absent in backups from before favourites kept their launch options.
     #[serde(default)]
     pub options: crate::model::FavouriteOptions,
-    /// Its groups by name (`options.group_ids` are this PC's ids, and travel empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
 }
@@ -59,12 +51,12 @@ pub struct BackupAccount {
     pub color: Option<String>,
     pub favourite: bool,
     pub sort_order: i64,
-    /// Group names.
     pub groups: Vec<String>,
     pub cookie: Zeroizing<String>,
-    // Absent in backups from before 0.7; `allow_disconnect` always there after that.
     #[serde(default)]
     pub allow_disconnect: Option<bool>,
+    #[serde(default)]
+    pub rejoin_same_server: Option<bool>,
     #[serde(default)]
     pub launch_args: Option<String>,
     #[serde(default)]
@@ -75,10 +67,8 @@ pub struct BackupAccount {
     pub full_quality: bool,
     #[serde(default)]
     pub main: bool,
-    // Absent in backups from before custom FFlags: the account's own flags stay then.
     #[serde(default)]
     pub custom_flags: Option<std::collections::BTreeMap<String, String>>,
-    // Absent in backups from before account profiles: the account's own profile stays then.
     #[serde(default)]
     pub profile: Option<crate::performance::Profile>,
 }
@@ -89,21 +79,37 @@ pub struct BackupGroup {
     pub name: String,
     pub color: Option<String>,
     pub sort_order: i64,
-    /// What it gives its accounts; a backup from before 1.2 holds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defaults: Option<crate::model::GroupDefaults>,
 }
 
+pub const CONFIG_FORMAT: &str = "roalt-config";
+pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigFile {
+    pub format: String,
+    pub version: u32,
+    pub exported_at: i64,
+    pub groups: Vec<BackupGroup>,
+    pub favourites: Vec<BackupFavourite>,
+    pub settings: serde_json::Value,
+}
+
+pub fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
+    serde_json::from_slice::<ConfigFile>(bytes)
+        .ok()
+        .filter(|c| c.format == CONFIG_FORMAT && c.version == 1)
+        .ok_or_else(|| AppError::Invalid(tr!("This isn't a RoALT settings file.")))
+}
+
 const HEADER_LEN: usize = MAGIC.len() + 3 * 4 + 16;
-/// Nonce and tag around the sealed JSON.
 const SEAL_OVERHEAD: usize = 12 + 16;
-/// Caps on the file's own KDF cost, so a crafted file cannot eat the machine.
 const MAX_M_KIB: u32 = 1024 * 1024;
 const MAX_T: u32 = 20;
 const MAX_P: u32 = 16;
 
-/// Writes atomically (temp file in the same folder, then rename).
-/// Uses the stronger 256 MiB KDF cost because backup files leave the PC and can be attacked offline.
 pub fn write(path: &Path, password: &str, payload: &BackupPayload) -> Result<()> {
     let kdf = master::new_recovery_kdf();
     let mut out = MAGIC.to_vec();
@@ -123,11 +129,8 @@ pub fn write(path: &Path, password: &str, payload: &BackupPayload) -> Result<()>
     write_atomic(path, &out)
 }
 
-/// `WrongPassword` when the password (or file) does not authenticate,
-/// `Invalid("This isn't a RoALT backup.")` on a bad magic / truncated file.
 pub fn read(path: &Path, password: &str) -> Result<BackupPayload> {
     let not_backup = || AppError::Invalid(tr!("This isn't a RoALT backup."));
-    // About 2 KB per account: far above anyone's vault, and it isn't all read into memory first.
     if fs::metadata(path)?.len() > 64 << 20 {
         return Err(not_backup());
     }
@@ -183,7 +186,15 @@ mod tests {
 
     fn sample() -> BackupPayload {
         BackupPayload {
-            favourites: Vec::new(),
+            favourites: vec![BackupFavourite {
+                name: "Sky".into(),
+                target: crate::model::LaunchTarget::Place { place_id: 1, launch_data: None },
+                user_ids: vec![42],
+                in_tray: true,
+                options: crate::model::FavouriteOptions { profile: Some(crate::performance::Profile { fps_cap: Some(30), ..Default::default() }), ..Default::default() },
+                groups: Vec::new(),
+            }],
+            game_rules: Vec::new(),
             settings: Some(serde_json::json!({ "fpsCap": 30 })),
             discord_webhook: Some(Zeroizing::new("https://discord.com/api/webhooks/1/x".into())),
             version: 1,
@@ -200,6 +211,7 @@ mod tests {
                 groups: vec!["Mains".into()],
                 cookie: Zeroizing::new("fake-cookie".into()),
                 allow_disconnect: Some(true),
+                rejoin_same_server: Some(true),
                 launch_args: Some("--x".into()),
                 discord_muted: true,
                 fps_cap: Some(30),
@@ -238,6 +250,7 @@ mod tests {
         assert_eq!(back.accounts[0].groups, ["Mains"]);
         assert_eq!(back.accounts[0].custom_flags.as_ref().unwrap()["FFlagDebugSkyGray"], "True");
         assert_eq!(back.groups[0].name, "Mains");
+        assert_eq!(back.favourites[0].options.profile.as_ref().unwrap().fps_cap, Some(30));
         assert_eq!(back.settings.unwrap()["fpsCap"], 30);
         assert_eq!(back.discord_webhook.unwrap().as_str(), "https://discord.com/api/webhooks/1/x");
         assert!(matches!(wrong, Err(AppError::WrongPassword)));
@@ -271,5 +284,37 @@ mod tests {
             assert!(matches!(r, Err(AppError::Invalid(m)) if m == "This isn't a RoALT backup."));
         }
         assert!(matches!(cut_body, Err(AppError::WrongPassword)));
+    }
+
+    fn config() -> ConfigFile {
+        let mut b = sample();
+        b.favourites.push(BackupFavourite {
+            name: "Follow".into(),
+            target: crate::model::LaunchTarget::FollowUser { user_id: 7 },
+            user_ids: Vec::new(),
+            in_tray: false,
+            options: Default::default(),
+            groups: vec!["Mains".into()],
+        });
+        ConfigFile { format: CONFIG_FORMAT.into(), version: 1, exported_at: 5, groups: b.groups, favourites: b.favourites, settings: serde_json::json!({ "fpsCap": 20, "language": "de" }) }
+    }
+
+    #[test]
+    fn config_round_trips_and_wrong_formats_are_refused() {
+        let back = parse_config(&serde_json::to_vec(&config()).unwrap()).unwrap();
+        assert_eq!((back.favourites.len(), back.groups[0].name.as_str(), back.settings["fpsCap"].as_u64()), (2, "Mains", Some(20)));
+        assert_eq!(back.favourites[0].options.profile.as_ref().unwrap().fps_cap, Some(30));
+        let other = |format: &str, version: u32| serde_json::to_vec(&ConfigFile { format: format.into(), version, ..config() }).unwrap();
+        for bytes in [other("roalt-backup", 1), other(CONFIG_FORMAT, 2), b"{}".to_vec(), b"not json".to_vec()] {
+            assert!(matches!(parse_config(&bytes), Err(AppError::Invalid(m)) if m == "This isn't a RoALT settings file."));
+        }
+    }
+
+    #[test]
+    fn a_config_file_carries_no_secrets() {
+        let text = String::from_utf8(serde_json::to_vec(&config()).unwrap()).unwrap().to_lowercase();
+        for secret in ["cookie", "webhook", "linkcode", "accesscode"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
     }
 }

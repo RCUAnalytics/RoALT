@@ -41,6 +41,7 @@ const instance = obj({
   antiAfk: bool,
   fpsCap: opt(num),
   relaunching: bool,
+  next: opt(arr(obj({ kind: oneOf("antiAfk", "restart", "close", "relaunch"), at: num }))),
 });
 const metrics = obj({
   instanceId: str,
@@ -127,13 +128,10 @@ const parsedInput = byKind("kind", {
 
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFE00-\uFE0F\uFFA0]/gu;
 
-/** A PC name as shown: no control, format (bidi, zero-width) or blank-drawing characters, no
- * stacked marks, spaces collapsed. */
 export function cleanName(name: string): string {
   return name.replace(HIDDEN, "").replace(/(\p{M})\p{M}+/gu, "$1").replace(/\s+/gu, " ").trim();
 }
 
-/** Look-alike letters from other scripts, mapped to the Latin letter they pass for. */
 const LOOKALIKE: Record<string, string> = {
   а: "a", в: "b", е: "e", ё: "e", к: "k", м: "m", н: "h", о: "o", р: "p", с: "c", т: "t", у: "y", х: "x",
   і: "i", ї: "i", ј: "j", ѕ: "s", ԁ: "d", ӏ: "l", ɡ: "g",
@@ -145,17 +143,14 @@ const CHEROKEE: Record<string, string> = {
 };
 for (const [c, latin] of Object.entries(CHEROKEE)) LOOKALIKE[c.toLowerCase()] = latin;
 
-/** The key two PC names clash on: cleaned, NFKC-folded, lowercased, look-alikes mapped. */
 export function nameKey(name: string): string {
   return [...cleanName(name).normalize("NFKC").toLowerCase()].map((c) => LOOKALIKE[c] ?? c).join("").replace(/\s+/gu, "");
 }
 
-/** A decrypted PC event with every field the dashboard reads checked, or null. */
 export function parseEvent(v: unknown): RemoteEvent | null {
   return event(v) ? (v as RemoteEvent) : null;
 }
 
-/** The `data` of a `targetParse` result, or null when it is not a well-formed `{ parsed }`. */
 export function parseTargetParse(data: unknown): ParsedInput | null {
   return isObj(data) && parsedInput(data.parsed) ? (data.parsed as ParsedInput) : null;
 }

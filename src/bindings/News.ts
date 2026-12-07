@@ -2,7 +2,4 @@
 import type { NewsItem } from "./NewsItem";
 import type { NewsSource } from "./NewsSource";
 
-/**
- * Newest first; a source that couldn't be read is left out and named in `failed`.
- */
 export type News = { items: Array<NewsItem>, failed: Array<NewsSource>, };

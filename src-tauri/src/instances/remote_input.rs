@@ -1,23 +1,5 @@
-//! Touch from the Remote Dashboard (`remote`) into one client, as real Windows touch input
-//! (`InjectTouchInput`): Windows turns a tap into a click. Roblox on a PC without a touchscreen
-//! never shows its own thumbstick (measured 2026-11-22), so the phone draws one and holds the
-//! movement keys (`MoveKey`) instead; a drag turns the camera as Roblox on a PC does it, with the
-//! right mouse button held (`camera`). Events run in the order they came, one at a time, on a thread of their
-//! own (bringing a client to the front blocks briefly, `afk::to_front`), from a queue of at most `QUEUE`.
-//! A hung client is never brought forward, and should that thread still be stuck on one event for
-//! `STALE` (or past the longest restore of a minimized client), another one lets go of every key
-//! and the right button (`deadman`).
-//! Every finger still down is sent again each `KEEP_ALIVE` (Windows cancels a contact that stops
-//! getting frames). Input lands only on the client's own area (`point_at`, `hits`). Anything held is
-//! let go when the phone stops refreshing it for `STALE` (it re-sends held keys and drags), when its
-//! client leaves the front, and when the phone goes (`release_owner`: only what that session holds,
-//! and its events queued before that; `release_all` for everyone; `release_now` when RoALT exits,
-//! after which nothing is pressed again), so nothing stays pressed in a game nobody watches. A
-//! refresh never presses a key again that was let go meanwhile, and a lift never moves. While
-//! Windows is locked nothing is pressed or moved, also what was queued before the lock. Each device
-//! (all of its sessions together) may have at most `DEVICE_QUEUE` presses and as many lifts waiting
-//! and `DEVICE_FINGERS` fingers down, so one can't crowd out another, and a press only goes to the
-//! client that was checked when it was sent (same pid and start time).
+// Roblox on a PC without a touchscreen never shows its thumbstick (measured 2026-11-22): the phone holds
+// the movement keys instead. Windows cancels a touch contact that stops getting frames.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -42,16 +24,13 @@ use uuid::Uuid;
 
 use super::{afk, process, window};
 
-/// A restored client's time to draw again before it takes the input.
 const RESTORED: Duration = Duration::from_millis(300);
-/// Fingers held still are sent again this often.
 const KEEP_ALIVE: Duration = Duration::from_millis(60);
 const STALE: Duration = Duration::from_millis(750);
 const QUEUE: usize = 64;
 const DEVICE_QUEUE: usize = QUEUE / 4;
-/// Sessions whose release is remembered, so the events each queued before it are dropped.
 const GONE_KEPT: usize = 256;
-/// Windows' own limit for injected touch is 256; a phone has ten fingers.
+// Windows' own limit for injected touch is 256; a phone has ten fingers.
 const MAX_FINGERS: usize = 10;
 const DEVICE_FINGERS: usize = MAX_FINGERS / 2;
 
@@ -62,7 +41,6 @@ pub enum Phase {
     Up,
 }
 
-/// The only keys a phone may hold: the joystick's four and the jump button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoveKey {
     W,
@@ -79,7 +57,6 @@ impl MoveKey {
         1 << self as u8
     }
 
-    /// From the dashboard's `KeyboardEvent.code`-style name (pure).
     pub fn parse(code: &str) -> Option<Self> {
         Some(match code {
             "KeyW" => Self::W,
@@ -91,7 +68,6 @@ impl MoveKey {
         })
     }
 
-    /// Set-1 scan code, as a keyboard sends it.
     fn scan(self) -> u16 {
         match self {
             Self::W => 0x11,
@@ -103,7 +79,6 @@ impl MoveKey {
     }
 }
 
-/// The client an event is for: its pid and the start time it had when the event was checked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Client {
     pub pid: u32,
@@ -111,18 +86,12 @@ pub struct Client {
 }
 
 impl Client {
-    /// For a lift: it lets go of what its session holds wherever that is, so it needs no client.
     pub const NONE: Client = Client { pid: 0, started: None };
 }
 
-/// Each event carries its `owner`, the remote session that sent it.
 enum Event {
-    /// `finger`: the phone's id for it; `x`, `y`: 0..=1 across the client area as the phone sees it
-    /// (`capture` takes that area).
     Touch { owner: Uuid, client: Client, finger: u32, x: f32, y: f32, phase: Phase },
-    /// `repeat`: the phone re-sending a key it still holds, never a new press.
     Key { owner: Uuid, client: Client, key: MoveKey, down: bool, repeat: bool },
-    /// A camera drag: `x`, `y` where the finger is, as for `Touch`.
     Camera { owner: Uuid, client: Client, x: f32, y: f32, phase: Phase },
 }
 
@@ -141,8 +110,6 @@ impl Event {
     }
 }
 
-/// The camera drag under way: whose, its client's window, where the finger was last (a screen
-/// pixel), and when the phone last said so.
 struct Drag {
     owner: Uuid,
     pid: u32,
@@ -151,8 +118,6 @@ struct Drag {
     seen: Instant,
 }
 
-/// One finger on the glass: the phone's id, Windows' contact id (0..MAX_FINGERS), its client's
-/// window, where, and when the phone last said so.
 struct Finger {
     owner: Uuid,
     device: Uuid,
@@ -215,7 +180,6 @@ impl Held {
     }
 }
 
-/// Drops one held key; the key goes up unless another session still holds it.
 fn let_go(keys: &mut Vec<Key>, i: usize) {
     let k = keys.remove(i);
     if !keys.iter().any(|other| other.key == k.key) {
@@ -231,7 +195,6 @@ fn superseded(released: &[(Uuid, u64)], owner: Uuid, seq: u64) -> bool {
     released.iter().any(|&(o, at)| o == owner && seq < at)
 }
 
-/// Notes that `owner` let go at `at`: one entry per session, however often it lets go.
 fn remember(released: &mut Vec<(Uuid, u64)>, owner: Uuid, at: u64) {
     match released.iter_mut().find(|(o, _)| *o == owner) {
         Some(entry) => entry.1 = entry.1.max(at),
@@ -239,7 +202,6 @@ fn remember(released: &mut Vec<(Uuid, u64)>, owner: Uuid, at: u64) {
     }
 }
 
-/// Whether an event may run now: while Windows is locked, or RoALT is exiting, only lifts do (pure).
 fn runs(ev: &Event, blocked: bool) -> bool {
     !blocked || ev.is_release()
 }
@@ -282,8 +244,6 @@ fn same_client(client: Client) -> bool {
     process::start_time(client.pid) == client.started
 }
 
-/// Whether a remote session holds a key, finger or camera drag right now (anti-AFK leaves the
-/// focus alone meanwhile).
 pub fn holding() -> bool {
     HOLDING.load(Ordering::SeqCst)
 }
@@ -299,10 +259,8 @@ static TX: OnceLock<SyncSender<Queued>> = OnceLock::new();
 static LEFT: Mutex<Vec<(Uuid, u64)>> = Mutex::new(Vec::new());
 static LET_GO_AT: Mutex<u32> = Mutex::new(0);
 static LET_GO: Condvar = Condvar::new();
-/// The movement keys (`MoveKey::bit`) and the right button (`RIGHT_BUTTON`) this process holds down.
 static PRESSED: AtomicU8 = AtomicU8::new(0);
 const RIGHT_BUTTON: u8 = 1 << 7;
-/// When the event the input thread is running goes stale (`clock_ms`), or 0 while it waits.
 static BUSY_UNTIL: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -327,7 +285,6 @@ fn worker() -> &'static SyncSender<Queued> {
         let (tx, rx) = mpsc::sync_channel::<Queued>(QUEUE);
         let started = std::thread::Builder::new().name("remote-input".into()).spawn(move || {
             // SAFETY: plain call; sets up touch injection for this process.
-            // Without it touches fail (logged per frame); the movement keys still work.
             if let Err(e) = unsafe { InitializeTouchInjection(MAX_FINGERS as u32, TOUCH_FEEDBACK_NONE) } {
                 log::warn!("remote touch: touch injection not available: {e}");
             }
@@ -386,9 +343,6 @@ fn worker() -> &'static SyncSender<Queued> {
     })
 }
 
-/// Lets go of every key and the right button, and drops what the input thread holds and has
-/// queued, whenever that thread is stuck on one event for `STALE` (a window it waits for hung).
-/// Touch contacts need nothing: Windows cancels one that stops getting frames.
 fn deadman() {
     let mut fired = 0;
     loop {
@@ -402,7 +356,6 @@ fn deadman() {
     }
 }
 
-/// Whether the event that goes stale at `deadline` is overdue at `now` and wasn't let go of yet (pure).
 fn overdue(deadline: u64, fired: &mut u64, now: u64) -> bool {
     let due = deadline != 0 && now >= deadline && *fired != deadline;
     if due {
@@ -411,7 +364,6 @@ fn overdue(deadline: u64, fired: &mut u64, now: u64) -> bool {
     due
 }
 
-/// Sends a key-up for every movement key and the right button still down; a second up does nothing.
 fn lift_pressed() {
     let pressed = PRESSED.swap(0, Ordering::SeqCst);
     for key in held_keys(pressed) {
@@ -456,8 +408,6 @@ fn send(device: Uuid, event: Event) -> bool {
     false
 }
 
-/// `owner` is the session, `device` the paired device it belongs to: a device's sessions share
-/// its queue and fingers. A lift over the device's share lets go of all the session holds.
 pub fn touch(owner: Uuid, device: Uuid, client: Client, finger: u32, x: f32, y: f32, phase: Phase) -> bool {
     send(device, Event::Touch { owner, client, finger, x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), phase })
 }
@@ -470,16 +420,10 @@ pub fn key(owner: Uuid, device: Uuid, client: Client, key: MoveKey, down: bool, 
     send(device, Event::Key { owner, client, key, down, repeat })
 }
 
-/// Lifts every finger and key anyone still has down (Windows locked, the relay dropped, Remote
-/// paused) and drops the events still queued, within one `KEEP_ALIVE` or once the event being run
-/// is done. Never waits.
 pub fn release_all() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// As `release_all`, for what one session holds and has queued so far (it left, its role
-/// changed, or it let go faster than its budget); what it sends afterwards still goes through.
-/// Never touches another session's input.
 pub fn release_owner(owner: Uuid) {
     if TX.get().is_none() {
         return;
@@ -488,9 +432,6 @@ pub fn release_owner(owner: Uuid) {
     remember(&mut LEFT.lock().unwrap_or_else(PoisonError::into_inner), owner, at);
 }
 
-/// Lets go of everything held now, waiting up to `wait` for the input thread to do it (keys and
-/// the right button go up from here if it doesn't), and takes no input afterwards: RoALT is
-/// exiting or restarting, and the thread dies with the process.
 pub fn release_now(wait: Duration) {
     CLOSED.store(true, Ordering::SeqCst);
     if TX.get().is_none() {
@@ -531,18 +472,11 @@ fn touch_event(down: &mut Vec<Finger>, (owner, device): (Uuid, Uuid), client: Cl
             }
         }
         (Phase::Up, Some(_)) => lift(down, owner, finger),
-        // A move or lift for a finger that never got down (its client wasn't in front), or a second down.
         _ => {}
     }
 }
 
-/// A finger dragged on the picture turns the camera: the right button goes down where it landed,
-/// each move turns by as many pixels as the finger went over the window, and it lets go at the end.
-/// Moves are relative: while the right button is held Roblox pins the cursor and reads how far the
-/// mouse went. One drag at a time, moved and let go only by the session that started it; a let-go
-/// never moves (the phone sends its last stretch as a move first), and a drag whose client left the
-/// front is let go instead of moved. A move never carries the cursor past the client's edge: until the
-/// client pulls it back, the turn stops there instead of letting go.
+// While the right button is held Roblox pins the cursor and reads how far the mouse went.
 fn camera(drag: &mut Option<Drag>, owner: Uuid, client: Client, x: f32, y: f32, phase: Phase) {
     match drag_step(drag.as_ref().map(|d| (d.owner, d.pid)), owner, client.pid, phase) {
         DragStep::Ignore => {}
@@ -591,7 +525,6 @@ enum DragStep {
     LetGo,
 }
 
-/// What a camera event does to the drag under way, `(owner, pid)` (pure).
 fn drag_step(current: Option<(Uuid, u32)>, owner: Uuid, pid: u32, phase: Phase) -> DragStep {
     match (phase, current) {
         (Phase::Down, None) => DragStep::Start,
@@ -614,16 +547,13 @@ fn mouse(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) {
     }
 }
 
-/// Presses, refreshes or lets go of a movement key; a let-go always goes out, so no key stays down.
-/// A refresh (`repeat`) of a key that was let go meanwhile (its client left the front, or it went
-/// stale) does nothing: only a fresh press brings the client forward and presses again.
 fn hold(keys: &mut Vec<Key>, owner: Uuid, client: Client, key: MoveKey, down: bool, repeat: bool) {
     let known = keys.iter().position(|k| k.owner == owner && k.key == key);
     match (down, known) {
         (true, Some(i)) => keys[i].seen = Instant::now(),
         (true, None) if repeat => {}
         (true, None) => {
-            // Keys go to the window in front: only press while the client is it.
+            // Keys go to the window in front.
             if !front(client) {
                 return;
             }
@@ -648,15 +578,13 @@ fn send_key(key: MoveKey, down: bool) {
     afk::key(VIRTUAL_KEY(0), key.scan(), flags);
 }
 
-/// Lifts one finger: a frame where it goes up and the others stay, then it is gone.
 fn lift(down: &mut Vec<Finger>, owner: Uuid, phone: u32) {
     let Some(i) = down.iter().position(|f| f.owner == owner && f.phone == phone) else { return };
     inject(down, Some((down[i].contact, POINTER_FLAG_UP)));
     down.remove(i);
 }
 
-/// One frame with every finger down (Windows wants them all in each frame): `change` is the one
-/// going down or up, the rest are held where they are.
+// Windows wants every finger that is down in each frame.
 fn inject(down: &[Finger], change: Option<(u32, POINTER_FLAGS)>) {
     let frame: Vec<POINTER_TOUCH_INFO> = down
         .iter()
@@ -674,7 +602,6 @@ fn inject(down: &[Finger], change: Option<(u32, POINTER_FLAGS)>) {
     }
 }
 
-/// A finger of an ordinary size and pressure at `at` (pure).
 fn contact(id: u32, at: POINT, flags: POINTER_FLAGS) -> POINTER_TOUCH_INFO {
     POINTER_TOUCH_INFO {
         pointerInfo: POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, pointerFlags: flags, ptPixelLocation: at, ..Default::default() },
@@ -691,9 +618,6 @@ fn in_front(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
-/// The client's window in front, restored first if minimized; false if the pid is no longer that
-/// client, it has no window, Windows wouldn't let it come forward (touch lands on whatever window is
-/// at the spot), or nothing may be pressed by the time it is there.
 fn front(client: Client) -> bool {
     if !same_client(client) || process::hung(client.pid) {
         return false;
@@ -719,7 +643,6 @@ fn front(client: Client) -> bool {
     ok && !blocked()
 }
 
-/// Whether the cursor is on `hwnd`'s client area, with `hwnd` in front and nothing over it there.
 fn cursor_on(hwnd: HWND) -> bool {
     cursor().is_some_and(|at| in_front(hwnd) && window::client_in_frame(hwnd).is_some_and(|(r, _)| inside(r, at)) && hits(hwnd, at))
 }
@@ -746,12 +669,10 @@ fn hits(hwnd: HWND, at: POINT) -> bool {
     unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) == hwnd }
 }
 
-/// `x`, `y` (0..=1 across the client area, which is what the capture shows) as a screen pixel.
 fn point_at(hwnd: HWND, x: f32, y: f32) -> Option<POINT> {
     window::client_in_frame(hwnd).map(|(client, _)| scale(client, x, y))
 }
 
-/// `x`, `y` (0..=1) inside `r`, on its last pixel at 1 (pure).
 fn scale(r: RECT, x: f32, y: f32) -> POINT {
     POINT {
         x: r.left + (x * (r.right - r.left - 1).max(0) as f32).round() as i32,
@@ -780,7 +701,6 @@ mod tests {
         assert_eq!(scale(r, 0.5, 0.5), POINT { x: 500, y: 350 });
     }
 
-    /// Whether Windows lets this PC inject touch at all (touches nothing): `cargo test -- --ignored touch_injection`.
     #[test]
     #[ignore]
     fn touch_injection_is_available() {

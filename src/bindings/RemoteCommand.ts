@@ -4,22 +4,4 @@ import type { LaunchTarget } from "./LaunchTarget";
 import type { Limits } from "./Limits";
 import type { RemotePreviewTarget } from "./RemotePreviewTarget";
 
-/**
- * Strict allowlist of remote commands a viewer may send to a paired PC.
- *
- * Security invariant: cookies, vault passwords, recovery codes, cookie exports, and account
- * creation/deletion are intentionally absent and cannot be invoked remotely.
- */
-export type RemoteCommand = { "op": "ping" } | { "op": "requestSnapshot" } | { "op": "subscribePreviews", targets: Array<RemotePreviewTarget>, } | { "op": "previewAck", instanceId: string, seq: number, } | { "op": "targetParse", input: string, } | { "op": "launch", accountId: number, target: LaunchTarget, fpsCap: number | null, } | { "op": "bulkLaunch", request: BulkRequest, } | { "op": "launchFavourite", favouriteId: number, accountIds: Array<number>, fpsCap: number | null, } | { "op": "bulkCancel", batchId: string, } | { "op": "instanceClose", id: string, force: boolean, } | { "op": "instancesCloseAll" } | { "op": "instanceMove", id: string, target: LaunchTarget, fpsCap: number | null, } | { "op": "instanceRejoin", id: string, } | { "op": "instanceSetAntiAfk", id: string, enabled: boolean, } | { "op": "instanceSetLimits", id: string, limits: Limits, } | { "op": "instanceTrim", id: string, } | { "op": "instanceShow", id: string, 
-/**
- * `"focus" | "minimize" | "restore"`
- */
-what: string, } | { "op": "instancesShowAll", 
-/**
- * `"minimize" | "restore"`
- */
-what: string, } | { "op": "instanceMicro", id: string, on: boolean, } | { "op": "instancesTile", micro: boolean, } | { "op": "instanceStopRelaunch", id: string, } | { "op": "instancesRetryRelaunch" } | { "op": "panicKill", confirmed: boolean, } | { "op": "shutdownSchedule", inSecs: number, closeClients: boolean, } | { "op": "shutdownCancel" } | { "op": "inputTouch", id: string, touch: number, x: number, y: number, what: string, } | { "op": "inputCamera", id: string, x: number, y: number, what: string, } | { "op": "inputKey", id: string, code: string, down: boolean, 
-/**
- * A refresh of a key the phone still holds: never presses it again.
- */
-repeat: boolean, } | { "op": "webRtcSignal", instanceId: string, payload: unknown, };
+export type RemoteCommand = { "op": "ping" } | { "op": "requestSnapshot" } | { "op": "subscribePreviews", targets: Array<RemotePreviewTarget>, } | { "op": "previewAck", instanceId: string, seq: number, } | { "op": "targetParse", input: string, } | { "op": "pushSubscribe", endpoint: string, p256dh: string, auth: string, vapid: string, } | { "op": "pushUnsubscribe" } | { "op": "launch", accountId: number, target: LaunchTarget, fpsCap: number | null, } | { "op": "bulkLaunch", request: BulkRequest, } | { "op": "launchFavourite", favouriteId: number, accountIds: Array<number>, fpsCap: number | null, } | { "op": "bulkCancel", batchId: string, } | { "op": "instanceClose", id: string, force: boolean, } | { "op": "instancesCloseAll" } | { "op": "instanceMove", id: string, target: LaunchTarget, fpsCap: number | null, } | { "op": "instanceRejoin", id: string, } | { "op": "instanceSetAntiAfk", id: string, enabled: boolean, } | { "op": "instanceSetLimits", id: string, limits: Limits, } | { "op": "instanceTrim", id: string, } | { "op": "instanceShow", id: string, what: string, } | { "op": "instancesShowAll", what: string, } | { "op": "instanceMicro", id: string, on: boolean, } | { "op": "instancesTile", micro: boolean, } | { "op": "instanceStopRelaunch", id: string, } | { "op": "instancesRetryRelaunch" } | { "op": "panicKill", confirmed: boolean, } | { "op": "shutdownSchedule", inSecs: number, closeClients: boolean, } | { "op": "shutdownCancel" } | { "op": "inputTouch", id: string, touch: number, x: number, y: number, what: string, } | { "op": "inputCamera", id: string, x: number, y: number, what: string, } | { "op": "inputKey", id: string, code: string, down: boolean, repeat: boolean, } | { "op": "webRtcSignal", instanceId: string, payload: unknown, };

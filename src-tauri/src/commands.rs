@@ -1,6 +1,5 @@
-//! The IPC surface. Each command validates input, calls the modules and emits change events.
-
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +10,7 @@ use crate::error::{AppError, Result};
 use crate::model::*;
 use crate::storage::{AccountMeta, NewAccount};
 use crate::vault::backup::{self, BackupAccount, BackupGroup, BackupPayload};
-use crate::vault::{Secret, cookie_aad};
+use crate::vault::{Secret, cookie_aad, throttle};
 use crate::roblox_api::types::{AuthenticatedUser, GameDetails, Holding, UserPresence};
 use crate::{App, webview};
 
@@ -19,21 +18,23 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn accounts_changed(app: &AppHandle) {
     let _ = app.emit("accounts://changed", ());
     app.state::<App>().remote.notify_accounts_changed();
+    crate::tray::refresh(app);
 }
 
-// ---------- vault ----------
-
-// The lists the UI reads on every refresh are async (here and below): a sync command runs on the main
-// thread, and one waiting on the DB lock (a backup, a tracker write) would freeze the window.
+// Tauri runs sync commands on the main thread: a wait on the DB lock would freeze the window.
 #[tauri::command(async)]
 pub fn vault_status(s: State<'_, App>) -> Result<VaultStatus> {
     Ok(VaultStatus {
         mode: s.vault.mode(),
         locked: s.vault.is_locked(),
-        accounts: s.db.accounts()?.len() as u32,
+        accounts: s.db.account_count()?,
         auto_lock_minutes: s.db.settings()?.auto_lock_minutes,
         has_recovery: s.db.recovery_record()?.is_some(),
     })
@@ -43,37 +44,43 @@ pub fn vault_status(s: State<'_, App>) -> Result<VaultStatus> {
 pub async fn vault_unlock(app: AppHandle, s: State<'_, App>, password: String) -> Result<()> {
     let rec = s.db.vault_record()?.ok_or(AppError::Internal("vault record missing".into()))?;
     let handle = app.clone();
-    blocking(move || handle.state::<App>().vault.unlock(&rec, &password)).await??;
-    after_unlock(&app, &s);
+    let ((), failures) = throttle::attempt(&s.db, async move { blocking(move || handle.state::<App>().vault.unlock(&rec, &password)).await? }).await?;
+    after_unlock(&app, &s, failures);
     Ok(())
 }
 
-fn after_unlock(app: &AppHandle, s: &App) {
-    let later = std::mem::take(&mut *s.rotated_later.lock().unwrap_or_else(|e| e.into_inner()));
-    later.into_iter().for_each(|(id, cookie)| s.store_rotated(id, cookie));
+fn after_unlock(app: &AppHandle, s: &App, failures: u32) {
+    s.store_rotated_later();
     crate::tray::refresh(app);
     s.remote.notify_lock_state_changed();
+    if failures > 0 {
+        throttle::record(&s.db, SecurityEventKind::UnlockedAfterFailures, None, Some(&failures.to_string()));
+        notice(app, true, crate::discord::vault_failures(failures));
+        crate::discord::notify(app, crate::discord::Event::VaultFailures { count: failures });
+    }
 }
 
-/// Forgot the password: `code` sets `new_password` and unlocks. The code is used up; returns the
-/// fresh one, which the UI shows once. A vault without a code answers like a wrong code.
 #[tauri::command]
 pub async fn vault_recover(app: AppHandle, s: State<'_, App>, code: String, new_password: String) -> Result<String> {
-    let recovery = s.db.recovery_record()?.ok_or(AppError::WrongPassword)?;
     let handle = app.clone();
-    let new_code = blocking(move || -> Result<String> {
-        let s = handle.state::<App>();
-        let (rec, new_code, new_recovery) = crate::vault::recover(&recovery, &code, &new_password)?;
-        s.db.save_vault_and_recovery(&rec, &new_recovery)?;
-        s.vault.unlock(&rec, &new_password)?;
-        Ok(new_code.expose().to_owned())
+    let (new_code, failures) = throttle::attempt(&s.db, async {
+        let recovery = s.db.recovery_record()?.ok_or(AppError::WrongPassword)?;
+        blocking(move || -> Result<String> {
+            let s = handle.state::<App>();
+            let (rec, new_code, new_recovery) = crate::vault::recover(&recovery, &code, &new_password)?;
+            s.db.save_vault_and_recovery(&rec, &new_recovery)?;
+            crate::storage::drop_snapshots(&s.data_dir.join(crate::DB_FILE));
+            s.vault.unlock(&rec, &new_password)?;
+            Ok(new_code.expose().to_owned())
+        })
+        .await?
     })
-    .await??;
-    after_unlock(&app, &s);
+    .await?;
+    throttle::record(&s.db, SecurityEventKind::RecoveryUsed, None, None);
+    after_unlock(&app, &s, failures);
     Ok(new_code)
 }
 
-/// A new recovery code, shown once by the UI. Replaces (revokes) the one before.
 #[tauri::command]
 pub async fn vault_recovery_create(app: AppHandle, s: State<'_, App>, current_password: String) -> Result<String> {
     let rec = s.db.vault_record()?.ok_or(AppError::Internal("vault record missing".into()))?;
@@ -81,18 +88,22 @@ pub async fn vault_recovery_create(app: AppHandle, s: State<'_, App>, current_pa
         return Err(AppError::Invalid(tr!("No master password is set.")));
     }
     let handle = app.clone();
-    blocking(move || -> Result<String> {
-        let s = handle.state::<App>();
-        s.vault.check_password(&rec, &current_password)?;
-        let (code, recovery) = s.vault.seal_recovery()?;
-        s.db.save_recovery_record(&recovery)?;
-        Ok(code.expose().to_owned())
+    let (code, _) = throttle::attempt(&s.db, async move {
+        blocking(move || -> Result<String> {
+            let s = handle.state::<App>();
+            s.vault.check_password(&rec, &current_password)?;
+            let (code, recovery) = s.vault.seal_recovery()?;
+            s.db.save_recovery_record(&recovery)?;
+            crate::storage::drop_snapshots(&s.data_dir.join(crate::DB_FILE));
+            Ok(code.expose().to_owned())
+        })
+        .await?
     })
-    .await?
+    .await?;
+    throttle::record(&s.db, SecurityEventKind::RecoveryCreated, None, None);
+    Ok(code)
 }
 
-/// What a saved code file says. Refuses anything but a code, so the command that writes it can't
-/// be used to put other content in a file.
 fn recovery_file_text(code: &str) -> Result<String> {
     let code = crate::vault::master::normalize_code(code).ok_or_else(not_a_code)?;
     Ok(tr!(
@@ -112,15 +123,12 @@ pub async fn vault_recovery_save(path: String, code: String) -> Result<()> {
     crate::vault::backup::write_atomic(Path::new(&path), recovery_file_text(&code)?.as_bytes())
 }
 
-/// Copies a code as `account_copy_cookie` does a cookie: not into Windows clipboard history, and
-/// cleared again.
 #[tauri::command]
 pub async fn vault_recovery_copy(app: AppHandle, s: State<'_, App>, code: String) -> Result<()> {
     let code = crate::vault::master::normalize_code(&code).ok_or_else(not_a_code)?;
     copy_secret(&app, &s, code)
 }
 
-/// Returns once locked: the UI shows the lock screen then, and an unlock can't come in between.
 #[tauri::command]
 pub async fn vault_lock(app: AppHandle) -> Result<()> {
     if app.state::<App>().vault.mode() == VaultMode::Master {
@@ -138,16 +146,19 @@ pub async fn vault_set_mode(
     new_password: Option<String>,
 ) -> Result<()> {
     let rec = s.db.vault_record()?.ok_or(AppError::Internal("vault record missing".into()))?;
-    // Otherwise setting a master password would be a way round the Hello check on reveal.
     if rec.mode == VaultMode::Dpapi && mode == VaultMode::Master && crate::vault::hello_available().await {
         reauth(&app, &s, None, &tr!("Confirm it's you to set a master password.")).await?;
     }
+    let event = match (rec.mode, mode) {
+        (VaultMode::Dpapi, VaultMode::Master) => Some(SecurityEventKind::MasterSet),
+        (VaultMode::Master, VaultMode::Master) => Some(SecurityEventKind::MasterChanged),
+        (VaultMode::Master, VaultMode::Dpapi) => Some(SecurityEventKind::MasterRemoved),
+        (VaultMode::Dpapi, VaultMode::Dpapi) => None,
+    };
     let handle = app.clone();
-    blocking(move || -> Result<()> {
+    let set = blocking(move || -> Result<()> {
         let s = handle.state::<App>();
         if rec.mode == VaultMode::Dpapi && mode == VaultMode::Master {
-            // Rotate the 256-bit data key when upgrading from DPAPI to Master so a previously
-            // captured DPAPI wrap can no longer decrypt secrets after the switch.
             let (new_key, new_rec) = s.vault.prepare_master_rotation(new_password.as_deref())?;
             let cookies: Vec<(i64, Vec<u8>)> = s
                 .db
@@ -161,35 +172,38 @@ pub async fn vault_set_mode(
                 .into_iter()
                 .map(|row| Ok((row.id, s.vault.reencrypt_with_key(&new_key, FAVOURITE_AAD, &row.target)?)))
                 .collect::<Result<_>>()?;
-            let webhook_hex = crate::discord::reencrypt_webhook(&s, &new_key)?;
-            s.db.commit_key_rotation(&new_rec, &cookies, &favourites, webhook_hex.as_deref())?;
+            let values = [
+                (crate::discord::KEY, crate::discord::reencrypt_webhook(&s, &new_key)?),
+                (crate::autobackup::PASSWORD_KEY, crate::autobackup::reencrypt_password(&s, &new_key)?),
+            ];
+            s.db.commit_key_rotation(&new_rec, &cookies, &favourites, &values)?;
             s.vault.commit_rotation(new_key, VaultMode::Master);
         } else {
             let new_rec = s.vault.rewrap(&rec, mode, current_password.as_deref(), new_password.as_deref())?;
             s.db.save_vault_record(&new_rec)?;
             s.vault.set_mode(mode);
         }
+        crate::storage::drop_snapshots(&s.data_dir.join(crate::DB_FILE));
         Ok(())
-    })
-    .await??;
+    });
+    throttle::attempt(&s.db, async move { set.await? }).await?;
+    if let Some(kind) = event {
+        throttle::record(&s.db, kind, None, None);
+    }
     crate::tray::refresh(&app);
     Ok(())
 }
 
-/// Called by the UI (throttled) on user input; drives auto-lock.
 #[tauri::command]
 pub fn app_activity(s: State<'_, App>) {
     s.vault.touch();
 }
-
-// ---------- accounts ----------
 
 #[tauri::command(async)]
 pub fn accounts_list(s: State<'_, App>) -> Result<Vec<AccountSummary>> {
     s.db.accounts()
 }
 
-/// Accepts a raw value, `.ROBLOSECURITY=value`, quoted or with a trailing `;`.
 fn normalize_cookie(raw: &str) -> Result<Secret> {
     let v = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     let v = v.strip_prefix(".ROBLOSECURITY=").unwrap_or(v).trim_end_matches(';').trim();
@@ -199,7 +213,6 @@ fn normalize_cookie(raw: &str) -> Result<Secret> {
     Ok(Secret::new(v))
 }
 
-/// Validates a cookie that is not stored yet and saves it as a new or refreshed account.
 async fn add_account(app: &AppHandle, s: &App, cookie: Secret) -> Result<AccountSummary> {
     let (user, rotated): (AuthenticatedUser, _) = s.api.authenticated_user(0, &cookie).await?;
     let cookie = rotated.unwrap_or(cookie);
@@ -222,8 +235,6 @@ pub async fn account_add_cookie(app: AppHandle, s: State<'_, App>, cookie: Strin
     add_account(&app, &s, normalize_cookie(&cookie)?).await
 }
 
-/// Signs in through Roblox's own page. `username` and `password` (a bulk import's `user:pass`
-/// line, both or neither) are filled in for the user, who still presses Log In; never stored.
 #[tauri::command]
 pub async fn account_add_login(app: AppHandle, s: State<'_, App>, username: Option<String>, password: Option<String>) -> Result<AccountSummary> {
     unlocked(&s)?;
@@ -233,11 +244,34 @@ pub async fn account_add_login(app: AppHandle, s: State<'_, App>, username: Opti
         _ => return Err(AppError::Invalid(tr!("Give both a username and a password, or neither."))),
     };
     let cookie = webview::capture_login(&app, &s.data_dir, fill.as_ref()).await?;
-    add_account(&app, &s, cookie).await
+    let a = add_account(&app, &s, cookie).await?;
+    s.db.set_refreshed(a.id, now_ms())?;
+    s.db.account(a.id)
 }
 
-/// What a `user:pass` line may fill in: a username, email or phone (1-254 characters, no spaces)
-/// and a password of 1-256 characters.
+#[tauri::command]
+pub async fn account_sign_in_again(app: AppHandle, s: State<'_, App>, id: i64) -> Result<AccountSummary> {
+    unlocked(&s)?;
+    let a = s.db.account(id)?;
+    let fill = webview::LoginFill { username: a.username.clone(), password: Secret::new("") };
+    let cookie = webview::capture_login(&app, &s.data_dir, Some(&fill)).await?;
+    let (u, rotated) = s.api.authenticated_user(0, &cookie).await?;
+    resign_target(a.user_id, &a.username, &u)?;
+    s.save_cookie(id, &rotated.unwrap_or(cookie))?;
+    let now = now_ms();
+    s.db.set_status(id, AccountStatus::Valid, now, Some(&u.name), Some(&u.display_name))?;
+    s.db.set_refreshed(id, now)?;
+    accounts_changed(&app);
+    s.db.account(id)
+}
+
+fn resign_target(user_id: i64, username: &str, u: &AuthenticatedUser) -> Result<()> {
+    if u.id == user_id {
+        return Ok(());
+    }
+    Err(AppError::Invalid(tr!("That signed in as {got}, not {want}. Nothing was changed.", got = u.name, want = username)))
+}
+
 fn login_fill(username: String, password: Secret) -> Result<webview::LoginFill> {
     let name = username.trim();
     if name.is_empty() || name.chars().count() > 254 || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -250,18 +284,13 @@ fn login_fill(username: String, password: Secret) -> Result<webview::LoginFill> 
     Ok(webview::LoginFill { username: name.to_owned(), password })
 }
 
-/// Closes the open Roblox sign-in window (a bulk import's Stop); its sign-in ends cancelled.
 #[tauri::command]
 pub fn account_login_cancel(app: AppHandle) {
     webview::close_login(&app);
 }
 
-/// The start of every .ROBLOSECURITY value.
 const COOKIE_MARK: &str = "_|WARNING:-DO-NOT-SHARE-THIS.";
 
-/// Every .ROBLOSECURITY value in pasted text (pure), once each: on any line, from the warning
-/// to the next space, quote, `;`, `,` or `:` after it, so `user:pass:cookie` lines and plain
-/// lists both work.
 fn find_cookies(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -281,9 +310,6 @@ fn find_cookies(text: &str) -> Vec<String> {
     out
 }
 
-/// Adds each cookie in turn through the single-account path (checked with Roblox, a short
-/// pause between them). A cookie for an account already stored refreshes it (`updated`); the
-/// same cookie twice counts once.
 async fn import_cookies(app: &AppHandle, s: &App, cookies: Vec<(Secret, ImportExtras)>) -> Result<ImportReport> {
     let mut report = ImportReport::default();
     let before: Vec<i64> = s.db.accounts()?.iter().map(|a| a.id).collect();
@@ -302,7 +328,6 @@ async fn import_cookies(app: &AppHandle, s: &App, cookies: Vec<(Secret, ImportEx
                 if (patch.alias.is_some() || patch.notes.is_some()) && let Err(e) = s.db.update_account(a.id, &patch) {
                     log::warn!("import: details of account {} not kept: {e}", a.id);
                 }
-                // Added to the group it was in there; the groups it has here stay.
                 let group: String = extras.group.trim().chars().take(64).collect();
                 if !group.is_empty()
                     && let Err(e) = s.db.group_by_name_or_create(&group, None).and_then(|g| {
@@ -333,16 +358,13 @@ async fn import_cookies(app: &AppHandle, s: &App, cookies: Vec<(Secret, ImportEx
     Ok(report)
 }
 
-/// What an import keeps besides the cookie.
 #[derive(Default)]
 struct ImportExtras {
     alias: String,
     notes: String,
-    /// The group to add it to, by name (made if missing); "" for none.
     group: String,
 }
 
-/// Every cookie found in pasted text (`find_cookies`), added one by one. `skipped`: repeats.
 #[tauri::command]
 pub async fn accounts_import_cookies(app: AppHandle, s: State<'_, App>, text: String) -> Result<ImportReport> {
     unlocked(&s)?;
@@ -357,12 +379,11 @@ pub async fn accounts_import_cookies(app: AppHandle, s: State<'_, App>, text: St
     Ok(report)
 }
 
-/// Roblox Account Manager's DPAPI entropy (ic3w0lf22/Roblox-Account-Manager, AccountManager.cs).
+/// ic3w0lf22/Roblox-Account-Manager, AccountManager.cs.
 const RAM_ENTROPY: &[u8] = b"ROBLOX ACCOUNT MANAGER | :) | BROUGHT TO YOU BUY ic3w0lf";
-/// Starts a RAM file saved with its own password (libsodium; not readable here).
+/// Starts a RAM file saved with its own password (libsodium).
 const RAM_HEADER: &[u8] = b"Roblox Account Manager created by ic3w0lf22 @ github.com .......";
 
-/// One account of RAM's AccountData.json.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RamAccount {
@@ -372,13 +393,11 @@ struct RamAccount {
     alias: Option<String>,
     #[serde(default)]
     description: Option<String>,
-    /// RAM's group, "Default" for an account in none (Account.cs: `Group { get; set; } = "Default"`).
+    /// RAM's own default for no group is "Default" (Account.cs).
     #[serde(default)]
     group: Option<String>,
 }
 
-/// RAM's accounts from its saved JSON (pure): the cookie (blank: None), alias, description and
-/// group (RAM's "Default" is no group).
 fn ram_accounts(json: &[u8]) -> Result<Vec<(Option<String>, ImportExtras)>> {
     let list: Vec<RamAccount> = serde_json::from_slice(json.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(json))
         .map_err(|e| {
@@ -395,9 +414,6 @@ fn ram_accounts(json: &[u8]) -> Result<Vec<(Option<String>, ImportExtras)>> {
         .collect())
 }
 
-/// Imports Roblox Account Manager's AccountData.json: plain, or DPAPI-encrypted by RAM for
-/// this Windows user. One saved with a RAM password is refused (remove the password in RAM
-/// first). Alias and Description become alias and notes.
 #[tauri::command]
 pub async fn accounts_import_ram(app: AppHandle, s: State<'_, App>, path: String) -> Result<ImportReport> {
     unlocked(&s)?;
@@ -442,12 +458,10 @@ pub async fn accounts_import_ram(app: AppHandle, s: State<'_, App>, path: String
     Ok(report)
 }
 
-/// A locked vault is for looking at nothing and changing nothing.
-fn unlocked(s: &App) -> Result<()> {
+pub(crate) fn unlocked(s: &App) -> Result<()> {
     if s.vault.is_locked() { Err(AppError::Locked) } else { Ok(()) }
 }
 
-/// These run on the main thread: a list no UI can make would freeze the window.
 fn not_too_many(ids: &[i64]) -> Result<()> {
     if ids.len() > 20_000 { Err(AppError::Internal("too many ids".into())) } else { Ok(()) }
 }
@@ -483,70 +497,43 @@ pub fn accounts_reorder(app: AppHandle, s: State<'_, App>, ids: Vec<i64>) -> Res
 }
 
 #[tauri::command]
-pub fn accounts_remove(app: AppHandle, s: State<'_, App>, ids: Vec<i64>) -> Result<()> {
-    unlocked(&s)?;
-    not_too_many(&ids)?;
-    s.db.remove_accounts(&ids)?;
-    accounts_changed(&app);
-    // Off this thread: Browse, open as one of them, closes first, and removal retries for seconds.
-    let dir = s.data_dir.clone();
-    std::thread::spawn(move || ids.into_iter().for_each(|id| webview::remove_account_profile(&app, &dir, id)));
-    Ok(())
+pub async fn accounts_remove(app: AppHandle, ids: Vec<i64>) -> Result<()> {
+    blocking(move || -> Result<()> {
+        let s = app.state::<App>();
+        unlocked(&s)?;
+        not_too_many(&ids)?;
+        s.db.remove_accounts(&ids)?;
+        accounts_changed(&app);
+        let dir = s.data_dir.clone();
+        std::thread::spawn(move || ids.into_iter().for_each(|id| webview::remove_account_profile(&app, &dir, id)));
+        Ok(())
+    })
+    .await?
 }
 
-/// Checks each cookie with Roblox (one at a time; the API client throttles).
-/// `None` checks every account. Returns the full, updated list.
 #[tauri::command]
 pub async fn accounts_validate(app: AppHandle, s: State<'_, App>, ids: Option<Vec<i64>>) -> Result<Vec<AccountSummary>> {
     validate_accounts(&app, &s, ids).await
 }
 
-/// `accounts_validate`, also what the sign-in watch runs (`watch`).
 pub(crate) async fn validate_accounts(app: &AppHandle, s: &App, ids: Option<Vec<i64>>) -> Result<Vec<AccountSummary>> {
+    use futures_util::StreamExt;
     let ids = match ids {
         Some(ids) => ids,
-        None => s.db.accounts()?.iter().map(|a| a.id).collect(),
+        None => s.db.account_ids()?,
     };
+    let stop = AtomicBool::new(false);
+    let checked: Vec<Checked> = futures_util::stream::iter(ids).map(|id| validate_one(app, s, id, &stop)).buffer_unordered(VALIDATE_AT_ONCE).collect().await;
     let (mut answered, mut last_err) = (0, None);
-    for id in ids {
-        // Removed while a long run was going: skip it.
-        let (user_id, blob) = match s.db.account_cookie(id) {
-            Err(AppError::NotFound) => continue,
-            r => r?,
-        };
-        let cookie = s
-            .vault
-            .decrypt_secret(&cookie_aad(user_id), &blob)
-            .inspect_err(|e| log::warn!("could not decrypt the cookie of account {id}: {e}"))?;
-        let now = now_ms();
-        let was = s.db.account(id).ok().map(|a| a.status);
-        let stored = match s.api.authenticated_user(id, &cookie).await {
-            Ok((u, _)) if u.id == user_id => {
-                s.db.set_status(id, AccountStatus::Valid, now, Some(&u.name), Some(&u.display_name))
+    for c in checked {
+        match c {
+            Checked::Hard(e) => {
+                accounts_changed(app);
+                return Err(e);
             }
-            // The cookie signs in as someone else (e.g. an account switch in a browser).
-            Ok(_) => s.db.set_status(id, AccountStatus::Invalid, now, None, None),
-            Err(AppError::CookieInvalid | AppError::BoundSessionRequired) => {
-                s.db.set_status(id, AccountStatus::Invalid, now, None, None)
-            }
-            Err(AppError::Challenge) => s.db.set_status(id, AccountStatus::Challenged, now, None, None),
-            Err(e) => {
-                log::warn!("could not validate account {id}: {e}");
-                last_err = Some(e);
-                continue;
-            }
-        };
-        match stored {
-            Err(AppError::NotFound) => continue,
-            r => r?,
-        }
-        answered += 1;
-        // Told to Discord when a check finds the sign-in newly dead, not each time it still is.
-        if let Ok(a) = s.db.account(id)
-            && a.status != AccountStatus::Valid
-            && was.is_some_and(|w| w != a.status)
-        {
-            crate::discord::sign_in(app, id, a.status == AccountStatus::Challenged);
+            Checked::Answered => answered += 1,
+            Checked::Failed(e) => last_err = Some(e),
+            Checked::Skipped => {}
         }
     }
     accounts_changed(app);
@@ -556,14 +543,196 @@ pub(crate) async fn validate_accounts(app: &AppHandle, s: &App, ids: Option<Vec<
     }
 }
 
-/// Master mode asks for the password again; DPAPI mode asks Windows Hello.
+const VALIDATE_AT_ONCE: usize = 4;
+
+enum Checked {
+    Skipped,
+    Answered,
+    Failed(AppError),
+    Hard(AppError),
+}
+
+async fn validate_one(app: &AppHandle, s: &App, id: i64, stop: &AtomicBool) -> Checked {
+    if stop.load(Ordering::Relaxed) {
+        return Checked::Skipped;
+    }
+    check_one(app, s, id).await.unwrap_or_else(|e| {
+        stop.store(true, Ordering::Relaxed);
+        Checked::Hard(e)
+    })
+}
+
+async fn check_one(app: &AppHandle, s: &App, id: i64) -> Result<Checked> {
+    let (user_id, blob) = match s.db.account_cookie(id) {
+        Err(AppError::NotFound) => return Ok(Checked::Skipped),
+        r => r?,
+    };
+    let cookie = s
+        .vault
+        .decrypt_secret(&cookie_aad(user_id), &blob)
+        .inspect_err(|e| log::warn!("could not decrypt the cookie of account {id}: {e}"))?;
+    let now = now_ms();
+    let before = s.db.account(id).ok();
+    let was = before.as_ref().map(|a| a.status);
+    let stored = match s.api.authenticated_user(id, &cookie).await {
+        Ok((u, _)) if u.id == user_id => {
+            let r = s.db.set_status(id, AccountStatus::Valid, now, Some(&u.name), Some(&u.display_name));
+            if r.is_ok() {
+                update_standing(app, s, id, &cookie, before.map_or(Standing::Unknown, |a| a.standing)).await;
+            }
+            r
+        }
+        Ok(_) => s.db.set_status(id, AccountStatus::Invalid, now, None, None),
+        Err(AppError::CookieInvalid | AppError::BoundSessionRequired) => {
+            s.db.set_status(id, AccountStatus::Invalid, now, None, None)
+        }
+        Err(AppError::Challenge) => s.db.set_status(id, AccountStatus::Challenged, now, None, None),
+        Err(e) => {
+            log::warn!("could not validate account {id}: {e}");
+            return Ok(Checked::Failed(e));
+        }
+    };
+    match stored {
+        Err(AppError::NotFound) => return Ok(Checked::Skipped),
+        r => r?,
+    }
+    if let Ok(a) = s.db.account(id)
+        && a.status != AccountStatus::Valid
+        && was.is_some_and(|w| w != a.status)
+    {
+        record_sign_in(app, id, a.status);
+    }
+    Ok(Checked::Answered)
+}
+
+async fn update_standing(app: &AppHandle, s: &App, id: i64, cookie: &Secret, was: Standing) {
+    let v = match s.api.not_approved(id, cookie).await {
+        Ok(v) => v,
+        Err(e) => return log::debug!("could not read the standing of account {id}: {e}"),
+    };
+    let (standing, until) = crate::roblox_api::standing_of(&v, now_ms());
+    if standing != was {
+        log::info!("account {id} standing {was:?} -> {standing:?} ({})", v["punishmentTypeDescription"]);
+    }
+    if let Err(e) = s.db.set_standing(id, standing, until) {
+        return log::warn!("could not store the standing of account {id}: {e}");
+    }
+    if standing.worsened_from(was) {
+        crate::discord::standing(app, id, standing, until);
+    }
+}
+
+pub(crate) enum SessionOp {
+    Refresh,
+    SignOutOthers,
+}
+
+#[tauri::command]
+pub async fn accounts_sign_out_others(app: AppHandle, s: State<'_, App>, ids: Vec<i64>, password: Option<String>) -> Result<SignOutReport> {
+    unlocked(&s)?;
+    not_too_many(&ids)?;
+    swap_blocked(webview::browsing(&app), false)?;
+    if s.vault.mode() == VaultMode::Master {
+        reauth(&app, &s, password, "").await?;
+    }
+    let mut report = SignOutReport::default();
+    for (i, id) in ids.into_iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        unlocked(&s)?;
+        s.vault.touch();
+        let Ok(name) = s.db.account(id).map(|a| a.username) else { continue };
+        if has_client(&s, id) {
+            report.skipped.push(name);
+            continue;
+        }
+        match swap_session(&app, &s, id, SessionOp::SignOutOthers).await {
+            Ok(()) => report.done += 1,
+            Err(AppError::Locked) => return Err(AppError::Locked),
+            Err(e) => report.failed.push(format!("{name}: {}", e.message())),
+        }
+    }
+    Ok(report)
+}
+
+fn has_client(s: &App, id: i64) -> bool {
+    s.tracker.list().iter().any(|i| i.account_id == id && i.state != InstanceState::Exited)
+}
+
+pub(crate) async fn swap_session(app: &AppHandle, s: &App, id: i64, op: SessionOp) -> Result<()> {
+    unlocked(s)?;
+    swap_blocked(webview::browsing(app), has_client(s, id))?;
+    let _claim = s.tracker.claim(id).ok_or_else(client_running)?;
+    let (user_id, blob) = s.db.account_cookie(id)?;
+    s.db.set_cookie(id, &blob)?;
+    let old = s.vault.decrypt_secret(&cookie_aad(user_id), &blob)?;
+    let fresh = match op {
+        SessionOp::Refresh => s.api.refresh_session(&old).await,
+        SessionOp::SignOutOthers => s.api.sign_out_others(&old).await,
+    };
+    let done = match fresh {
+        Ok(fresh) => {
+            save_swapped(s, id, &fresh).await?;
+            s.db.set_refreshed(id, now_ms())?;
+            confirm_swapped(s, id, user_id, &fresh).await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &done {
+        log::info!("session swap of account {id} failed: {e}");
+        let _ = validate_accounts(app, s, Some(vec![id])).await;
+    }
+    accounts_changed(app);
+    done
+}
+
+fn swap_blocked(browsing: bool, live_client: bool) -> Result<()> {
+    if browsing {
+        return Err(AppError::Wait(tr!("Close Browse and the Roblox sign-in window first.")));
+    }
+    if live_client {
+        return Err(client_running());
+    }
+    Ok(())
+}
+
+fn client_running() -> AppError {
+    AppError::Invalid(tr!("it already has a client running"))
+}
+
+async fn save_swapped(s: &App, id: i64, fresh: &Secret) -> Result<()> {
+    let mut tries = 1;
+    loop {
+        match s.save_cookie(id, fresh) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < 3 => log::warn!("could not store the new cookie of account {id}, retrying: {e}"),
+            Err(e) => {
+                log::error!("new cookie of account {id} not stored, kept until the next unlock: {e}");
+                s.rotated_later.lock().unwrap_or_else(|e| e.into_inner()).push((id, fresh.clone()));
+                return Err(e);
+            }
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn confirm_swapped(s: &App, id: i64, user_id: i64, fresh: &Secret) -> Result<()> {
+    let (u, _) = s.api.authenticated_user(id, fresh).await?;
+    if u.id != user_id {
+        return Err(AppError::CookieInvalid);
+    }
+    s.db.set_status(id, AccountStatus::Valid, now_ms(), Some(&u.name), Some(&u.display_name))
+}
+
 async fn reauth(app: &AppHandle, s: &App, password: Option<String>, prompt: &str) -> Result<()> {
     match s.vault.mode() {
         VaultMode::Master => {
             let rec = s.db.vault_record()?.ok_or(AppError::Internal("vault record missing".into()))?;
             let pw = password.ok_or(AppError::WrongPassword)?;
             let handle = app.clone();
-            blocking(move || handle.state::<App>().vault.check_password(&rec, &pw)).await?
+            throttle::attempt(&s.db, async move { blocking(move || handle.state::<App>().vault.check_password(&rec, &pw)).await? }).await.map(|_| ())
         }
         VaultMode::Dpapi => {
             let window = app.get_webview_window("main").ok_or(AppError::Internal("no main window".into()))?;
@@ -576,7 +745,6 @@ fn reveal_prompt() -> String {
     tr!("Confirm it's you to reveal a Roblox cookie.")
 }
 
-/// Records a dead or challenged cookie on the account (true when `e` was one).
 pub(crate) fn record_cookie_error(app: &AppHandle, s: &App, id: i64, e: &AppError) -> Result<bool> {
     let status = match e {
         AppError::CookieInvalid | AppError::BoundSessionRequired => AccountStatus::Invalid,
@@ -584,14 +752,19 @@ pub(crate) fn record_cookie_error(app: &AppHandle, s: &App, id: i64, e: &AppErro
         _ => return Ok(false),
     };
     log::info!("account {id} marked {status:?}: {e}");
-    // Told to Discord when it turns bad, not on every check that finds it still so.
     let news = s.db.account(id).is_ok_and(|a| a.status != status);
     s.db.set_status(id, status, now_ms(), None, None)?;
     accounts_changed(app);
     if news {
-        crate::discord::sign_in(app, id, status == AccountStatus::Challenged);
+        record_sign_in(app, id, status);
     }
     Ok(true)
+}
+
+fn record_sign_in(app: &AppHandle, id: i64, status: AccountStatus) {
+    let note = if status == AccountStatus::Challenged { crate::instances::challenged() } else { tr!("The saved sign-in no longer works. Sign in again") };
+    crate::activity::record(app, Some(id), None, ActivityKind::SignIn, Some(&note));
+    crate::discord::sign_in(app, id, note);
 }
 
 pub(crate) fn stored_cookie(s: &App, id: i64) -> Result<Secret> {
@@ -602,16 +775,17 @@ pub(crate) fn stored_cookie(s: &App, id: i64) -> Result<Secret> {
 #[tauri::command]
 pub async fn account_reveal_cookie(app: AppHandle, s: State<'_, App>, id: i64, password: Option<String>) -> Result<String> {
     reauth(&app, &s, password, &reveal_prompt()).await?;
-    Ok(stored_cookie(&s, id)?.expose().to_owned())
+    let cookie = stored_cookie(&s, id)?.expose().to_owned();
+    throttle::record(&s.db, SecurityEventKind::CookieRevealed, Some(id), None);
+    Ok(cookie)
 }
 
-/// Copies from Rust so the cookie never passes through the UI. `write_secret` keeps it out of
-/// Windows clipboard history and cloud sync; the clipboard is cleared after the configured
-/// delay, or at exit (`clear_copied_cookie`) if that comes first.
 #[tauri::command]
 pub async fn account_copy_cookie(app: AppHandle, s: State<'_, App>, id: i64, password: Option<String>) -> Result<()> {
     reauth(&app, &s, password, &reveal_prompt()).await?;
-    copy_secret(&app, &s, stored_cookie(&s, id)?)
+    copy_secret(&app, &s, stored_cookie(&s, id)?)?;
+    throttle::record(&s.db, SecurityEventKind::CookieCopied, Some(id), None);
+    Ok(())
 }
 
 fn copy_secret(app: &AppHandle, s: &App, secret: Secret) -> Result<()> {
@@ -626,7 +800,6 @@ fn copy_secret(app: &AppHandle, s: &App, secret: Secret) -> Result<()> {
     Ok(())
 }
 
-/// Clears the clipboard if it still holds the last copied cookie.
 pub fn clear_copied_cookie(app: &AppHandle) {
     let s = app.state::<App>();
     let Some(cookie) = s.copied.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
@@ -641,10 +814,6 @@ pub fn clear_copied_cookie(app: &AppHandle) {
     }
 }
 
-/// "Export cookies": the chosen accounts' (all with None) cookies as `username:cookie` lines in a
-/// file under `<data dir>\exports`, selected in Explorer and deleted after
-/// `cookie_export::DELETE_AFTER`. Same check as revealing one cookie. A locked vault fails it all;
-/// an account whose cookie can't be read is skipped.
 #[tauri::command]
 pub async fn accounts_export_cookies(app: AppHandle, s: State<'_, App>, account_ids: Option<Vec<i64>>, password: Option<String>) -> Result<CookieExport> {
     reauth(&app, &s, password, &tr!("Confirm it's you to export Roblox cookies.")).await?;
@@ -665,6 +834,7 @@ pub async fn accounts_export_cookies(app: AppHandle, s: State<'_, App>, account_
     }
     let path = crate::cookie_export::write(&s.data_dir, &crate::cookie_export::lines(&found))?;
     log::info!("cookie export: {} account(s) written, {skipped} skipped", found.len());
+    throttle::record(&s.db, SecurityEventKind::CookiesExported, None, Some(&found.len().to_string()));
     reveal(&app, &path);
     let forget = path.clone();
     tauri::async_runtime::spawn(async move {
@@ -679,13 +849,11 @@ pub async fn accounts_export_cookies(app: AppHandle, s: State<'_, App>, account_
     })
 }
 
-/// Deletes the cookie exports this run wrote (never another file).
 #[tauri::command]
 pub fn cookie_export_delete() -> u32 {
     crate::cookie_export::delete_all() as u32
 }
 
-/// Selects the newest cookie export in Explorer again.
 #[tauri::command]
 pub fn cookie_export_reveal(app: AppHandle) -> Result<()> {
     let path = crate::cookie_export::newest().ok_or_else(|| AppError::Invalid(tr!("The exported file is gone.")))?;
@@ -693,15 +861,12 @@ pub fn cookie_export_reveal(app: AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// Opens Explorer with `path` selected; logged, not an error (the path is shown anyway).
 fn reveal(app: &AppHandle, path: &std::path::Path) {
     use tauri_plugin_opener::OpenerExt;
     if let Err(e) = app.opener().reveal_item_in_dir(path) {
         log::warn!("could not show {} in Explorer: {e}", path.display());
     }
 }
-
-// ---------- account info ----------
 
 const HEADSHOT_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 
@@ -716,20 +881,12 @@ fn presence_of(p: UserPresence) -> Presence {
     }
 }
 
-/// Each account's Robux as its info panel last read it, whatever its age: (account id, Robux).
-/// Nothing is asked of Roblox; an account whose panel was never opened is left out.
 #[tauri::command(async)]
 pub fn accounts_robux(s: State<'_, App>) -> Result<Vec<(i64, i64)>> {
-    let now = now_ms();
-    let robux = |user_id: i64| {
-        let (json, _) = s.db.cache_get(&format!("info:{user_id}"), i64::MAX / 2, now).ok()??;
-        serde_json::from_str::<serde_json::Value>(&json).ok()?.get("robux")?.as_i64()
-    };
-    Ok(s.db.accounts()?.into_iter().filter_map(|a| Some((a.id, robux(a.user_id)?))).collect())
+    let robux = |json: &str| serde_json::from_str::<serde_json::Value>(json).ok()?.get("robux")?.as_i64();
+    Ok(s.db.accounts_cached("info:", None)?.into_iter().filter_map(|(id, _, cached)| Some((id, robux(&cached?.0)?))).collect())
 }
 
-/// The info panel. Served from the cache unless `refresh` or older than `cache_minutes`.
-/// Each part is fetched on its own; parts Roblox doesn't answer are listed in `unavailable`.
 #[tauri::command]
 pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: bool) -> Result<AccountInfo> {
     let a = s.db.account(id)?;
@@ -741,7 +898,6 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
             log::debug!("cached info of account {id} unreadable: {:?} at {}:{}", e.classify(), e.line(), e.column())
         })
     {
-        // Presence goes stale long before the rest: re-ask (self-view) once a minute at most.
         if now_ms() - info.fetched_at > 60_000
             && let Ok(rows) = s.api.presence(id, &stored_cookie(&s, id)?, &[a.user_id]).await
         {
@@ -752,7 +908,7 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
     let cookie = stored_cookie(&s, id)?;
     let uid = a.user_id;
     let one = [uid];
-    let (details, heads, robux, premium, plus, counts, presence, email, two_step) = tokio::join!(
+    let (details, heads, robux, premium, plus, counts, presence, email, two_step, pin, phone, age) = tokio::join!(
         s.api.user_details(id, Some(&cookie), uid),
         s.api.headshots(&one),
         s.api.robux(id, &cookie),
@@ -762,9 +918,14 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
         s.api.presence(id, &cookie, &one),
         s.api.email_verified(id, &cookie),
         s.api.two_step_methods(id, &cookie, uid),
+        s.api.pin_enabled(id, &cookie),
+        s.api.phone_verified(id, &cookie),
+        async { if crate::roblox_api::endpoints::AGE_VERIFIED_ON { Some(s.api.age_checked(id, &cookie).await) } else { None } },
     );
     let mut unavailable = Vec::new();
+    let mut asked = 0;
     let mut part = |name: &str, ok: bool| {
+        asked += 1;
         if !ok {
             unavailable.push(name.to_owned());
         }
@@ -776,6 +937,11 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
     part("presence", presence.as_ref().is_ok_and(|p| !p.is_empty()));
     part("email", email.is_ok());
     part("2-step", two_step.is_ok());
+    part("pin", pin.is_ok());
+    part("phone", phone.is_ok());
+    if let Some(age) = &age {
+        part("age", age.is_ok());
+    }
     let subscription = match (plus.as_ref().ok().and_then(|p| p.get(&uid).copied()), premium.as_ref().ok().copied()) {
         (Some(true), _) => Some(Subscription::Plus),
         (_, Some(true)) => Some(Subscription::Premium),
@@ -784,13 +950,10 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
     };
     part("subscription", subscription.is_some());
 
-    // Robux needs the cookie, so it is the probe: a dead or challenged cookie is reported (and
-    // recorded) instead of showing a half-empty panel; so is being entirely offline. Neither
-    // is cached. Public parts still answer anonymously when the cookie is dead.
     let robux = match robux {
         Ok(r) => Some(r),
         Err(e) => {
-            if record_cookie_error(&app, &s, id, &e)? || unavailable.len() == 8 {
+            if record_cookie_error(&app, &s, id, &e)? || unavailable.len() == asked {
                 return Err(e);
             }
             None
@@ -815,6 +978,9 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
         following: counts.map(|c| c.following),
         email_verified: email.ok(),
         two_step_methods: two_step.ok(),
+        pin_enabled: pin.ok(),
+        phone_verified: phone.ok(),
+        age_checked: age.and_then(Result::ok),
         presence: presence.ok().and_then(|p| p.into_iter().find(|p| p.user_id == uid)).map(presence_of),
         fetched_at: now_ms(),
         unavailable,
@@ -827,27 +993,33 @@ pub async fn account_info(app: AppHandle, s: State<'_, App>, id: i64, refresh: b
     Ok(info)
 }
 
-/// Avatar URLs for every account (cached 6 h); one batched call for the missing ones.
+#[tauri::command(async)]
+pub fn account_info_cached(s: State<'_, App>, id: i64) -> Result<Option<AccountInfo>> {
+    unlocked(&s)?;
+    let user_id = s.db.account(id)?.user_id;
+    let Some((json, _)) = s.db.cache_get(&format!("info:{user_id}"), i64::MAX / 2, now_ms())? else { return Ok(None) };
+    Ok(serde_json::from_str(&json).ok())
+}
+
 #[tauri::command]
 pub async fn accounts_headshots(s: State<'_, App>) -> Result<Vec<Headshot>> {
     let now = now_ms();
-    let accounts = s.db.accounts()?;
     let mut out = Vec::new();
     let mut missing = Vec::new();
-    for a in &accounts {
-        match s.db.cache_get(&format!("headshot:{}", a.user_id), HEADSHOT_TTL_MS, now)? {
-            Some((url, _)) => out.push(Headshot { account_id: a.id, url }),
-            None => missing.push(a.user_id),
+    for (account_id, user_id, cached) in s.db.accounts_cached("headshot:", None)? {
+        match cached.filter(|(_, at)| *at >= now - HEADSHOT_TTL_MS) {
+            Some((url, _)) => out.push(Headshot { account_id, url }),
+            None => missing.push((account_id, user_id)),
         }
     }
     if !missing.is_empty() {
-        // Offline or rate limited: still show the avatars we have.
-        match s.api.headshots(&missing).await {
+        let user_ids: Vec<i64> = missing.iter().map(|&(_, user_id)| user_id).collect();
+        match s.api.headshots(&user_ids).await {
             Ok(urls) => {
-                for a in accounts.iter().filter(|a| missing.contains(&a.user_id)) {
-                    if let Some(url) = urls.get(&a.user_id) {
-                        s.db.cache_put(&format!("headshot:{}", a.user_id), url, now)?;
-                        out.push(Headshot { account_id: a.id, url: url.clone() });
+                for (account_id, user_id) in missing {
+                    if let Some(url) = urls.get(&user_id) {
+                        s.db.cache_put(&format!("headshot:{user_id}"), url, now)?;
+                        out.push(Headshot { account_id, url: url.clone() });
                     }
                 }
             }
@@ -857,67 +1029,71 @@ pub async fn accounts_headshots(s: State<'_, App>) -> Result<Vec<Headshot>> {
     Ok(out)
 }
 
-/// Presence of the given accounts (the rows on screen), each asked with its own cookie:
-/// Roblox hides friends-only presence and game details from other viewers. Accounts whose
-/// cookie isn't valid, or whose call fails, are left out.
+/// Each asked with its own cookie: Roblox hides friends-only presence from other viewers.
 #[tauri::command]
 pub async fn accounts_presence(s: State<'_, App>, ids: Vec<i64>) -> Result<Vec<AccountPresence>> {
-    let mut out = Vec::new();
-    for a in s.db.accounts()?.into_iter().filter(|a| ids.contains(&a.id) && a.status == AccountStatus::Valid) {
-        let cookie = match stored_cookie(&s, a.id) {
-            Ok(c) => c,
-            Err(AppError::Locked) => continue,
-            Err(e) => {
-                log::debug!("presence: cookie of account {} unusable: {e}", a.id);
-                continue;
-            }
-        };
-        match s.api.presence(a.id, &cookie, &[a.user_id]).await {
-            Ok(rows) => out.extend(
-                rows.into_iter()
-                    .find(|p| p.user_id == a.user_id)
-                    .map(|p| AccountPresence { account_id: a.id, presence: presence_of(p) }),
-            ),
-            Err(e) => log::info!("presence of account {} unavailable: {e}", a.id),
-        }
-    }
-    Ok(out)
+    use futures_util::StreamExt;
+    let ids: std::collections::HashSet<i64> = ids.into_iter().collect();
+    let s: &App = &s;
+    let asked = s.db.accounts()?.into_iter().filter(|a| ids.contains(&a.id) && a.status == AccountStatus::Valid);
+    let answers: Vec<Option<AccountPresence>> = futures_util::stream::iter(asked)
+        .map(|a| async move { own_presence(s, &a).await.map(|presence| AccountPresence { account_id: a.id, presence }) })
+        .buffered(PRESENCE_AT_ONCE)
+        .collect()
+        .await;
+    Ok(answers.into_iter().flatten().collect())
 }
 
-/// The most accounts one "make friends" run takes.
+const PRESENCE_AT_ONCE: usize = 8;
+
+pub(crate) async fn own_presence(s: &App, a: &AccountSummary) -> Option<Presence> {
+    let cookie = match stored_cookie(s, a.id) {
+        Ok(c) => c,
+        Err(AppError::Locked) => return None,
+        Err(e) => {
+            log::debug!("presence: cookie of account {} unusable: {e}", a.id);
+            return None;
+        }
+    };
+    match s.api.presence(a.id, &cookie, &[a.user_id]).await {
+        Ok(rows) => rows.into_iter().find(|p| p.user_id == a.user_id).map(presence_of),
+        Err(e) => {
+            log::info!("presence of account {} unavailable: {e}", a.id);
+            None
+        }
+    }
+}
+
 pub const BEFRIEND_MAX: usize = 20;
 
-/// Friends the given valid accounts with each other: for each pair, the first sends a request
-/// and the second accepts it, each with its own cookie. Pairs already friends are skipped; a
-/// pending request is just accepted. A captcha stops that account sending (never solved here,
-/// it can still accept); a dead cookie marks it invalid. Everything else counts as failed and the run goes on.
 #[tauri::command]
 pub async fn accounts_befriend(app: AppHandle, s: State<'_, App>, ids: Vec<i64>) -> Result<FriendReport> {
     use crate::roblox_api::types::FriendStatus;
     unlocked(&s)?;
-    // (account id, Roblox user id)
-    let accts: Vec<(i64, i64)> = s
+    #[derive(Clone, Copy)]
+    struct Befriender {
+        id: i64,
+        user_id: i64,
+    }
+    let accts: Vec<Befriender> = s
         .db
         .accounts()?
         .into_iter()
         .filter(|a| ids.contains(&a.id) && a.status == AccountStatus::Valid)
-        .map(|a| (a.id, a.user_id))
+        .map(|a| Befriender { id: a.id, user_id: a.user_id })
         .collect();
-    // Pairs grow with the square: 20 accounts are 190 pairs, already minutes of Roblox calls.
-    // shortcut: no progress events, add them if a capped run still feels stuck.
     if accts.len() > BEFRIEND_MAX {
         return Err(AppError::Invalid(tr!("Make friends takes up to {max} accounts at a time.", max = BEFRIEND_MAX)));
     }
-    // Read right before each call, not once: Roblox may rotate a cookie mid-run (the store gets the new one).
+    // Read per call: Roblox may rotate a cookie mid-run.
     let cookie = |id: i64| stored_cookie(&s, id).map_err(|e| (id, e));
     let api = &s.api;
-    // `by` accepts `from`'s request.
     let accept = |by: i64, from_user: i64| async move {
         let c = cookie(by)?;
         api.accept_friend(by, &c, from_user).await.map_err(|e| (by, e))
     };
     let mut report = FriendReport::default();
-    // Dead cookies make no more calls; a captcha only stops new requests (accepting still works).
+    // A captcha blocks sending only; accepting still works.
     let mut dead = std::collections::HashSet::new();
     let mut captcha = std::collections::HashSet::new();
     type Ids = std::collections::HashSet<i64>;
@@ -934,12 +1110,11 @@ pub async fn accounts_befriend(app: AppHandle, s: State<'_, App>, ids: Vec<i64>)
         }
         Ok(())
     };
-    for (i, &(a_id, a_user)) in accts.iter().enumerate() {
-        // A run is activity: minutes of calls must not auto-lock under it. A lock by hand still stops it.
+    for (i, &Befriender { id: a_id, user_id: a_user }) in accts.iter().enumerate() {
         unlocked(&s)?;
         s.vault.touch();
         let rest = &accts[i + 1..];
-        let others: Vec<i64> = rest.iter().map(|b| b.1).collect();
+        let others: Vec<i64> = rest.iter().map(|b| b.user_id).collect();
         let statuses = if dead.contains(&a_id) {
             None
         } else {
@@ -959,7 +1134,7 @@ pub async fn accounts_befriend(app: AppHandle, s: State<'_, App>, ids: Vec<i64>)
             report.failed += rest.len() as u32;
             continue;
         };
-        for &(b_id, b_user) in rest {
+        for &Befriender { id: b_id, user_id: b_user } in rest {
             let status = statuses.get(&b_user).copied().unwrap_or(FriendStatus::NotFriends);
             let step = befriend_step(status, dead.contains(&a_id), captcha.contains(&a_id), dead.contains(&b_id));
             let done = match step {
@@ -996,28 +1171,20 @@ pub async fn accounts_befriend(app: AppHandle, s: State<'_, App>, ids: Vec<i64>)
     Ok(report)
 }
 
-/// What "make friends" does for one pair (A earlier in the list, B later).
 #[derive(Debug, PartialEq, Eq)]
 enum BefriendStep {
-    /// Already friends.
     Skip,
-    /// The account that would make the call is blocked.
     Fail,
-    /// Accept the pending request: by B when A asked, else by A.
     Accept { by_b: bool },
-    /// A sends a request, B accepts it.
     RequestThenAccept,
 }
 
-/// Picks the step for one pair. A dead cookie blocks every call; a captcha only blocks sending.
 fn befriend_step(status: crate::roblox_api::types::FriendStatus, a_dead: bool, a_captcha: bool, b_dead: bool) -> BefriendStep {
     use crate::roblox_api::types::FriendStatus;
     match status {
         FriendStatus::Friends => BefriendStep::Skip,
-        // B asked A: A accepts.
         FriendStatus::RequestReceived if a_dead => BefriendStep::Fail,
         FriendStatus::RequestReceived => BefriendStep::Accept { by_b: false },
-        // A asked B: B accepts.
         FriendStatus::RequestSent if b_dead => BefriendStep::Fail,
         FriendStatus::RequestSent => BefriendStep::Accept { by_b: true },
         FriendStatus::NotFriends if a_dead || a_captcha || b_dead => BefriendStep::Fail,
@@ -1040,7 +1207,6 @@ mod befriend_tests {
     #[test]
     fn received_is_accepted_by_a() {
         assert_eq!(befriend_step(F::RequestReceived, false, false, false), S::Accept { by_b: false });
-        // A captcha on A or a dead B does not stop A accepting.
         assert_eq!(befriend_step(F::RequestReceived, false, true, false), S::Accept { by_b: false });
         assert_eq!(befriend_step(F::RequestReceived, false, false, true), S::Accept { by_b: false });
         assert_eq!(befriend_step(F::RequestReceived, true, false, false), S::Fail);
@@ -1063,14 +1229,9 @@ mod befriend_tests {
     }
 }
 
-/// Blocking (never on an async thread): keeps `last`, the cookie a Browse page ended with, when it
-/// still signs in as `user_id` (Roblox may have rotated it, or the user signed in again or solved
-/// a challenge there) and marks the account valid; a sign-out or account switch there is logged
-/// and the stored cookie left as it was.
 pub(crate) fn keep_session_cookie(app: &AppHandle, id: i64, user_id: i64, last: Secret) {
     tauri::async_runtime::block_on(async move {
         let s = app.state::<App>();
-        // The row may have been removed (and its id reused) while Browse was open.
         match s.db.account(id) {
             Ok(a) if a.user_id == user_id => {}
             Ok(_) | Err(AppError::NotFound) => return,
@@ -1093,29 +1254,22 @@ pub(crate) fn keep_session_cookie(app: &AppHandle, id: i64, user_id: i64, last: 
     });
 }
 
-// ---------- launching ----------
-
-/// Local only: what pasted text points at.
 #[tauri::command]
 pub fn target_parse(input: String) -> ParsedInput {
     crate::launcher::target::parse(&input)
 }
 
-/// The game or server of the last `roalt://` link RoALT was opened with, until Play takes it.
 static PENDING_LINK: std::sync::Mutex<Option<LaunchTarget>> = std::sync::Mutex::new(None);
 
-/// Acts on the first link in a command line. A `roalt:` link naming a public game or server, or
-/// a `roblox:` link to anything Play can join (while RoALT opens Roblox's links), is kept and
-/// the UI told: any web page can open these, so they only ever fill in Play, never launch. A
-/// `roblox-player:` link (the website's Play button) starts the client at once
-/// (`links::open`), or with `Settings.ask_browser_links` fills in Play too, so the account is
-/// picked there. False when the main window should stay as it is.
 pub fn open_link(app: &AppHandle, args: impl IntoIterator<Item = String>) -> bool {
+    let args: Vec<String> = args.into_iter().collect();
+    if let Some(v) = crate::shortcuts::verb(&args) {
+        return crate::shortcuts::run(app, v);
+    }
     for arg in args {
         let scheme = arg.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
         match scheme.as_deref() {
             Some("roblox-player") => {
-                // Unreadable settings: as before, the browser's account.
                 let ask = app.state::<App>().db.settings().is_ok_and(|v| v.ask_browser_links);
                 if let Some(t) = crate::launcher::uri::target_of_player_uri(&arg).filter(|_| ask && arg.len() <= 8192) {
                     *PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
@@ -1141,13 +1295,11 @@ pub fn open_link(app: &AppHandle, args: impl IntoIterator<Item = String>) -> boo
     true
 }
 
-/// Play's target from a `roalt://` link, once.
 #[tauri::command]
 pub fn take_pending_link() -> Option<LaunchTarget> {
     PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// A Roblox username (current or previous) → the user.
 #[tauri::command]
 pub async fn user_lookup(s: State<'_, App>, name: String) -> Result<UserRef> {
     let name = name.trim().trim_start_matches('@').to_owned();
@@ -1159,22 +1311,15 @@ pub async fn user_lookup(s: State<'_, App>, name: String) -> Result<UserRef> {
     Ok(UserRef { user_id: u.id, username: u.name, display_name: u.display_name })
 }
 
-/// Launches one account and starts following its client. `fps_cap` is this launch's own
-/// (`launch_fps`).
 #[tauri::command]
 pub async fn launch(app: AppHandle, s: State<'_, App>, account_id: i64, target: LaunchTarget, fps_cap: Option<u32>) -> Result<LaunchInfo> {
     let fps_cap = launch_fps(fps_cap)?;
-    // Launches go strictly one at a time.
     let _single = s.bulk.begin_single_launch()?;
     Ok(launch_tracked(&app, &s, account_id, target, None, fps_cap, true).await?.0)
 }
 
-/// Starts following a client as `info.account_id`'s (`played`: `Tracker::register_played`).
 pub(crate) fn track(s: &App, info: &LaunchInfo, target: LaunchTarget, played: bool) -> Instance {
     let instance = if played { s.tracker.register_played(info, target) } else { s.tracker.register(info, target) };
-    // What was last set on one of the account's clients is this one's too (a rejoin or restart
-    // comes through here as well), else what its groups give: the limiter gives it them once its
-    // process is found.
     if let Some(p) = s.db.effective(info.account_id).ok().and_then(|a| a.client_limits) {
         s.tracker.set_limits(&instance.id, p.limits);
         s.tracker.set_anti_afk(&instance.id, p.anti_afk);
@@ -1182,21 +1327,10 @@ pub(crate) fn track(s: &App, info: &LaunchInfo, target: LaunchTarget, played: bo
     instance
 }
 
-/// Why launches are refused while `roblox_install` runs.
 pub(crate) fn installing() -> String {
     tr!("Roblox is being installed. Launch again once it is done.")
 }
 
-/// One launch as every caller does it: the launch cooldown (`Bulk::cooldown`: waits until the
-/// launch delay, `delay_ms` or else the setting's, less its 1 s jitter has passed since the
-/// previous launch; a launch that fails before its client starts gives its slot back); stopped
-/// by Kill all (`Bulk::kill`) while waiting, and a client started meanwhile is closed; the multi-instance
-/// lock first (it has to be held before this client starts, or the next one replaces it), and
-/// so the shared login files while protection is on; a dead or challenged cookie recorded on
-/// the account; the client tracked. An account whose client is
-/// still running is refused (a second client would sign it out of the first).
-/// `hold`: refuse when an update would close running clients (a relaunch that already checked
-/// that before closing its client doesn't ask again).
 pub(crate) async fn launch_tracked(
     app: &AppHandle,
     s: &App,
@@ -1208,10 +1342,9 @@ pub(crate) async fn launch_tracked(
 ) -> Result<(LaunchInfo, Instance)> {
     let kills = s.bulk.kills();
     let killed = || AppError::Invalid(tr!("Launch cancelled by Stop all."));
-    // Claimed until the client is tracked, so a launch from another path (rejoin, tray,
-    // batch) can't start the same account meanwhile.
     let Some(_claim) = s.tracker.claim(account_id) else {
-        let name = s.db.account(account_id).map(|a| crate::launcher::bulk::name_of(&a)).ok().filter(|n| !n.is_empty());
+        let streamer = s.db.settings().is_ok_and(|v| v.streamer_mode);
+        let name = s.db.account(account_id).map(|a| crate::launcher::bulk::shown_name(&a, streamer)).ok().filter(|n| !n.is_empty());
         let name = name.unwrap_or_else(|| tr!("This account"));
         return Err(AppError::Busy(tr!("{name} is already running. Close its client first.", name = name)));
     };
@@ -1219,7 +1352,6 @@ pub(crate) async fn launch_tracked(
         return Err(AppError::Wait(why));
     }
     let _busy = s.bulk.begin_launch();
-    // After `_busy`: an install starting now sees this launch, one already running is seen here.
     if s.update.installing() {
         return Err(AppError::Wait(installing()));
     }
@@ -1227,8 +1359,10 @@ pub(crate) async fn launch_tracked(
         if let Some(why) = crate::launcher::update::update_hold(s, 0).await {
             return Err(AppError::Wait(why));
         }
-        // The hold may have found Roblox's update isn't rolled out here: the warnings go.
         crate::launcher::update::publish(app);
+    }
+    if hold && let Some(why) = no_room(s, account_id) {
+        return Err(AppError::Wait(why));
     }
     let v = s.db.settings()?;
     let gap = s.bulk.launch_gap(delay_ms.unwrap_or(v.launch_delay_ms), Instant::now());
@@ -1243,7 +1377,6 @@ pub(crate) async fn launch_tracked(
     }
     close_idle_tray_copies(s).await;
     retake_multi(s, &v);
-    // Holds the shared files until the client is tracked (the poll releases them when idle).
     let launching = s.multi.launching(v.multi_instance && v.protect_shared_login);
     let info = match crate::launcher::launch(s, account_id, &target, fps_cap).await {
         Ok(info) => info,
@@ -1251,6 +1384,9 @@ pub(crate) async fn launch_tracked(
             log::warn!("launch failed for account {account_id}: {e}");
             s.bulk.release(slot);
             if e.is_forbidden() {
+                s.bulk.refused();
+                crate::activity::record(app, Some(account_id), None, ActivityKind::Refused, Some("403"));
+            } else if matches!(e, AppError::Challenge | AppError::RateLimited(_)) {
                 s.bulk.refused();
             }
             record_cookie_error(app, s, account_id, &e)?;
@@ -1260,7 +1396,6 @@ pub(crate) async fn launch_tracked(
     let instance = track(s, &info, target, false);
     drop(launching);
     instances_changed(app);
-    // Kill all pressed while the ticket was fetched: this client goes too.
     if s.bulk.kills() != kills {
         if let Some((pid, started)) = s.tracker.mark_closing(&instance.id) {
             match tauri::async_runtime::spawn_blocking(move || {
@@ -1278,9 +1413,22 @@ pub(crate) async fn launch_tracked(
     Ok((info, instance))
 }
 
-// ---------- M7: client, data folder, notices ----------
+fn no_room(s: &App, account_id: i64) -> Option<String> {
+    let p = crate::instances::metrics::pressure()?;
+    let private: Vec<f64> = tokio::task::block_in_place(|| s.metrics.sample(&s.tracker.clients())).iter().map(|c| c.private_mb).collect();
+    let cost = crate::performance::client_cost(&private);
+    if crate::performance::room_for_one(&p, cost) || crate::instances::limits::played(s).contains(&account_id) {
+        return None;
+    }
+    let pct = p.commit_mb * 100 / p.limit_mb;
+    log::info!("launch of account {account_id} waits for room: commit {} of {} MB, {} MB free, a client needs about {cost:.0} MB", p.commit_mb, p.limit_mb, p.avail_mb);
+    Some(tr!(
+        "Waiting for room: this PC's memory is {pct}% committed and one more client needs about {gb} GB. Close a client or give Windows a bigger page file.",
+        pct = pct,
+        gb = format!("{:.1}", cost / 1024.0)
+    ))
+}
 
-/// Shows a message to the user (a toast; the window may be hidden in the tray).
 pub fn notice(app: &AppHandle, error: bool, message: impl Into<String>) {
     let message = message.into();
     if error {
@@ -1291,21 +1439,16 @@ pub fn notice(app: &AppHandle, error: bool, message: impl Into<String>) {
     let _ = app.emit("app://notice", Notice { error, message });
 }
 
-/// The Roblox client RoALT would start (`launcher::client::find`; not installed → path None),
-/// its version and Roblox's latest (`launcher::update`).
 #[tauri::command]
-pub fn roblox_client(app: AppHandle) -> RobloxClient {
-    crate::launcher::update::publish(&app)
+pub async fn roblox_client(app: AppHandle) -> Result<RobloxClient> {
+    blocking(move || crate::launcher::update::publish(&app)).await
 }
 
-/// The programs that can open Roblox's links, and which does now (`launcher::links`).
 #[tauri::command(async)]
 pub fn roblox_launchers() -> Vec<RobloxLauncher> {
     crate::launcher::links::list()
 }
 
-/// Makes the launcher at `path` (one `roblox_launchers` lists) open Roblox's links; RoALT then
-/// launches through it. Returns the list again.
 #[tauri::command(async)]
 pub fn roblox_launcher_set(app: AppHandle, s: State<'_, App>, path: String) -> Result<Vec<RobloxLauncher>> {
     crate::launcher::links::set(&s, &path)?;
@@ -1313,21 +1456,16 @@ pub fn roblox_launcher_set(app: AppHandle, s: State<'_, App>, path: String) -> R
     Ok(crate::launcher::links::list())
 }
 
-/// Downloads Roblox's installer, checks it is signed by Roblox Corporation and runs it
-/// (`launcher::update::install`); progress on `roblox://install`. Refused while a client runs.
 #[tauri::command]
 pub async fn roblox_install(app: AppHandle) -> Result<RobloxClient> {
     crate::launcher::update::install(&app).await
 }
 
-/// RoALT's version and the newer release the last check found (no network).
 #[tauri::command]
 pub fn self_update_status(s: State<'_, App>) -> AppUpdate {
     crate::self_update::status(&s)
 }
 
-/// Home's News tab: RoALT's releases, the DevForum and Roblox's newsroom (`news`). Nothing is asked
-/// while `settings.news` is off or the settings can't be read.
 #[tauri::command]
 pub async fn news(s: State<'_, App>) -> Result<crate::model::News> {
     if !s.db.settings().is_ok_and(|v| v.news) {
@@ -1336,16 +1474,11 @@ pub async fn news(s: State<'_, App>) -> Result<crate::model::News> {
     Ok(crate::news::fetch().await)
 }
 
-/// RoALT's sponsor and its supporters' names, from roalt.dev; empty when it can't be read. The UI
-/// asks only for News with `settings.show_sponsor` on, or with Settings › About open.
 #[tauri::command]
 pub async fn extras() -> crate::model::Extras {
     crate::news::extras().await
 }
 
-/// Pings RoALT's online counter and returns how many people use RoALT now and how many accounts
-/// they're playing (`online`). None, and nothing sent, while `settings.online_count` is off or the
-/// settings can't be read.
 #[tauri::command]
 pub async fn online_ping(s: State<'_, App>) -> Result<Option<crate::online::Online>> {
     if !s.db.settings().is_ok_and(|v| v.online_count) {
@@ -1354,20 +1487,26 @@ pub async fn online_ping(s: State<'_, App>) -> Result<Option<crate::online::Onli
     Ok(crate::online::ping(s.tracker.clients().len()).await)
 }
 
-/// Asks GitHub for a newer RoALT now (Check now), whatever `settings.self_update` says.
 #[tauri::command]
 pub async fn self_update_check(app: AppHandle) -> Result<AppUpdate> {
     crate::self_update::check(&app).await
 }
 
-/// Downloads the newer RoALT's installer, checks its signature, runs it and quits
-/// (`self_update::install`; the installer starts RoALT again).
 #[tauri::command]
 pub async fn self_update_install(app: AppHandle) -> Result<()> {
     crate::self_update::install(&app).await
 }
 
-/// Where the data lives now (see `main::data_dir`).
+#[tauri::command]
+pub async fn self_verify(online: bool) -> Result<CopyCheck> {
+    crate::self_update::verify_copy(online).await
+}
+
+#[tauri::command]
+pub fn network_ledger() -> Vec<HostUse> {
+    crate::http::ledger()
+}
+
 #[tauri::command]
 pub fn data_dir_info(s: State<'_, App>) -> DataDir {
     DataDir {
@@ -1376,14 +1515,12 @@ pub fn data_dir_info(s: State<'_, App>) -> DataDir {
     }
 }
 
-/// Opens the data folder in Explorer (opener plugin, Rust side: no capability needed).
 #[tauri::command]
 pub fn data_dir_open(app: AppHandle, s: State<'_, App>) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
     app.opener().open_path(s.data_dir.display().to_string(), None::<&str>).map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// Opens RoALT's own log folder (data folder\logs) in Explorer.
 #[tauri::command]
 pub fn logs_open(app: AppHandle, s: State<'_, App>) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
@@ -1392,14 +1529,12 @@ pub fn logs_open(app: AppHandle, s: State<'_, App>) -> Result<()> {
     app.opener().open_path(dir.display().to_string(), None::<&str>).map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// The last `lines` lines of `logs/roalt.log` (at most 10 000): the Debug tab's history.
 #[tauri::command]
 pub async fn debug_tail(s: State<'_, App>, lines: u32) -> Result<Vec<String>> {
     let path = s.data_dir.join("logs").join("roalt.log");
     blocking(move || tail(&path, lines.min(10_000) as usize)).await?
 }
 
-/// The last `n` lines of a text file, read from its last 4 MB (pure but for the read).
 fn tail(path: &Path, n: usize) -> Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     const WINDOW: u64 = 4 << 20;
@@ -1414,13 +1549,11 @@ fn tail(path: &Path, n: usize) -> Result<Vec<String>> {
     f.read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     let all: Vec<&str> = text.lines().collect();
-    // A window that starts mid-file starts mid-line: drop that partial first line.
     let skip = usize::from(len > WINDOW && !all.is_empty());
     let all = &all[skip..];
     Ok(all[all.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect())
 }
 
-/// A line from the UI (uncaught errors, failed invokes) into the log, target "ui".
 #[tauri::command]
 pub fn debug_log(level: String, message: String) {
     let level = match level.as_str() {
@@ -1440,8 +1573,6 @@ pub fn debug_log(level: String, message: String) {
     log::log!(target: "ui", level, "{message}");
 }
 
-/// Deletes Roblox client logs over a day old or 50 MB now (`logwatch::clean`), never a running
-/// client's.
 #[tauri::command]
 pub async fn logs_clean(s: State<'_, App>) -> Result<LogsCleaned> {
     let Some(dir) = crate::instances::logwatch::logs_dir() else {
@@ -1452,7 +1583,6 @@ pub async fn logs_clean(s: State<'_, App>) -> Result<LogsCleaned> {
     blocking(move || crate::instances::logwatch::clean(&dir, &keep)).await
 }
 
-/// "Reset Roblox browser data": `webview::reset_profiles`; false while a Roblox window is open.
 #[tauri::command]
 pub async fn browser_data_reset(app: AppHandle, s: State<'_, App>) -> Result<bool> {
     let dir = s.data_dir.clone();
@@ -1460,10 +1590,8 @@ pub async fn browser_data_reset(app: AppHandle, s: State<'_, App>) -> Result<boo
 }
 
 const BACKGROUND_KEY: &str = "background";
-/// 16 MB: an animated GIF is often bigger than a picture.
 const BACKGROUND_MAX: u64 = 16 * 1024 * 1024;
 
-/// PNG, JPEG, WebP or GIF, by its first bytes (pure).
 fn is_image(b: &[u8]) -> bool {
     b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
         || b.starts_with(&[0xff, 0xd8, 0xff])
@@ -1471,11 +1599,9 @@ fn is_image(b: &[u8]) -> bool {
         || (b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP")
 }
 
-/// Keeps a copy of the picked image (up to 16 MB) in the database as the window's background.
 #[tauri::command]
-pub async fn background_set(s: State<'_, App>, path: String) -> Result<()> {
-    // Off the async thread: reading and hex-encoding 16 MB takes a while.
-    let hex = blocking(move || -> Result<String> {
+pub async fn background_set(app: AppHandle, path: String) -> Result<()> {
+    blocking(move || -> Result<()> {
         if std::fs::metadata(&path)?.len() > BACKGROUND_MAX {
             return Err(AppError::Invalid(tr!("Pick an image of 16 MB or less.")));
         }
@@ -1483,36 +1609,22 @@ pub async fn background_set(s: State<'_, App>, path: String) -> Result<()> {
         if !is_image(&bytes) {
             return Err(AppError::Invalid(tr!("Pick a PNG, JPEG, WebP or GIF image.")));
         }
-        Ok(crate::discord::hex(&bytes))
+        app.state::<App>().db.set_blob(BACKGROUND_KEY, Some(&bytes))
     })
-    .await??;
-    s.db.set_setting_value(BACKGROUND_KEY, Some(&hex))
+    .await?
 }
 
 #[tauri::command]
-pub fn background_clear(s: State<'_, App>) -> Result<()> {
-    s.db.set_setting_value(BACKGROUND_KEY, None)
+pub async fn background_clear(app: AppHandle) -> Result<()> {
+    blocking(move || app.state::<App>().db.set_blob(BACKGROUND_KEY, None)).await?
 }
 
-/// The background image's bytes; empty when none is set.
 #[tauri::command]
-pub async fn background_get(s: State<'_, App>) -> Result<tauri::ipc::Response> {
-    let hex = s.db.setting_value(BACKGROUND_KEY)?;
-    let bytes = blocking(move || {
-        hex.and_then(|h| {
-            let b = crate::discord::unhex(&h);
-            if b.is_none() {
-                log::warn!("stored background isn't valid hex; showing none");
-            }
-            b
-        })
-        .unwrap_or_default()
-    })
-    .await?;
-    Ok(tauri::ipc::Response::new(bytes))
+pub async fn background_get(app: AppHandle) -> Result<tauri::ipc::Response> {
+    let bytes = blocking(move || app.state::<App>().db.blob(BACKGROUND_KEY)).await??;
+    Ok(tauri::ipc::Response::new(bytes.unwrap_or_default()))
 }
 
-/// Seconds until the shutdown (pure): `in_secs`, else until `at_ms` (rounded up); 1 minute to 7 days.
 fn shutdown_secs(at_ms: Option<i64>, in_secs: Option<u32>, now_ms: i64) -> Result<u32> {
     let secs = match (in_secs, at_ms) {
         (Some(s), _) => i64::from(s),
@@ -1525,7 +1637,6 @@ fn shutdown_secs(at_ms: Option<i64>, in_secs: Option<u32>, now_ms: i64) -> Resul
     Ok(secs as u32)
 }
 
-/// Runs System32\shutdown.exe without a window: its exit code and what it printed.
 fn shutdown_exe(args: &[&str]) -> Result<(i32, String)> {
     use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
@@ -1538,21 +1649,77 @@ fn shutdown_exe(args: &[&str]) -> Result<(i32, String)> {
     Ok((code, text))
 }
 
-/// The settings-table row with the scheduled shutdown's deadline (Unix ms), so RoALT still knows
-/// it (and can cancel it) after a restart; Windows keeps the timer either way.
 const SHUTDOWN_KEY: &str = "shutdown_at";
 
-/// The deadline of a shutdown scheduled before RoALT restarted, if it is still ahead (at start).
 pub fn pending_shutdown(db: &crate::storage::Db) -> Option<i64> {
-    let v = db.setting_value(SHUTDOWN_KEY).inspect_err(|e| log::warn!("could not read the scheduled shutdown: {e}")).ok().flatten()?;
-    v.parse::<i64>().inspect_err(|e| log::warn!("scheduled shutdown deadline {v:?} unreadable: {e}")).ok().filter(|&at| at > now_ms())
+    pending_deadline(db, SHUTDOWN_KEY)
 }
 
-/// Tells Windows to shut down in `in_secs` or at `at_ms` (`shutdown /s /t`, no admin rights;
-/// Windows then force-closes every app). Replaces one RoALT scheduled. `close_clients`: RoALT's
-/// clients are asked to close 30 s before (while RoALT keeps running). Returns the deadline
-/// (Unix ms), stored (`SHUTDOWN_KEY`) until it is called off or passes.
+fn pending_deadline(db: &crate::storage::Db, key: &str) -> Option<i64> {
+    let v = db.setting_value(key).inspect_err(|e| log::warn!("could not read the {key} deadline: {e}")).ok().flatten()?;
+    v.parse::<i64>().inspect_err(|e| log::warn!("{key} deadline {v:?} unreadable: {e}")).ok().filter(|&at| at > now_ms())
+}
+
+const CLOSE_AT_KEY: &str = "close_at";
+
+pub fn pending_close_at(db: &crate::storage::Db) -> Option<i64> {
+    pending_deadline(db, CLOSE_AT_KEY)
+}
+
+fn close_at_secs(at_ms: Option<i64>, in_secs: Option<u32>, now_ms: i64) -> Result<u32> {
+    shutdown_secs(at_ms, in_secs, now_ms).map_err(|_| AppError::Invalid(tr!("Pick a time 1 minute to 7 days from now.")))
+}
+
 #[tauri::command]
+pub fn close_at_schedule(app: AppHandle, s: State<'_, App>, at_ms: Option<i64>, in_secs: Option<u32>) -> Result<Option<i64>> {
+    let deadline = now_ms() + i64::from(close_at_secs(at_ms, in_secs, now_ms())?) * 1000;
+    *s.close_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(deadline);
+    if let Err(e) = s.db.set_setting_value(CLOSE_AT_KEY, Some(&deadline.to_string())) {
+        log::warn!("the close-at deadline wasn't stored: {e}");
+    }
+    arm_close_at(&app, deadline);
+    Ok(Some(deadline))
+}
+
+#[tauri::command]
+pub fn close_at_cancel(s: State<'_, App>) -> Result<Option<i64>> {
+    *s.close_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    s.db.set_setting_value(CLOSE_AT_KEY, None)?;
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn close_at_status(s: State<'_, App>) -> Option<i64> {
+    *s.close_at.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn arm_close_at(app: &AppHandle, deadline: i64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(u64::try_from(deadline - now_ms()).unwrap_or(0))).await;
+        let s = app.state::<App>();
+        {
+            let mut at = s.close_at.lock().unwrap_or_else(|e| e.into_inner());
+            if *at != Some(deadline) {
+                return;
+            }
+            *at = None;
+        }
+        if let Err(e) = s.db.set_setting_value(CLOSE_AT_KEY, None) {
+            log::warn!("the close-at deadline wasn't cleared: {e}");
+        }
+        if let Some(p) = s.bulk.current() {
+            let _ = s.bulk.cancel(&p.batch_id);
+        }
+        match close_running(&s).await {
+            Ok(()) => notice(&app, false, tr!("Every client was closed at the time you set.")),
+            Err(e) => notice(&app, true, e.message()),
+        }
+        let _ = app.emit("app://close-at", ());
+    });
+}
+
+#[tauri::command(async)]
 pub fn shutdown_schedule(app: AppHandle, s: State<'_, App>, at_ms: Option<i64>, in_secs: Option<u32>, close_clients: bool) -> Result<Option<i64>> {
     let secs = shutdown_secs(at_ms, in_secs, now_ms())?;
     let mut at = s.shutdown.lock().unwrap_or_else(|e| e.into_inner());
@@ -1561,7 +1728,7 @@ pub fn shutdown_schedule(app: AppHandle, s: State<'_, App>, at_ms: Option<i64>, 
     }
     let (code, text) = shutdown_exe(&["/s", "/t", &secs.to_string()])?;
     if code != 0 {
-        // 1190: a shutdown is already scheduled (by another app or by hand).
+        // 1190: a shutdown is already scheduled.
         return Err(AppError::Invalid(tr!("Windows wouldn't schedule the shutdown: {text}", text = text)));
     }
     let deadline = now_ms() + i64::from(secs) * 1000;
@@ -1584,12 +1751,11 @@ pub fn shutdown_schedule(app: AppHandle, s: State<'_, App>, at_ms: Option<i64>, 
     Ok(Some(deadline))
 }
 
-/// Calls off the shutdown RoALT scheduled (`shutdown /a`).
 #[tauri::command]
 pub fn shutdown_cancel(s: State<'_, App>) -> Result<Option<i64>> {
     let mut at = s.shutdown.lock().unwrap_or_else(|e| e.into_inner());
     if at.is_some() {
-        // 1116: none is scheduled any more (called off outside RoALT).
+        // 1116: no shutdown is scheduled any more.
         let (code, text) = shutdown_exe(&["/a"])?;
         if code != 0 && code != 1116 {
             return Err(AppError::Invalid(tr!("Windows wouldn't call off the shutdown: {text}", text = text)));
@@ -1601,21 +1767,11 @@ pub fn shutdown_cancel(s: State<'_, App>) -> Result<Option<i64>> {
     Ok(None)
 }
 
-/// When the shutdown RoALT scheduled is due (Unix ms); None when there is none.
 #[tauri::command]
 pub fn shutdown_status(s: State<'_, App>) -> Option<i64> {
     *s.shutdown.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Copies the database into `path` (a new folder or one without a roalt.db; not the current
-/// folder or inside it) with SQLite's `VACUUM INTO` (consistent while open), records it in
-/// `%LOCALAPPDATA%\RoALT\location.json` as `{"dataDir": path, "movedFrom": current}` and
-/// restarts RoALT, all with the database locked so no write lands in the old copy after the
-/// copy. The next start deletes the old folder's roalt.db, roalt.db-wal and roalt.db-shm once
-/// the new database opened, and drops `movedFrom`. Returns only on failure, after deleting the
-/// database files it may have left in `path`. Refused for test runs (`ROALT_DATA_DIR`), when
-/// `path` already has a roalt.db, and while a launch, batch or auto-rejoin runs (the restart
-/// would cut it off). Async: the copy can take a moment.
 #[tauri::command]
 pub async fn data_dir_move(app: AppHandle, s: State<'_, App>, path: String) -> Result<()> {
     if crate::data_dir_overridden() {
@@ -1624,7 +1780,6 @@ pub async fn data_dir_move(app: AppHandle, s: State<'_, App>, path: String) -> R
     if s.bulk.any_busy() {
         return Err(AppError::Invalid(tr!("Wait for the running launch, batch or auto-rejoin to finish, then move the data folder.")));
     }
-    // Their browser profiles stay in the old folder, which nothing sweeps after the move.
     if crate::webview::browsing(&app) {
         return Err(AppError::Invalid(tr!("Close the sign-in and Roblox browser windows first, then move the data folder.")));
     }
@@ -1633,13 +1788,11 @@ pub async fn data_dir_move(app: AppHandle, s: State<'_, App>, path: String) -> R
     let target_for_log = target.clone();
     blocking(move || -> Result<()> {
         let s = handle.state::<App>();
-        // Only a folder that holds nothing of anyone's: this removes what it inherits for all inside.
         let empty = std::fs::read_dir(&target).map_or(true, |mut d| d.next().is_none());
         std::fs::create_dir_all(&target)?;
         if empty {
             crate::restrict_to_user(&target);
         }
-        // In the copy: the exit handler still writes, but to the old database, the next start deletes.
         s.tracker.persist(&s.db, true);
         let now = now_ms();
         if let Err(e) = s.db.add_playtime(&s.tracker.take_playtime(now, true), now) {
@@ -1649,16 +1802,12 @@ pub async fn data_dir_move(app: AppHandle, s: State<'_, App>, path: String) -> R
         let db_dst = target.join(crate::DB_FILE);
         let failed = s.db.copy_to(&db_dst, || crate::write_location(&location).map_err(AppError::from));
         if failed.is_ok() {
-            // When moving into a non-empty folder, still restrict RoALT's own database file.
             if !empty {
                 crate::restrict_file_to_user(&db_dst);
             }
-            // An export's 10-minute timer dies with the restart, and the next start sweeps only the new
-            // folder: a cookie file left in the old one would stay there for good.
             crate::cookie_export::sweep(&s.data_dir);
             return Ok(());
         }
-        // A half-written copy would make a retry to the same folder refused.
         for f in crate::DB_FILES {
             if let Err(e) = std::fs::remove_file(target.join(f))
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -1669,55 +1818,41 @@ pub async fn data_dir_move(app: AppHandle, s: State<'_, App>, path: String) -> R
         failed
     })
     .await??;
-    // Not inside copy_to: a restart waits for the exit handler, which needs the database's lock.
     log::info!("database copied to {}; restarting to use it", target_for_log.display());
     app.request_restart();
     Ok(())
 }
 
-// ---------- bulk ----------
-
-/// Starts a batch in the background (see `launcher::bulk::start`); returns its id.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn bulk_launch(app: AppHandle, request: BulkRequest) -> Result<String> {
     crate::launcher::bulk::start(app, request)
 }
 
-/// Stops the running batch after its current step.
 #[tauri::command]
 pub fn bulk_cancel(s: State<'_, App>, batch_id: String) -> Result<()> {
     s.bulk.cancel(&batch_id)
 }
 
-/// The running or last batch (None before the first), for a view that opens later.
 #[tauri::command]
 pub fn bulk_current(s: State<'_, App>) -> Option<BulkProgress> {
     s.bulk.current()
 }
 
-// ---------- servers ----------
-
-/// The game behind a place: name, creator, players, icon, whether it sells private servers.
-/// The game as the app cached it (`game_info`), however old; never asks Roblox.
 pub(crate) fn cached_game(s: &App, place_id: i64) -> Option<GameInfo> {
     s.db.cache_get(&format!("game:{place_id}"), i64::MAX / 2, now_ms()).ok().flatten().and_then(|(json, _)| {
         serde_json::from_str::<GameInfo>(&json).inspect_err(|e| log::debug!("cached game {place_id} unreadable: {e}")).ok()
     })
 }
 
-/// The game's name from what the app cached (`cached_game`).
 pub(crate) fn cached_game_name(s: &App, place_id: i64) -> Option<String> {
     cached_game(s, place_id).map(|g| g.name)
 }
 
-/// What Discord shows now on the user's profile (`rpc::preview`).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rpc_preview(s: State<'_, App>) -> Result<crate::model::RpcPreview> {
     crate::rpc::preview(&s)
 }
 
-/// Cached for `settings.cache_minutes` (key `game:<place_id>`, JSON of `GameInfo`). No cookie.
-/// `NotFound` when Roblox knows no such place (no universe) or no such game.
 #[tauri::command]
 pub async fn game_info(s: State<'_, App>, place_id: i64) -> Result<GameInfo> {
     let key = format!("game:{place_id}");
@@ -1727,12 +1862,10 @@ pub async fn game_info(s: State<'_, App>, place_id: i64) -> Result<GameInfo> {
     {
         return Ok(info);
     }
-    // The place icon needs no universe, so it is asked alongside; it is optional.
     let (universe, icons) = tokio::join!(s.api.place_universe(place_id), s.api.place_icons(std::slice::from_ref(&place_id)));
     let universe = universe?.ok_or(AppError::NotFound)?;
     let game = s.api.games(&[universe]).await?.into_iter().find(|g| g.universe_id == universe).ok_or(AppError::NotFound)?;
     let info = game_info_of(place_id, game, icons.ok().and_then(|mut i| i.remove(&place_id)));
-    // Without its icon (failed or still being made) it is asked for again next time.
     if info.icon_url.is_some() {
         let json = serde_json::to_string(&info).map_err(|e| AppError::Internal(e.to_string()))?;
         s.db.cache_put(&key, &json, now_ms())?;
@@ -1740,29 +1873,61 @@ pub async fn game_info(s: State<'_, App>, place_id: i64) -> Result<GameInfo> {
     Ok(info)
 }
 
-/// Roblox's Charts lists with their games' icons, for Browse's Popular. Cached for
-/// `settings.cache_minutes` (key `popular`). No cookie.
+fn explore_session() -> &'static str {
+    // Roblox's website keeps one session id per visit.
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn search_query(query: &str) -> Result<&str> {
+    let q = query.trim();
+    if !(2..=50).contains(&q.chars().count()) {
+        return Err(AppError::Invalid(tr!("Type 2 to 50 characters to search for a game.")));
+    }
+    Ok(q)
+}
+
+#[tauri::command]
+pub async fn games_search(s: State<'_, App>, query: String) -> Result<GameSearch> {
+    let q = search_query(&query)?;
+    let key = format!("search:{}", q.to_lowercase());
+    let ttl = s.db.settings()?.cache_minutes as i64 * 60_000;
+    if let Some((json, _)) = s.db.cache_get(&key, ttl, now_ms())?
+        && let Ok(found) = serde_json::from_str::<GameSearch>(&json).inspect_err(|e| log::debug!("cached game search unreadable: {e}"))
+    {
+        return Ok(found);
+    }
+    let (mut games, players) = s.api.search(q, explore_session()).await?;
+    let ids: Vec<i64> = games.iter().map(|g| g.universe_id).collect();
+    let (icons, complete) = s.api.game_icons(&ids).await;
+    for g in &mut games {
+        g.icon_url = icons.get(&g.universe_id).cloned();
+    }
+    let found = GameSearch { games, players };
+    if complete && !(found.games.is_empty() && found.players.is_empty()) {
+        let json = serde_json::to_string(&found).map_err(|e| AppError::Internal(e.to_string()))?;
+        s.db.cache_put(&key, &json, now_ms())?;
+    }
+    Ok(found)
+}
+
 #[tauri::command]
 pub async fn games_popular(s: State<'_, App>) -> Result<Vec<GameSort>> {
     const KEY: &str = "popular";
-    // One per run, as the website keeps one per visit.
-    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let ttl = s.db.settings()?.cache_minutes as i64 * 60_000;
     if let Some((json, _)) = s.db.cache_get(KEY, ttl, now_ms())?
         && let Ok(sorts) = serde_json::from_str::<Vec<GameSort>>(&json).inspect_err(|e| log::debug!("cached popular games unreadable: {e}"))
     {
         return Ok(sorts);
     }
-    let mut sorts = s.api.popular_games(SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string())).await?;
+    let mut sorts = s.api.popular_games(explore_session()).await?;
     let mut ids: Vec<i64> = sorts.iter().flat_map(|s| s.games.iter().map(|g| g.universe_id)).collect();
     ids.sort_unstable();
     ids.dedup();
-    // Icons are a nicety: the lists show without them.
     let (icons, complete) = s.api.game_icons(&ids).await;
     for g in sorts.iter_mut().flat_map(|s| s.games.iter_mut()) {
         g.icon_url = icons.get(&g.universe_id).cloned();
     }
-    // Only a full answer is kept: without lists or some icons, the next visit asks again (as `game_info`).
     if !sorts.is_empty() && complete {
         let json = serde_json::to_string(&sorts).map_err(|e| AppError::Internal(e.to_string()))?;
         s.db.cache_put(KEY, &json, now_ms())?;
@@ -1770,9 +1935,6 @@ pub async fn games_popular(s: State<'_, App>) -> Result<Vec<GameSort>> {
     Ok(sorts)
 }
 
-/// A game's details panel: its numbers, votes, passes and badges. Cached for
-/// `settings.cache_minutes` (key `gamestats:<universe_id>`), only when every part answered. No
-/// cookie. `NotFound` when Roblox knows no such game.
 #[tauri::command]
 pub async fn game_stats(s: State<'_, App>, universe_id: i64) -> Result<GameStats> {
     let key = format!("gamestats:{universe_id}");
@@ -1798,9 +1960,8 @@ pub async fn game_stats(s: State<'_, App>, universe_id: i64) -> Result<GameStats
     let passes = passes.inspect_err(|e| part("passes", e)).ok();
     let badges = badges.inspect_err(|e| part("badges", e)).ok();
     let age = age.inspect_err(|e| part("age rating", e)).ok();
-    // After the game row: only it says which group made it (7 calls a minute, hence the cache).
     let group_members = match g.group_id {
-        // Not waited for long: past its 7 a minute the window would hold the whole panel back.
+        // Roblox allows 7 calls a minute here: don't hold the panel back waiting.
         Some(id) => match tokio::time::timeout(std::time::Duration::from_secs(3), s.api.group_members(id)).await {
             Ok(r) => r.inspect_err(|e| part("group", e)).ok().flatten(),
             Err(_) => None,
@@ -1836,7 +1997,6 @@ pub async fn game_stats(s: State<'_, App>, universe_id: i64) -> Result<GameStats
         group_members,
         archived: archived.inspect_err(|e| part("universe", e)).ok().flatten(),
     };
-    // A part missing or cut short is asked for again next time (as `games_popular`).
     if complete {
         let json = serde_json::to_string(&stats).map_err(|e| AppError::Internal(e.to_string()))?;
         s.db.cache_put(&key, &json, now_ms())?;
@@ -1844,16 +2004,11 @@ pub async fn game_stats(s: State<'_, App>, universe_id: i64) -> Result<GameStats
     Ok(stats)
 }
 
-/// About how many servers `playing` players fill (rounded up); None when the size is unknown.
 fn servers_estimate(playing: i64, max_players: i32) -> Option<i64> {
     let size = i64::from(max_players);
     (size > 0).then(|| (playing.max(0) + size - 1) / size)
 }
 
-/// A player's profile for Browse's player details: who they are, their friends and followers,
-/// groups, Roblox badges and games (no cookie; cached `player:<user_id>` for
-/// `settings.cache_minutes`, only when every part answered), and where they are now, asked each
-/// time as `account_id` (the Browse account: Roblox tells a friend more).
 #[tauri::command]
 pub async fn player_stats(s: State<'_, App>, account_id: i64, user_id: i64) -> Result<PlayerStats> {
     if user_id <= 0 {
@@ -1878,7 +2033,6 @@ pub async fn player_stats(s: State<'_, App>, account_id: i64, user_id: i64) -> R
     }
     let one = [user_id];
     let (user, counts, groups, badges, games, headshot, presence) = tokio::join!(
-        // Anonymous: a profile is public, and the Browse account's cookie may be dead.
         s.api.user_details(0, None, user_id),
         s.api.social_counts(user_id),
         s.api.user_groups(user_id),
@@ -1920,10 +2074,6 @@ pub async fn player_stats(s: State<'_, App>, account_id: i64, user_id: i64) -> R
     Ok(stats)
 }
 
-/// A player's limiteds for Browse's player details, read as `account_id` (the Browse account):
-/// the count kept from less than `settings.cache_minutes` ago, else (or with `refresh`) a new one,
-/// as `account_value` counts (same key `value:<user_id>`: one of your own accounts shares it).
-/// A hidden inventory is `private`, and nothing is kept.
 #[tauri::command]
 pub async fn player_value(app: AppHandle, s: State<'_, App>, account_id: i64, user_id: i64, refresh: bool) -> Result<PlayerValue> {
     if user_id <= 0 {
@@ -1936,7 +2086,6 @@ pub async fn player_value(app: AppHandle, s: State<'_, App>, account_id: i64, us
         Some(h) => h,
         None => {
             let cookie = stored_cookie(&s, account_id)?;
-            // Opening a profile never queues behind another count (Count again does).
             match count_limiteds(&s, account_id, &cookie, user_id, refresh, || true).await {
                 Ok(Some(h)) => h,
                 Ok(None) => match kept_holdings(&s, user_id, i64::MAX / 2)? {
@@ -1955,29 +2104,20 @@ pub async fn player_value(app: AppHandle, s: State<'_, App>, account_id: i64, us
     Ok(PlayerValue { private: false, busy: false, value: Some(value_of(&held, rolimons.as_deref())) })
 }
 
-/// What `account_value` keeps per account (key `value:<user_id>`): what it holds, not what it's
-/// worth, so Rolimons values come and go with their setting without a recount.
 #[derive(Serialize, Deserialize)]
 struct Holdings {
     fetched_at: i64,
-    /// Stopped at the page cap: more copies than were read.
     partial: bool,
     items: Vec<Holding>,
 }
 
-/// One count at a time, whichever view starts it: Roblox throttles inventory hard.
 static COUNTING: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(Default::default);
 
-/// The count kept for `user_id`, if younger than `max_age` ms.
 fn kept_holdings(s: &App, user_id: i64, max_age: i64) -> Result<Option<Holdings>> {
     let Some((json, _)) = s.db.cache_get(&format!("value:{user_id}"), max_age, now_ms())? else { return Ok(None) };
     Ok(serde_json::from_str(&json).inspect_err(|e| log::debug!("kept limiteds of user {user_id} unreadable: {e}")).ok())
 }
 
-/// Counts `user_id`'s limiteds now as `account_id` (its cookie; one count at a time: `wait` for
-/// one running, else None). One cut short by Roblox gives way to the count kept before it; else
-/// the new one is kept when `keep()` still says so (a cut-short one too, when it's all there is:
-/// marked partial).
 async fn count_limiteds(s: &App, account_id: i64, cookie: &Secret, user_id: i64, wait: bool, keep: impl Fn() -> bool) -> Result<Option<Holdings>> {
     let _one = if wait {
         COUNTING.lock().await
@@ -2002,21 +2142,14 @@ async fn count_limiteds(s: &App, account_id: i64, cookie: &Secret, user_id: i64,
     Ok(Some(held))
 }
 
-/// The account's limiteds as last counted (None: never), or, with `refresh`, counted now: its
-/// whole inventory read with its own cookie, a page a second (`Client::collectibles`), one count
-/// at a time. One cut short by Roblox gives way to the count kept before it (its own `fetched_at`
-/// says it's older), or, with none, is kept and shown as partial. With `settings.rolimons_values` on, Rolimons' values are added (their list is
-/// downloaded only by a count). Without `refresh` nothing is sent anywhere.
 #[tauri::command]
 pub async fn account_value(app: AppHandle, s: State<'_, App>, id: i64, refresh: bool) -> Result<Option<AccountValue>> {
     let a = s.db.account(id)?;
     let held = if refresh {
         let cookie = stored_cookie(&s, id)?;
-        // Not kept if the account was removed while it was counted: nothing of it comes back.
         let still_here = || s.db.account(id).is_ok_and(|now| now.user_id == a.user_id);
         match count_limiteds(&s, id, &cookie, a.user_id, true, still_here).await {
             Ok(Some(h)) => h,
-            // Never: a count that waits always counts.
             Ok(None) => return Ok(None),
             Err(e) => {
                 record_cookie_error(&app, &s, id, &e)?;
@@ -2031,9 +2164,22 @@ pub async fn account_value(app: AppHandle, s: State<'_, App>, id: i64, refresh: 
     Ok(Some(value_of(&held, rolimons.as_deref())))
 }
 
-/// Browse › Limiteds: every limited Rolimons lists. Only with `settings.rolimons_values` on (None
-/// otherwise). A list older than 30 minutes is downloaded again first (`rolimons::list`); one that
-/// can't be has `fetched_at` None and no items.
+#[tauri::command]
+pub async fn accounts_values(s: State<'_, App>, ids: Vec<i64>) -> Result<Vec<(i64, Option<AccountValue>)>> {
+    not_too_many(&ids)?;
+    let kept = s.db.accounts_cached("value:", Some(ids.as_slice()))?;
+    let rolimons = if s.db.settings()?.rolimons_values { crate::rolimons::items(&s.db, now_ms(), false).await } else { None };
+    Ok(kept
+        .into_iter()
+        .map(|(id, user_id, cached)| {
+            let held = cached.and_then(|(json, _)| {
+                serde_json::from_str::<Holdings>(&json).inspect_err(|e| log::debug!("kept limiteds of user {user_id} unreadable: {e}")).ok()
+            });
+            (id, held.map(|h| value_of(&h, rolimons.as_deref())))
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub async fn market_items(s: State<'_, App>) -> Result<Option<Market>> {
     if !s.db.settings()?.rolimons_values {
@@ -2045,35 +2191,27 @@ pub async fn market_items(s: State<'_, App>) -> Result<Option<Market>> {
     Ok(Some(Market { fetched_at: Some(at), items: items.iter().map(|(id, item)| (*id, item.clone())).collect() }))
 }
 
-/// Item pictures for Browse › Limiteds (no cookie): asset id and image URL, for those Roblox has
-/// ready. At most 200 ids a call.
 #[tauri::command]
 pub async fn asset_thumbnails(s: State<'_, App>, mut ids: Vec<i64>) -> Result<Vec<(i64, String)>> {
     ids.truncate(200);
     Ok(s.api.asset_thumbnails(&ids).await?.into_iter().collect())
 }
 
-// ---------- mods ----------
-
-/// The Mods view: every mod (top first) and the last launch's result.
 #[tauri::command(async)]
 pub fn mods_list(s: State<'_, App>) -> Result<crate::mods::library::ModsList> {
     Ok(crate::mods::library::ModsList { mods: crate::mods::library::list(&s.db)?, last: crate::mods::runtime::last() })
 }
 
-/// Imports the zip at `path` (picked in the file dialog) as a new mod, on and at the top.
 #[tauri::command]
 pub async fn mods_import(app: AppHandle, path: String) -> Result<crate::mods::library::ModImported> {
-    crate::launcher::update::blocking(move || crate::mods::library::import(&app.state::<App>().db, Path::new(&path), now_ms())).await
+    blocking(move || crate::mods::library::import(&app.state::<App>().db, Path::new(&path), now_ms())).await?
 }
 
-/// Writes the mod as a zip at `path` (picked in the save dialog).
 #[tauri::command]
 pub async fn mods_export(id: String, path: String) -> Result<()> {
-    crate::launcher::update::blocking(move || crate::mods::library::export(&id, Path::new(&path))).await
+    blocking(move || crate::mods::library::export(&id, Path::new(&path))).await?
 }
 
-/// The file name the save dialog suggests for an export.
 #[tauri::command(async)]
 pub fn mods_export_name(id: String) -> Result<String> {
     crate::mods::library::export_name(&id)
@@ -2089,7 +2227,6 @@ pub fn mods_set_on(s: State<'_, App>, id: String, on: bool) -> Result<()> {
     crate::mods::library::set_on(&s.db, &id, on)
 }
 
-/// The new order, top first (the top mod wins a file two change).
 #[tauri::command(async)]
 pub fn mods_reorder(s: State<'_, App>, ids: Vec<String>) -> Result<()> {
     if ids.len() > 1000 {
@@ -2098,11 +2235,8 @@ pub fn mods_reorder(s: State<'_, App>, ids: Vec<String>) -> Result<()> {
     crate::mods::library::reorder(&s.db, &ids)
 }
 
-/// Limiteds shown at most (`AccountValue::top`).
 const TOP_ITEMS: usize = 10;
 
-/// What `held` is worth (pure): RAP of every copy and, with Rolimons' list, each copy at its value
-/// (its RAP when Rolimons doesn't value it), and the most valuable items.
 fn value_of(held: &Holdings, rolimons: Option<&crate::rolimons::Items>) -> AccountValue {
     let mut items: Vec<LimitedItem> = held
         .items
@@ -2139,9 +2273,6 @@ fn game_info_of(place_id: i64, g: GameDetails, icon_url: Option<String>) -> Game
     }
 }
 
-/// The place a target leads to, for the server browser: its own place, a universe's root
-/// place, or where a share link points (resolved with `account_id`'s cookie, which share links
-/// need). `Invalid` for targets without a game (a user to follow).
 #[tauri::command]
 pub async fn target_place(app: AppHandle, s: State<'_, App>, target: LaunchTarget, account_id: Option<i64>) -> Result<i64> {
     let no_game = || AppError::Invalid(tr!("That link doesn't lead to a game."));
@@ -2166,8 +2297,6 @@ pub async fn target_place(app: AppHandle, s: State<'_, App>, target: LaunchTarge
     }
 }
 
-/// One page of the place's private servers as `account_id` sees them (its cookie; joinable ones
-/// carry an access code). `Locked` when the vault is locked.
 #[tauri::command]
 pub async fn private_servers_list(
     app: AppHandle,
@@ -2184,11 +2313,9 @@ pub async fn private_servers_list(
     page
 }
 
-/// One page of a place's public servers (`cursor` from the previous page). With `account_id`,
-/// asked with that account's cookie (needed for Recommended / BestLatency; a guest gets 3
-/// requests a minute). `limit` is 10, 25, 50 or 100.
+/// Recommended / BestLatency need an account's cookie; a guest gets 3 requests a minute.
 #[tauri::command]
-#[allow(clippy::too_many_arguments)] // one per IPC argument
+#[allow(clippy::too_many_arguments)]
 pub async fn servers_list(
     app: AppHandle,
     s: State<'_, App>,
@@ -2208,9 +2335,6 @@ pub async fn servers_list(
     page
 }
 
-/// A failed Roblox action of `account_id`, for the UI: a dead cookie is recorded on the account.
-/// A challenge on one Robux, settings or avatar action is that action's (like befriending's), so
-/// the account isn't marked Challenged and stays usable.
 fn action_error(app: &AppHandle, s: &App, account_id: i64, e: AppError) -> AppError {
     if matches!(e, AppError::Challenge) {
         return AppError::Invalid(tr!("Roblox wants a verification for this: do it on roblox.com, then try again."));
@@ -2221,7 +2345,6 @@ fn action_error(app: &AppHandle, s: &App, account_id: i64, e: AppError) -> AppEr
     }
 }
 
-/// The account's newest 25 Robux transactions of one kind.
 #[tauri::command]
 pub async fn robux_transactions(app: AppHandle, s: State<'_, App>, account_id: i64, kind: RobuxKind) -> Result<Vec<RobuxTransaction>> {
     unlocked(&s)?;
@@ -2230,7 +2353,6 @@ pub async fn robux_transactions(app: AppHandle, s: State<'_, App>, account_id: i
     s.api.transactions(account_id, &cookie, user_id, kind).await.map_err(|e| action_error(&app, &s, account_id, e))
 }
 
-/// What came in, went out and is pending in the account's last month of Robux.
 #[tauri::command]
 pub async fn robux_totals(app: AppHandle, s: State<'_, App>, account_id: i64) -> Result<RobuxTotals> {
     unlocked(&s)?;
@@ -2238,8 +2360,6 @@ pub async fn robux_totals(app: AppHandle, s: State<'_, App>, account_id: i64) ->
     let cookie = stored_cookie(&s, account_id)?;
     s.api.transaction_totals(account_id, &cookie, user_id).await.map_err(|e| action_error(&app, &s, account_id, e))
 }
-
-// ---------- instances ----------
 
 pub fn instances_changed(app: &AppHandle) {
     let _ = app.emit("instances://changed", ());
@@ -2252,13 +2372,10 @@ pub fn instances_list(s: State<'_, App>) -> Vec<Instance> {
     s.tracker.list()
 }
 
-/// Asks one client to close (graceful unless `force`); not treated as an unexpected exit.
 #[tauri::command]
 pub async fn instance_close(s: State<'_, App>, id: String, force: bool) -> Result<()> {
     s.tracker.get(&id).ok_or(AppError::NotFound)?;
-    // Closed by the user: a relaunch waiting on it is over.
     s.tracker.end_relaunch(&id);
-    // Its process already gone: the next poll ends the entry.
     let Some(target) = s.tracker.mark_closing(&id) else { return Ok(()) };
     let r = close_all(vec![target], force, grace(&s)).await?.pop().unwrap_or(Ok(()));
     if r.is_err() {
@@ -2267,30 +2384,24 @@ pub async fn instance_close(s: State<'_, App>, id: String, force: bool) -> Resul
     r
 }
 
-/// Closes one client because its account's run reached `Settings.close_after_h`: as the user's own
-/// close, so nothing brings it back; the user is told why it went.
-pub(crate) async fn close_timed(app: &AppHandle, id: &str) -> Result<()> {
+pub(crate) async fn close_timed(app: &AppHandle, id: &str, message: impl FnOnce(String) -> String + Send, detail: &str) -> Result<()> {
     let s = app.state::<App>();
     let Some(i) = s.tracker.get(id) else { return Ok(()) };
     s.tracker.end_relaunch(id);
     let Some(target) = s.tracker.mark_closing(id) else { return Ok(()) };
     let r = close_all(vec![target], false, grace(&s)).await?.pop().unwrap_or(Ok(()));
     if r.is_err() {
-        // Still running: the next check tries again.
         s.tracker.clear_closing(id);
     } else {
-        let name = s.db.account(i.account_id).map_or_else(|_| tr!("An account"), |a| crate::launcher::bulk::name_of(&a));
-        notice(app, false, tr!("{name} was closed: its run reached the time set in Settings.", name = name));
+        let streamer = s.db.settings().is_ok_and(|v| v.streamer_mode);
+        let name = s.db.account(i.account_id).map_or_else(|_| tr!("An account"), |a| crate::launcher::bulk::shown_name(&a, streamer));
+        notice(app, false, message(name));
+        crate::activity::record(app, Some(i.account_id), Some(id), ActivityKind::Closed, Some(detail));
     }
     instances_changed(app);
     r
 }
 
-/// Moves a playing account's client to `target` (asked first in the UI): its client is closed, then
-/// the account launches again. Into the same game it was in (no particular server), it hops to the
-/// smallest other public server (`bulk::smallest_other`), or as Roblox matches it when there is
-/// none; into the very server it is in, refused. The launch is checked before anything is closed,
-/// so a refused one keeps the client. `fps_cap`: this launch's own, else the old client's.
 #[tauri::command]
 pub async fn instance_move(
     app: AppHandle,
@@ -2317,13 +2428,11 @@ pub async fn instance_move(
             s.tracker.clear_closing(&id);
             return Err(e);
         }
-        // Still live in the tracker until its next poll ends it, and a launch then is refused.
         let deadline = Instant::now() + Duration::from_secs(5);
         while s.tracker.get(&id).is_some_and(|i| i.state != InstanceState::Exited) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-    // Kill all pressed while the old client closed: no new one.
     if s.bulk.kills() != kills {
         return Err(AppError::Invalid(tr!("Launch cancelled by Stop all.")));
     }
@@ -2331,8 +2440,6 @@ pub async fn instance_move(
     Ok(launch_tracked(&app, &s, inst.account_id, target, None, fps_cap.or(inst.fps_cap), false).await?.0)
 }
 
-/// Where `instance_move` sends `inst`: the smallest other public server when `target` is the game
-/// it is in; the target itself otherwise (and when the client hasn't reached a server yet).
 async fn hop_target(s: &App, inst: &Instance, target: LaunchTarget) -> Result<LaunchTarget> {
     let (Some(place), Some(job)) = (inst.place_id, inst.job_id.as_deref()) else { return Ok(target) };
     let cookie = crate::launcher::account_cookie(s, inst.account_id)?;
@@ -2349,15 +2456,12 @@ async fn hop_target(s: &App, inst: &Instance, target: LaunchTarget) -> Result<La
     }
 }
 
-/// How long a closed client gets before it is terminated (`settings.close_grace_s`).
 fn grace(s: &App) -> Duration {
     Duration::from_secs(u64::from(
         s.db.settings().inspect_err(|e| log::debug!("could not read settings, close grace 5 s: {e}")).map_or(5, |v| v.close_grace_s),
     ))
 }
 
-/// Closes the processes at once (each `process::close` waits up to `grace`), so the whole
-/// thing takes one grace period, not one per client. Results in input order.
 async fn close_all(targets: Vec<(u32, Option<u64>)>, force: bool, grace: Duration) -> Result<Vec<Result<()>>> {
     blocking(move || {
         std::thread::scope(|sc| {
@@ -2372,9 +2476,8 @@ async fn close_all(targets: Vec<(u32, Option<u64>)>, force: bool, grace: Duratio
     }).await
 }
 
-/// Roblox hands a launch to its idle tray copy and the client RoALT started exits at once, so the
-/// card would stay "Starting" while the game runs in a window RoALT doesn't know.
-async fn close_idle_tray_copies(s: &App) {
+/// Roblox hands a launch to its idle tray copy, and the client RoALT started exits at once.
+pub(crate) async fn close_idle_tray_copies(s: &App) {
     let copies: Vec<_> = crate::instances::process::idle_tray_copies()
         .into_iter()
         .filter(|p| !s.tracker.follows(p.pid))
@@ -2390,10 +2493,9 @@ async fn close_idle_tray_copies(s: &App) {
     }
 }
 
-/// When to look for the tray copy Roblox starts as a client's window closes, after its end is seen.
+/// Roblox starts a tray copy as a client's window closes.
 const TRAY_COPY_CHECKS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(12)];
 
-/// A client ended: closing Roblox leaves nothing behind, not even its tray copy.
 pub(crate) fn sweep_tray_copies(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -2409,7 +2511,6 @@ pub async fn instances_close_all(s: State<'_, App>) -> Result<()> {
     close_running(&s).await
 }
 
-/// Asks every running client to close (also the tray's "Close all clients").
 pub(crate) async fn close_running(s: &App) -> Result<()> {
     s.tracker.cancel_relaunches();
     let running: Vec<Instance> = s.tracker.list().into_iter().filter(|i| i.state != InstanceState::Exited).collect();
@@ -2424,13 +2525,15 @@ pub(crate) async fn close_running(s: &App) -> Result<()> {
     Ok(())
 }
 
-/// Logical processors (for auto-spread; affinity masks cover at most 64).
+#[tauri::command]
+pub fn cpu_topology() -> Vec<u8> {
+    crate::instances::limits::efficiency_classes()
+}
+
 pub fn cores() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
-/// A launch's own FPS cap: None or 0 for none (the account's or the default applies), else
-/// `launcher::client_settings::RANGE`.
 pub(crate) fn launch_fps(f: Option<u32>) -> Result<Option<u32>> {
     let f = f.filter(|&f| f != 0);
     if let Some(f) = f {
@@ -2439,7 +2542,6 @@ pub(crate) fn launch_fps(f: Option<u32>) -> Result<Option<u32>> {
     Ok(f)
 }
 
-/// An FPS cap the user can set: 0 (none, or the default for an account) or `launcher::client_settings::RANGE`.
 fn check_fps(f: u32) -> Result<()> {
     if f != 0 && !crate::launcher::client_settings::RANGE.contains(&f) {
         return Err(AppError::Invalid(tr!("The FPS cap must be 0 (off) or 5 to 360.")));
@@ -2447,7 +2549,6 @@ fn check_fps(f: u32) -> Result<()> {
     Ok(())
 }
 
-/// Limits the user can set: a CPU cap of 1-100 %, a trim every 0-1440 minutes, at least one core.
 fn check_limits(l: &Limits) -> Result<()> {
     if l.cpu_cap.is_some_and(|c| !(1..=100).contains(&c)) {
         return Err(AppError::Invalid(tr!("The CPU limit must be between 1 and 100 %.")));
@@ -2461,9 +2562,6 @@ fn check_limits(l: &Limits) -> Result<()> {
     Ok(())
 }
 
-/// Sets one client's own limits (CPU cap, efficiency mode, trim interval, cores); they win
-/// over the adaptive manager's and fill in the defaults (`limits::plan`). A client still behind
-/// its bootstrapper gets them once it is found.
 #[tauri::command]
 pub async fn instance_set_limits(app: AppHandle, s: State<'_, App>, id: String, limits: Limits) -> Result<()> {
     check_limits(&limits)?;
@@ -2497,8 +2595,6 @@ pub async fn instance_set_limits(app: AppHandle, s: State<'_, App>, id: String, 
     Ok(())
 }
 
-/// Applies `limits` to every currently running client without overwriting each account's saved
-/// `client_limits`. Returns how many running clients were updated.
 #[tauri::command]
 pub async fn instances_apply_limits(app: AppHandle, s: State<'_, App>, limits: Limits) -> Result<u32> {
     check_limits(&limits)?;
@@ -2532,26 +2628,20 @@ pub async fn instances_apply_limits(app: AppHandle, s: State<'_, App>, limits: L
     Ok(updated)
 }
 
-/// Keeps what client `id` has now (its limits, its anti-AFK) for its account's next client.
 fn remember_client(app: &AppHandle, s: &App, id: &str) {
     let Some(i) = s.tracker.get(id) else { return };
     let prefs = crate::model::ClientPrefs { limits: i.limits, anti_afk: i.anti_afk };
-    // Nothing of its own to keep when this is what its clients start with anyway: its groups', or
-    // the defaults. Kept when it differs, also when it is the defaults themselves: that is how an
-    // account opts out of its group's limits.
     let inherited = s.db.account(i.account_id).and_then(|a| {
         let groups = s.db.groups()?;
         Ok(crate::storage::with_group_defaults(AccountSummary { client_limits: None, ..a }, &groups).client_limits.unwrap_or_default())
     });
     let keep = if inherited.is_ok_and(|base| base == prefs) { None } else { Some(&prefs) };
     match s.db.set_client_limits(i.account_id, keep) {
-        // The account's Overrides tab shows it.
         Ok(()) => accounts_changed(app),
         Err(e) => log::warn!("the limits of account {} aren't remembered: {e}", i.account_id),
     }
 }
 
-/// Opts one running client in or out of anti-AFK.
 #[tauri::command]
 pub fn instance_set_anti_afk(app: AppHandle, s: State<'_, App>, id: String, enabled: bool) -> Result<()> {
     if !s.tracker.set_anti_afk(&id, enabled) {
@@ -2562,15 +2652,13 @@ pub fn instance_set_anti_afk(app: AppHandle, s: State<'_, App>, id: String, enab
     Ok(())
 }
 
-/// Takes control of one running client ("Take control") or gives it back: RoALT leaves a held
-/// client alone (`Instance::held`). Taking it also puts its window back to its size, unmutes it and
-/// brings it to the front.
 #[tauri::command]
 pub async fn instance_take_control(app: AppHandle, s: State<'_, App>, id: String, on: bool) -> Result<()> {
     if !s.tracker.set_held(&id, on) {
         return Err(AppError::NotFound);
     }
-    // A relaunch waiting for it ends now.
+    let account_id = s.tracker.get(&id).map(|i| i.account_id);
+    crate::activity::record(&app, account_id, Some(&id), ActivityKind::Held, Some(if on { "on" } else { "off" }));
     crate::instances::rejoin::retry_now();
     instances_changed(&app);
     let Some(pid) = client_pid(&s, &id)?.filter(|_| on) else { return Ok(()) };
@@ -2580,12 +2668,10 @@ pub async fn instance_take_control(app: AppHandle, s: State<'_, App>, id: String
         s.tracker.set_micro(&id, None);
         instances_changed(&app);
     }
-    // Not awaited: it may wait seconds for the client's audio.
     tauri::async_runtime::spawn_blocking(move || crate::instances::audio::set_mute(pid, false));
     blocking(move || crate::instances::window::show(pid, crate::instances::window::Show::Focus)).await?
 }
 
-/// Pages one client's working set out now ("Trim now").
 #[tauri::command]
 pub async fn instance_trim(app: AppHandle, s: State<'_, App>, id: String) -> Result<(u64, u64)> {
     s.tracker.get(&id).ok_or(AppError::NotFound)?;
@@ -2598,8 +2684,6 @@ pub async fn instance_trim(app: AppHandle, s: State<'_, App>, id: String) -> Res
     blocking(move || app.state::<App>().limiter.logged_trim("by hand", pid, t0)).await?
 }
 
-/// The pid of the running client `id` once it is known to be the client itself (None while
-/// only its bootstrapper is seen); NotFound when there is no such instance.
 fn client_pid(s: &App, id: &str) -> Result<Option<u32>> {
     s.tracker.get(id).ok_or(AppError::NotFound)?;
     Ok(s.tracker.clients().into_iter().find(|c| c.0 == id).map(|c| c.1))
@@ -2609,13 +2693,14 @@ fn not_started() -> AppError {
     AppError::Invalid(tr!("That client hasn't started yet, or has closed."))
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// One client's preview as raw bytes, a newer picture asked at most `max_w` (16..=1280) pixels wide,
-/// none for 0 (previews Off, between stills): a 24-byte header (`window::Preview::to_bytes`), then
-/// the picture's RGBA unless `known` is its number already. Answers at once with the newest picture there is.
 #[tauri::command]
 pub async fn instance_thumbnail(s: State<'_, App>, id: String, max_w: u32, known: u32) -> Result<tauri::ipc::Response> {
     s.tracker.get(&id).ok_or(AppError::NotFound)?;
@@ -2625,8 +2710,7 @@ pub async fn instance_thumbnail(s: State<'_, App>, id: String, max_w: u32, known
     Ok(tauri::ipc::Response::new(preview.to_bytes(known)))
 }
 
-/// Frame-free previews (`instances::thumbs`), where live ones would get Windows' yellow frame: each
-/// client in `places` drawn over its card, the others taken away.
+/// Live previews would get Windows' yellow capture frame.
 #[tauri::command]
 pub fn instance_thumbs(app: AppHandle, s: State<'_, App>, places: Vec<crate::instances::thumbs::ThumbPlace>) -> Result<()> {
     let w = app.get_webview_window("main").ok_or(AppError::NotFound)?;
@@ -2640,34 +2724,31 @@ pub fn instance_thumbs(app: AppHandle, s: State<'_, App>, places: Vec<crate::ins
     Ok(())
 }
 
-/// Brings one client's window to the front, hides or restores it.
 #[tauri::command]
 pub async fn instance_show(s: State<'_, App>, id: String, what: crate::instances::window::Show) -> Result<()> {
     let pid = client_pid(&s, &id)?.ok_or_else(not_started)?;
     blocking(move || crate::instances::window::show(pid, what)).await?
 }
 
-/// Hides or restores every running client's window (focus is for one client).
 #[tauri::command]
 pub async fn instances_show_all(s: State<'_, App>, what: crate::instances::window::Show) -> Result<()> {
     if what == crate::instances::window::Show::Focus {
         return Err(AppError::Invalid(tr!("Only one client can be in front.")));
     }
     let pids: Vec<u32> = s.tracker.clients().into_iter().map(|c| c.1).collect();
-    // One without a window yet has nothing to show or hide.
     blocking(move || crate::instances::window::show_all(&pids, what)).await
 }
 
-/// Makes one client's window small (`window::MICRO` client area) or puts it back as it was.
-/// Returns the client area it got: Roblox may keep it bigger than asked.
+/// Roblox may keep the window bigger than asked: returns the client area it got.
 #[tauri::command]
 pub async fn instance_micro(app: AppHandle, s: State<'_, App>, id: String, on: bool, size: Option<(u32, u32)>) -> Result<(u32, u32)> {
     let pid = client_pid(&s, &id)?.ok_or_else(not_started)?;
     let id2 = id.clone();
     let v = s.db.settings()?;
-    // Its account's own performance profile can set the tiny size.
-    let own = s.tracker.get(&id).and_then(|i| s.db.account(i.account_id).ok()?.profile);
-    let v = crate::performance::overlay(&v, own.as_ref());
+    let inst = s.tracker.get(&id);
+    let own = inst.as_ref().and_then(|i| s.db.account(i.account_id).ok()?.profile);
+    let rule = inst.and_then(|i| s.db.game_rule_for(&i));
+    let v = crate::performance::layered(&v, rule.as_ref(), own.as_ref());
     let wanted = size.unwrap_or((v.micro_width, v.micro_height));
     check_window_size(wanted)?;
     let size = blocking(move || crate::instances::window::micro(&id2, pid, on, wanted)).await??;
@@ -2676,7 +2757,6 @@ pub async fn instance_micro(app: AppHandle, s: State<'_, App>, id: String, on: b
     Ok(size)
 }
 
-/// A size a window can be given: small enough for lots of clients, none of it zero.
 fn check_window_size((w, h): (u32, u32)) -> Result<()> {
     if !(16..=7680).contains(&w) || !(16..=4320).contains(&h) {
         return Err(AppError::Invalid(tr!("A window can be 16 to 7680 pixels wide and 16 to 4320 high.")));
@@ -2684,16 +2764,12 @@ fn check_window_size((w, h): (u32, u32)) -> Result<()> {
     Ok(())
 }
 
-/// Lays every running client's window out in a grid on the layout's monitor (`layout_area`), `micro`-sized
-/// or as big as all fit (`window::tile`; hidden and minimized ones are left alone). How many it laid out.
 #[tauri::command]
 pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> Result<usize> {
     let v = s.db.settings()?;
     let layout_on = v.window_layout != WindowLayout::Off;
-    // With a window layout on, the accounts the user plays stay out of it here too: they take no cell.
     let played = if layout_on { crate::instances::limits::played(&s) } else { Vec::new() };
     let account_of = |id: &str| s.tracker.get(id).map(|i| i.account_id);
-    // Held ones (Take control) stay where the user has them, layout or not.
     let left_alone = |id: &str| s.tracker.get(id).is_some_and(|i| i.held || played.contains(&i.account_id));
     let clients: Vec<(String, u32)> = s.tracker.clients().into_iter().filter(|c| !left_alone(&c.0)).map(|c| (c.0, c.1)).collect();
     let Some(area) = crate::instances::layout_area(&app, &v.layout_monitor) else {
@@ -2701,7 +2777,6 @@ pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> R
         return Ok(0);
     };
     let size = micro.then_some((v.micro_width, v.micro_height));
-    // A re-layout still placing stops: Tile places every window now.
     s.tracker.layout_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let cells = blocking(move || crate::instances::window::tile(&clients, area, size)).await?;
     for (id, placed) in &cells {
@@ -2710,11 +2785,7 @@ pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> R
         }
     }
     if layout_on {
-        // This cell order is the layout's now (a failed cell keeps its client's slot, so the rest
-        // stay matched): later clients go after these, not over them.
         s.tracker.set_slots(cells.iter().filter_map(|(id, _)| account_of(id)).collect(), !micro && v.window_layout == WindowLayout::Fit);
-        // Clients Tile left alone (minimized, still loading) keep a slot, after these. The count
-        // then differs from the grid's, so the next Fit arrival lays every window out again.
         let mut rest: Vec<i64> = s
             .tracker
             .list()
@@ -2722,7 +2793,6 @@ pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> R
             .filter(|i| i.state != crate::model::InstanceState::Exited && !played.contains(&i.account_id))
             .map(|i| i.account_id)
             .collect();
-        // A running batch's accounts not started yet keep their list order too.
         for a in s.tracker.pending_slots() {
             if !played.contains(&a) && !rest.contains(&a) {
                 rest.push(a);
@@ -2734,7 +2804,6 @@ pub async fn instances_tile(app: AppHandle, s: State<'_, App>, micro: bool) -> R
     Ok(cells.iter().filter(|c| c.1.is_some()).count())
 }
 
-/// The monitors the window layout can use, in Windows' order.
 #[tauri::command]
 pub fn monitors(app: AppHandle) -> Result<Vec<crate::model::MonitorInfo>> {
     let primary = app.primary_monitor()?.and_then(|m| m.name().cloned());
@@ -2749,16 +2818,9 @@ pub fn monitors(app: AppHandle) -> Result<Vec<crate::model::MonitorInfo>> {
         .collect())
 }
 
-/// How long the layout preview stays on screen.
 const PREVIEW_FOR: Duration = Duration::from_secs(6);
-/// Bumped by each preview: an older one's timer leaves a newer window alone.
 static PREVIEW_ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Draws the window layout's spots for launching `account_ids` (in list order) over the layout's monitor
-/// for a few seconds: numbered (launch order) with the account's name, spots of clients already
-/// running marked `running` (the caller's translated word). The same slots and cells a launch gets
-/// (`Tracker::preview_slots`, `window::slot_rect`). The window is see-through and click-through,
-/// takes no focus and has no IPC: what it draws comes in with it.
 #[tauri::command]
 pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<i64>, running: String) -> Result<()> {
     use std::sync::atomic::Ordering;
@@ -2767,22 +2829,19 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
     if v.window_layout == WindowLayout::Off {
         return Err(AppError::Invalid(tr!("Pick Fit or Tiny to see where the windows go.")));
     }
-    // As in a launch: the accounts the user plays keep their window (but still launch in their turn).
     let accounts = s.db.accounts()?;
     let played = crate::instances::limits::played(&s);
     let ids: Vec<i64> = account_ids.iter().copied().filter(|id| accounts.iter().any(|a| a.id == *id) && !played.contains(id)).collect();
     let area = crate::instances::layout_area(&app, &v.layout_monitor).ok_or(AppError::Internal("monitor unreadable".into()))?;
     let (slots, live) = s.tracker.preview_slots(&ids);
     let frame = crate::instances::frame_size(s.tracker.clients().iter().map(|c| c.1));
-    let name = |id: i64| accounts.iter().find(|a| a.id == id).map(crate::launcher::bulk::name_of).unwrap_or_default();
+    let name = |id: i64| accounts.iter().find(|a| a.id == id).map(|a| crate::launcher::bulk::shown_name(a, v.streamer_mode)).unwrap_or_default();
     let cells: Vec<serde_json::Value> = slots
         .iter()
         .enumerate()
         .filter_map(|(slot, &account)| {
             let ((x, y, w, h), _) = crate::instances::window::slot_rect(v.window_layout, slot, slots.len(), area, frame, (v.micro_width, v.micro_height))?;
-            // The place in the real launch order, which counts full-quality accounts too.
             let order = ids.contains(&account).then(|| account_ids.iter().position(|&a| a == account).map(|i| i + 1)).flatten();
-            // Physical px from the monitor's work area: the page scales them by its own DPI.
             Some(serde_json::json!({ "x": x - area.0, "y": y - area.1, "w": w, "h": h, "order": order, "name": name(account), "running": order.is_none() && live.contains(&account) }))
         })
         .collect();
@@ -2791,9 +2850,8 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
     }
     let data = serde_json::json!({ "cells": cells, "running": running });
     close_layout_previews(&app);
-    // A label of its own: a destroyed window's label stays taken until the event loop has ended it.
+    // A destroyed window's label stays taken until the event loop has ended it.
     let label = format!("{PREVIEW}-{}", PREVIEW_ROUND.fetch_add(1, Ordering::Relaxed) + 1);
-    // In before the page's own scripts: it renders this instead of the app.
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()));
     if let Some(args) = crate::cdp_args() {
         builder = builder.additional_browser_args(&args);
@@ -2801,7 +2859,6 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
     let w = builder
         .initialization_script(format!("window.__ROALT_LAYOUT_PREVIEW__ = {data};"))
         .title("RoALT")
-        // The main window's WebView2 profile: none of its own outside RoALT's data folder.
         .data_directory(s.data_dir.join("webview"))
         .decorations(false)
         .transparent(true)
@@ -2809,18 +2866,15 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
-        // Never the foreground window: RoALT keeps the keyboard.
         .focusable(false)
         .resizable(false)
         .visible(false)
-        // Only once the page is in (and see-through): before, it would cover the screen in the app's background.
         .on_page_load(|w, p| {
             if p.event() == tauri::webview::PageLoadEvent::Finished {
                 let _ = w.show();
             }
         })
         .build()?;
-    // Gone after its time whatever happens below.
     let timer = (app.clone(), label);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(PREVIEW_FOR).await;
@@ -2828,7 +2882,6 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
             let _ = w.destroy();
         }
     });
-    // Not placed or not click-through: never shown (it would sit over the screen taking clicks).
     let placed = w
         .set_position(PhysicalPosition::new(area.0, area.1))
         .and_then(|()| w.set_size(PhysicalSize::new(area.2.max(1) as u32, area.3.max(1) as u32)))
@@ -2840,16 +2893,13 @@ pub async fn layout_preview(app: AppHandle, s: State<'_, App>, account_ids: Vec<
     Ok(())
 }
 
-/// Layout preview windows' labels start so (no capability: `capabilities/main.json` is for "main" only).
 const PREVIEW: &str = "layout-preview";
 
-/// "Stop preview": the layout preview goes before its time.
 #[tauri::command]
 pub fn layout_preview_stop(app: AppHandle) {
     close_layout_previews(&app);
 }
 
-/// Ends every layout preview on screen (a new one replaces it; RoALT's window closing ends it too).
 pub fn close_layout_previews(app: &AppHandle) {
     for (label, w) in app.webview_windows() {
         if label.starts_with(PREVIEW) {
@@ -2858,7 +2908,6 @@ pub fn close_layout_previews(app: &AppHandle) {
     }
 }
 
-/// CPU, memory and IO of each running client (sampled at most every 2 s).
 #[tauri::command]
 pub async fn instances_metrics(app: AppHandle) -> Result<Vec<ClientMetrics>> {
     blocking(move || {
@@ -2867,7 +2916,6 @@ pub async fn instances_metrics(app: AppHandle) -> Result<Vec<ClientMetrics>> {
     }).await
 }
 
-/// When the bandwidth policy was last applied (the boot it was applied in, as fetched_at).
 const QOS_KEY: &str = "qos:applied";
 
 pub(crate) fn bandwidth(s: &App) -> Result<BandwidthStatus> {
@@ -2878,14 +2926,11 @@ pub(crate) fn bandwidth(s: &App) -> Result<BandwidthStatus> {
     Ok(BandwidthStatus { kbps, active: kbps > 0 && applied })
 }
 
-/// The Roblox bandwidth limit and whether it is in force (no admin rights needed).
 #[tauri::command]
 pub fn bandwidth_status(s: State<'_, App>) -> Result<BandwidthStatus> {
     bandwidth(&s)
 }
 
-/// Sets the outbound limit for all Roblox clients (kbit/s; 0 removes it) as a Windows QoS
-/// policy: Windows asks for admin rights first (`instances::qos::apply`). Saved only once set.
 #[tauri::command]
 pub async fn bandwidth_apply(s: State<'_, App>, kbps: u32) -> Result<BandwidthStatus> {
     crate::instances::qos::script(kbps)?;
@@ -2900,25 +2945,41 @@ pub async fn bandwidth_apply(s: State<'_, App>, kbps: u32) -> Result<BandwidthSt
     bandwidth(&s)
 }
 
-/// How busy the whole PC is, for the verdict on Home.
 #[tauri::command]
 pub async fn system_usage(app: AppHandle) -> Result<Option<crate::model::SystemUsage>> {
     blocking(move || app.state::<App>().metrics.system()).await
 }
 
-/// Stops trying to bring this client back (the user's "Stop trying").
+#[tauri::command]
+pub async fn own_usage(app: AppHandle) -> Result<crate::model::OwnUsage> {
+    blocking(move || app.state::<App>().metrics.own()).await
+}
+
 #[tauri::command]
 pub fn instance_stop_relaunch(app: AppHandle, s: State<'_, App>, id: String) {
     s.tracker.end_relaunch(&id);
-    // Its task ends now, so that it can't take over from one started by a later trouble.
     crate::instances::rejoin::retry_now();
     instances_changed(&app);
 }
 
-/// Relaunches waiting to try again do so now (the user's "Try now").
 #[tauri::command]
 pub fn instances_retry_relaunch() {
     crate::instances::rejoin::retry_now();
+}
+
+#[tauri::command]
+pub fn relaunch_outage() -> Option<i64> {
+    crate::instances::rejoin::outage_since()
+}
+
+#[tauri::command]
+pub fn away_report() -> Option<NightReport> {
+    crate::activity::pending()
+}
+
+#[tauri::command]
+pub fn away_dismiss() {
+    crate::activity::dismiss();
 }
 
 #[tauri::command]
@@ -2927,8 +2988,6 @@ pub fn instances_clear_ended(app: AppHandle, s: State<'_, App>) {
     instances_changed(&app);
 }
 
-/// Off the main thread: while the lock is wanted but not held, the status may read the system's
-/// handle table (`Multi::status`), and the UI asks every 5 s.
 #[tauri::command]
 pub async fn multi_instance_status(app: AppHandle) -> Result<MultiInstanceStatus> {
     blocking(move || {
@@ -2939,27 +2998,20 @@ pub async fn multi_instance_status(app: AppHandle) -> Result<MultiInstanceStatus
     }).await?
 }
 
-/// Takes the lock when it is wanted but not held and Roblox has since closed (no-op otherwise).
 pub(crate) fn retake_multi(s: &App, v: &Settings) {
     if v.multi_instance && !s.multi.is_active() && s.multi.enable().is_ok() {
         protect_running(s, v);
     }
 }
 
-/// Locks the shared login files at once when protection is on and clients already run
-/// (RoALT's, or ones from before a restart).
 fn protect_running(s: &App, v: &Settings) {
     if v.protect_shared_login && (s.multi.in_flight() || s.tracker.any_running() || s.multi.has_survivors()) {
         s.multi.lock_shared();
     }
 }
 
-/// Turns multi-instance on or off (saved). Turning it on while Roblox runs saves the setting
-/// but reports why the lock isn't held yet; it is taken once Roblox has closed (status check,
-/// next launch, next start) or after `roblox_close_all`.
 #[tauri::command]
 pub async fn multi_instance_set(app: AppHandle, enabled: bool) -> Result<MultiInstanceStatus> {
-    // Off the main thread, as `multi_instance_status`.
     blocking(move || {
         let s = app.state::<App>();
         let change = s.db.settings_change();
@@ -2980,8 +3032,6 @@ pub async fn multi_instance_set(app: AppHandle, enabled: bool) -> Result<MultiIn
     }).await?
 }
 
-/// Takes the multi-instance lock from the running Roblox (the UI asks first): closes Roblox's
-/// singleton event inside each client (`Multi::take_over`); the clients keep running.
 #[tauri::command]
 pub async fn multi_instance_take_over(app: AppHandle) -> Result<MultiInstanceStatus> {
     blocking(move || {
@@ -2997,9 +3047,6 @@ pub async fn multi_instance_take_over(app: AppHandle) -> Result<MultiInstanceSta
     }).await?
 }
 
-/// Follows each running client RoALT doesn't follow yet as the account its log names, window left
-/// alone (the user plays it), so a taken-over client shows in Overview. One not in a game yet (its
-/// log names the user on joining) or playing a user RoALT doesn't have stays out, and is told.
 fn follow_outside(app: &AppHandle, s: &App) {
     use crate::instances::{LOG_SKEW_SECS, logwatch, process};
     let (Some(dir), Ok(accounts)) = (logwatch::logs_dir(), s.db.accounts()) else { return };
@@ -3026,6 +3073,7 @@ fn follow_outside(app: &AppHandle, s: &App) {
             warning: None,
             fps_cap: None,
             pid_start: Some(p.start_time),
+            universe_id: None,
         };
         let inst = track(s, &info, LaunchTarget::Place { place_id, launch_data: None }, true);
         s.tracker.bind_log(&inst.id, log, offset, facts);
@@ -3041,23 +3089,16 @@ fn follow_outside(app: &AppHandle, s: &App) {
     }
 }
 
-/// Closes every Roblox client, tracked or not (including Roblox's tray process), then takes
-/// the multi-instance lock if it is enabled.
 #[tauri::command]
 pub async fn roblox_close_all(s: State<'_, App>) -> Result<MultiInstanceStatus> {
     close_roblox(&s, false, false).await
 }
 
-/// Panic button (sidebar, tray "Kill all Roblox"): the running batch stops after its current
-/// step, every client counts as closed by the user (no rejoin or restart follows, also for ones
-/// waiting their turn), and every Roblox process is terminated at once, tracked or not.
-/// The close question's "Keep running in the tray" (`app://close-ask`).
 #[tauri::command]
 pub fn window_to_tray(window: tauri::Window) {
     crate::hide_main(&window);
 }
 
-/// The close question's "Quit": as the tray's Quit.
 #[tauri::command]
 pub fn app_quit(app: AppHandle) {
     app.exit(0);
@@ -3068,17 +3109,12 @@ pub async fn panic_kill(s: State<'_, App>) -> Result<MultiInstanceStatus> {
     kill_all(&s).await
 }
 
-/// Makes `key` the system-wide panic hotkey (Kill all) in place of `old`; "" for none. A key
-/// Windows won't give (another app holds it) is an error, and `old` stays (if it was registered:
-/// one refused at start is tried again when saved unchanged).
 pub fn set_panic_hotkey(app: &AppHandle, old: &str, key: &str) -> Result<()> {
     swap_hotkey(app, old, key, "panic")?;
     *PANIC_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = if key.is_empty() { None } else { parse_hotkey(key).ok() };
     Ok(())
 }
 
-/// The panic key, as registered. The shortcut handler kills all only for this one: a key
-/// pressed while it is being swapped in isn't this one, and does nothing.
 static PANIC_KEY: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>> = std::sync::Mutex::new(None);
 
 pub fn is_panic_key(key: &tauri_plugin_global_shortcut::Shortcut) -> bool {
@@ -3114,7 +3150,6 @@ fn swap_hotkey(app: &AppHandle, old: &str, key: &str, what: &str) -> Result<()> 
     Ok(())
 }
 
-/// A hotkey as Windows takes it (the panic hotkey).
 pub(crate) fn parse_hotkey(k: &str) -> Result<tauri_plugin_global_shortcut::Shortcut> {
     k.parse().map_err(|_| AppError::Invalid(tr!("\"{k}\" isn't a key combination, like Ctrl+Shift+F12.", k = k.chars().take(32).collect::<String>())))
 }
@@ -3123,7 +3158,6 @@ pub(crate) async fn kill_all(s: &App) -> Result<MultiInstanceStatus> {
     log::info!("kill all Roblox");
     s.bulk.kill();
     s.tracker.mark_all_closing();
-    // First, so that the list of clients taken next has anything they just started.
     for r in close_all(s.tracker.bootstrappers(), true, Duration::ZERO).await? {
         if let Err(e) = r {
             log::warn!("could not close a bootstrapper: {e}");
@@ -3132,8 +3166,6 @@ pub(crate) async fn kill_all(s: &App) -> Result<MultiInstanceStatus> {
     close_roblox(s, true, true).await
 }
 
-/// `keep_closing` (Kill all): a client that couldn't be closed still counts as closed by the
-/// user, so it is never rejoined or restarted when it ends later.
 async fn close_roblox(s: &App, force: bool, keep_closing: bool) -> Result<MultiInstanceStatus> {
     s.tracker.cancel_relaunches();
     for i in s.tracker.list() {
@@ -3144,7 +3176,6 @@ async fn close_roblox(s: &App, force: bool, keep_closing: bool) -> Result<MultiI
     for (p, r) in procs.iter().zip(close_all(targets, force, grace(s)).await?) {
         if let Err(e) = r {
             log::warn!("could not close Roblox process {}: {e}", p.pid);
-            // Still running: its exit stays unexpected (not after Kill all).
             for i in s.tracker.list().iter().filter(|i| !keep_closing && i.pid == p.pid && i.state != InstanceState::Exited) {
                 s.tracker.clear_closing(&i.id);
             }
@@ -3168,13 +3199,10 @@ async fn close_roblox(s: &App, force: bool, keep_closing: bool) -> Result<MultiI
     Ok(s.multi.status(v.multi_instance, v.protect_shared_login))
 }
 
-/// Clients that crashed, were disconnected or hung, newest first (the last 200).
-/// What a diagnostics report reads: the header now, the logs named for a background thread.
 fn diagnostics_sources(s: &App) -> Result<crate::diagnostics::Sources> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     let reg = |value| crate::launcher::client::reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", Some(value)).unwrap_or_default();
     let v = s.db.settings()?;
-    // Whether the lock is held and, when it isn't, why: what multi-instance reports turn on.
     let multi = s.multi.status(v.multi_instance, v.protect_shared_login);
     let head = format!(
         "RoALT {} on {} {} (build {})\nMulti-instance: {}, lock held: {}{}\nPerformance: {}\n",
@@ -3235,8 +3263,6 @@ pub fn crashes_list(s: State<'_, App>) -> Result<Vec<Crash>> {
     s.db.crashes()
 }
 
-/// Opens a recorded crash's client log in the default app (opener plugin, Rust side). The path
-/// comes from the database, never from the UI.
 #[tauri::command]
 pub fn crash_open_log(app: AppHandle, s: State<'_, App>, id: i64) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
@@ -3247,8 +3273,6 @@ pub fn crash_open_log(app: AppHandle, s: State<'_, App>, id: i64) -> Result<()> 
     app.opener().open_path(path, None::<&str>).map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// The accounts a favourite launches: its own, then the members of its groups as they are now
-/// (`FavouriteOptions::group_ids`), each once.
 pub(crate) fn favourite_accounts(s: &App, f: &Favourite) -> Result<Vec<i64>> {
     let mut ids = f.account_ids.clone();
     if !f.options.group_ids.is_empty() {
@@ -3295,10 +3319,11 @@ pub fn favourite_save(app: AppHandle, s: State<'_, App>, input: FavouriteInput) 
             check_fps(fps)?;
         }
         not_too_many(&o.group_ids)?;
+        if let Some(p) = &o.profile {
+            crate::performance::check(p, &s.db.settings()?)?;
+        }
     }
     if let Some(o) = &input.options {
-        // Its global key is tried before anything is saved: one that can't be had is the error,
-        // and nothing changed. A key it already had is not judged again.
         let had = match input.id {
             Some(id) => s.db.favourites()?.into_iter().find(|f| f.id == id).map(|f| f.options.hotkey).unwrap_or_default(),
             None => String::new(),
@@ -3313,7 +3338,6 @@ pub fn favourite_save(app: AppHandle, s: State<'_, App>, input: FavouriteInput) 
         }
         Ok(id)
     });
-    // The keys as stored now: with a new favourite's id, or (the save failed) as they were.
     crate::hotkeys::sync(&app);
     let id = saved?;
     crate::tray::refresh(&app);
@@ -3321,11 +3345,28 @@ pub fn favourite_save(app: AppHandle, s: State<'_, App>, input: FavouriteInput) 
     favourite_of(&s, row)
 }
 
+pub(crate) fn apply_favourite_profile(app: &AppHandle, profile: Option<&crate::performance::Profile>) -> Result<()> {
+    let Some(p) = profile else { return Ok(()) };
+    let mut patch = crate::performance::patch_of(p);
+    if let Some(a) = &mut patch.adaptive {
+        a.background.affinity = app.state::<App>().db.settings()?.adaptive.background.affinity;
+    }
+    set_settings_on_main(app, patch)?;
+    let _ = app.emit("settings://changed", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn favourite_apply_profile(app: AppHandle, s: State<'_, App>, id: i64) -> Result<()> {
+    let row = s.db.favourites()?.into_iter().find(|f| f.id == id).ok_or(AppError::NotFound)?;
+    apply_favourite_profile(&app, row.options.profile.as_ref())
+}
+
 #[tauri::command]
 pub fn favourite_remove(app: AppHandle, s: State<'_, App>, id: i64) -> Result<()> {
     unlocked(&s)?;
     s.db.remove_favourite(id)?;
-    // Its key, if it had one, is free again.
+    crate::shortcuts::forget(&s, id);
     crate::hotkeys::sync(&app);
     crate::tray::refresh(&app);
     Ok(())
@@ -3354,13 +3395,10 @@ fn presence_kind(s: Option<&str>) -> PresenceKind {
     }
 }
 
-/// Who `account_id` can join: its friends online on Roblox, then the other stored accounts
-/// with a valid cookie (each asked about itself). Asked when the picker opens, not polled.
 #[tauri::command]
 pub async fn join_candidates(app: AppHandle, s: State<'_, App>, account_id: i64) -> Result<Vec<JoinCandidate>> {
     let me = s.db.account(account_id)?;
     let cookie = stored_cookie(&s, account_id)?;
-    // Friends are optional: a transient failure still offers the other stored accounts.
     let friends = match s.api.friends_online(account_id, &cookie, me.user_id).await {
         Ok(f) => f,
         Err(e) if record_cookie_error(&app, &s, account_id, &e)? => return Err(e),
@@ -3411,19 +3449,16 @@ pub async fn join_candidates(app: AppHandle, s: State<'_, App>, account_id: i64)
     Ok(out)
 }
 
-/// Every account's time in each place, the most played first (Browse's Playtime).
 #[tauri::command(async)]
 pub fn playtime_list(s: State<'_, App>) -> Result<Vec<PlaytimeRow>> {
     s.db.playtime()
 }
-/// Every account's time in games per local day (the last 90 days).
 #[tauri::command(async)]
 pub fn playtime_days(s: State<'_, App>) -> Result<Vec<PlaytimeDay>> {
     s.db.playtime_days()
 }
 
-/// One CSV line (RFC 4180). A cell a spreadsheet would run as a formula (it starts with = + - @)
-/// gets a leading ': a crash's reason comes from Roblox's log.
+/// RFC 4180; a leading ' stops spreadsheets running = + - @ cells as formulas.
 fn csv_line<S: AsRef<str>>(cells: &[S]) -> String {
     let cell = |c: &S| {
         let c = c.as_ref();
@@ -3433,36 +3468,37 @@ fn csv_line<S: AsRef<str>>(cells: &[S]) -> String {
     cells.iter().map(cell).collect::<Vec<_>>().join(",") + "\r\n"
 }
 
-/// A CSV file at `path` (the user picked it): `head`, then `rows`. With a BOM, for Excel.
+/// With a BOM, for Excel.
 fn write_csv<const N: usize>(path: &str, head: [&str; N], rows: &[[String; N]]) -> Result<()> {
     let text = rows.iter().fold(format!("\u{feff}{}", csv_line(&head)), |text, row| text + &csv_line(row));
     crate::vault::backup::write_atomic(Path::new(path), text.as_bytes())
 }
 
-/// Writes the crash history as a CSV file. Its headings stay English, as a script would expect.
 #[tauri::command]
 pub async fn crashes_export(s: State<'_, App>, path: String) -> Result<()> {
     write_csv(&path, ["When", "Account", "Kind", "Seconds", "Place ID", "Reason", "Verdict"], &s.db.crash_cells()?)
 }
 
-/// Writes the playtime by day as a CSV file.
+#[tauri::command(async)]
+pub fn activity_list(s: State<'_, App>, since: Option<i64>) -> Result<Vec<ActivityEvent>> {
+    s.db.events(since.unwrap_or_else(|| now_ms() - 14 * 24 * 3_600_000))
+}
+
+#[tauri::command]
+pub async fn activity_export(s: State<'_, App>, path: String) -> Result<()> {
+    write_csv(&path, ["When", "Account", "Kind", "Instance", "Detail"], &s.db.event_cells()?)
+}
+
 #[tauri::command]
 pub async fn playtime_export(s: State<'_, App>, path: String) -> Result<()> {
     write_csv(&path, ["Day", "Account", "Minutes"], &s.db.playtime_day_cells()?)
 }
 
-/// Locks the vault; Browse closes first (it holds a live roblox.com session). Its close stores the
-/// cookie Roblox may have rotated there, which needs the vault unlocked. Always in the background:
-/// Browse may be opening at that very moment, and its close can't run on the main thread or a
-/// runtime worker.
 pub fn lock_vault(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || lock_vault_now(&app));
 }
 
-/// `lock_vault`, blocking until locked (never on the main thread or a runtime worker). The vault
-/// locks before Browse can open again: a `browse_open` waiting meanwhile then finds it locked.
-/// Clears any copied cookie and unencrypted rotated cookies still held in memory.
 pub(crate) fn lock_vault_now(app: &AppHandle) {
     clear_copied_cookie(app);
     crate::browse::close_then(app, || {
@@ -3475,35 +3511,26 @@ pub(crate) fn lock_vault_now(app: &AppHandle) {
     app.state::<App>().remote.notify_lock_state_changed();
 }
 
-// ---------- discord ----------
-
-/// Whether a webhook is set, and its id's last digits (never the URL). `Locked` while locked.
 #[tauri::command]
 pub fn discord_get(s: State<'_, App>) -> Result<DiscordStatus> {
     crate::discord::status(&s)
 }
 
-/// Stores a Discord webhook URL in the vault (only discord.com / discordapp.com webhooks);
-/// None or "" removes it.
 #[tauri::command]
 pub fn discord_set(s: State<'_, App>, url: Option<String>) -> Result<DiscordStatus> {
     crate::discord::set(&s, url.as_deref())
 }
 
-/// Posts a test message to the webhook.
 #[tauri::command]
 pub async fn discord_test(s: State<'_, App>) -> Result<()> {
     crate::discord::test(&s).await
 }
-
-// ---------- groups ----------
 
 #[tauri::command(async)]
 pub fn groups_list(s: State<'_, App>) -> Result<Vec<Group>> {
     s.db.groups()
 }
 
-/// A group's defaults, by the rules of an account's own overrides and a client's limits.
 fn check_group_defaults(d: &GroupDefaults) -> Result<()> {
     if let Some(f) = d.fps_cap {
         check_fps(f)?;
@@ -3543,8 +3570,6 @@ pub fn group_clear_overrides(app: AppHandle, s: State<'_, App>, id: i64) -> Resu
     Ok(n)
 }
 
-// ---------- backup ----------
-
 const MIN_BACKUP_PASSWORD: usize = 12;
 
 #[tauri::command]
@@ -3558,16 +3583,26 @@ pub async fn backup_export(
     if password.chars().count() < MIN_BACKUP_PASSWORD {
         return Err(AppError::Invalid(tr!("Use at least {min} characters for the backup password.", min = MIN_BACKUP_PASSWORD)));
     }
-    // Exporting hands out every cookie, so it needs the same check as reveal.
-    reauth(&app, &s, current_password, &tr!("Confirm it's you to export your Roblox accounts.")).await?;
+    reauth(&app, &s, current_password, &export_prompt()).await?;
+    let payload = backup_payload(&s)?;
+    let count = payload.accounts.len() as u32;
+    blocking(move || backup::write(Path::new(&path), &password, &payload)).await??;
+    throttle::record(&s.db, SecurityEventKind::BackupExported, None, Some(&count.to_string()));
+    Ok(count)
+}
+
+fn export_prompt() -> String {
+    tr!("Confirm it's you to export your Roblox accounts.")
+}
+
+pub(crate) fn backup_payload(s: &App) -> Result<BackupPayload> {
     let groups = s.db.groups()?;
     let name_of = |gid: i64| groups.iter().find(|g| g.id == gid).map(|g| g.name.clone());
     let mut accounts = Vec::new();
-    // By user id: ids don't survive a move to another PC.
     let mut user_of = std::collections::HashMap::new();
     for a in s.db.accounts()? {
         user_of.insert(a.id, a.user_id);
-        let cookie = stored_cookie(&s, a.id)?;
+        let cookie = stored_cookie(s, a.id)?;
         accounts.push(BackupAccount {
             user_id: a.user_id,
             username: a.username,
@@ -3580,21 +3615,59 @@ pub async fn backup_export(
             groups: a.group_ids.iter().filter_map(|g| name_of(*g)).collect(),
             cookie: cookie.expose().to_owned().into(),
             allow_disconnect: Some(a.allow_disconnect),
+            rejoin_same_server: Some(a.rejoin_same_server),
             launch_args: a.launch_args,
             discord_muted: a.discord_muted,
             fps_cap: a.fps_cap,
             full_quality: a.full_quality,
             main: a.main,
             custom_flags: Some(a.custom_flags),
-            // Empty: the account has none, and an import removes the one it has there.
             profile: Some(a.profile.unwrap_or_default()),
         });
     }
+    let (favourites, _) = backup_favourites(s, &groups, &user_of, false)?;
+    Ok(BackupPayload {
+        version: 1,
+        exported_at: now_ms(),
+        accounts,
+        groups: backup_groups(&groups),
+        favourites,
+        settings: Some(without_local(serde_json::to_value(s.db.settings()?).map_err(|e| AppError::Internal(e.to_string()))?)),
+        discord_webhook: crate::discord::stored_url(s),
+        game_rules: s.db.game_rules()?.into_values().collect(),
+    })
+}
+
+fn without_local(mut settings: serde_json::Value) -> serde_json::Value {
+    if let Some(o) = settings.as_object_mut() {
+        o.remove("remote");
+        o.remove("autoBackup");
+    }
+    settings
+}
+
+fn backup_groups(groups: &[Group]) -> Vec<BackupGroup> {
+    groups
+        .iter()
+        .map(|g| BackupGroup {
+            name: g.name.clone(),
+            color: g.color.clone(),
+            sort_order: g.sort_order,
+            defaults: (g.defaults != GroupDefaults::default()).then(|| g.defaults.clone()),
+        })
+        .collect()
+}
+
+fn backup_favourites(s: &App, groups: &[Group], user_of: &std::collections::HashMap<i64, i64>, portable: bool) -> Result<(Vec<backup::BackupFavourite>, u32)> {
     let mut favourites = Vec::new();
+    let mut left_out = 0;
     for row in s.db.favourites()? {
-        let f = favourite_of(&s, row)?;
-        // Not its key (another PC may not have it free), and its groups by name: their ids are this PC's.
-        let options = crate::model::FavouriteOptions { same_server: f.options.same_server, fps_cap: f.options.fps_cap, ..Default::default() };
+        let f = favourite_of(s, row)?;
+        if portable && !shareable(&f.target) {
+            left_out += 1;
+            continue;
+        }
+        let options = crate::model::FavouriteOptions { same_server: f.options.same_server, fps_cap: f.options.fps_cap, profile: f.options.profile.clone(), ..Default::default() };
         let in_groups = groups.iter().filter(|g| f.options.group_ids.contains(&g.id)).map(|g| g.name.clone()).collect();
         favourites.push(backup::BackupFavourite {
             name: f.name,
@@ -3605,45 +3678,91 @@ pub async fn backup_export(
             groups: in_groups,
         });
     }
-    let count = accounts.len() as u32;
-    let payload = BackupPayload {
-        version: 1,
-        exported_at: now_ms(),
-        accounts,
-        groups: groups
-            .iter()
-            .map(|g| BackupGroup {
-                name: g.name.clone(),
-                color: g.color.clone(),
-                sort_order: g.sort_order,
-                defaults: (g.defaults != GroupDefaults::default()).then(|| g.defaults.clone()),
-            })
-            .collect(),
-        favourites,
-        settings: Some(without_remote(serde_json::to_value(s.db.settings()?).map_err(|e| AppError::Internal(e.to_string()))?)),
-        discord_webhook: crate::discord::stored_url(&s),
-    };
-    blocking(move || backup::write(Path::new(&path), &password, &payload)).await??;
-    Ok(count)
+    Ok((favourites, left_out))
 }
 
-fn without_remote(mut settings: serde_json::Value) -> serde_json::Value {
+fn shareable(t: &LaunchTarget) -> bool {
+    matches!(t, LaunchTarget::Place { .. } | LaunchTarget::Server { .. } | LaunchTarget::Universe { .. } | LaunchTarget::FollowUser { .. })
+}
+
+const PC_ONLY_SETTINGS: [&str; 2] = ["layoutMonitor", "onboarded"];
+const NOT_IN_SETTINGS_PATCH: [&str; 2] = ["multiInstance", "bandwidthKbps"];
+
+fn portable_settings(settings: serde_json::Value) -> serde_json::Value {
+    let mut settings = without_local(settings);
     if let Some(o) = settings.as_object_mut() {
-        o.remove("remote");
+        for key in PC_ONLY_SETTINGS.iter().chain(&NOT_IN_SETTINGS_PATCH) {
+            o.remove(*key);
+        }
     }
     settings
 }
 
-/// What a backup entry must be before any of the file is applied.
+fn changed_keys(here: &serde_json::Value, file: &serde_json::Value) -> Vec<String> {
+    let (here, file) = (portable_settings(here.clone()), portable_settings(file.clone()));
+    let (Some(here), Some(file)) = (here.as_object(), file.as_object()) else { return Vec::new() };
+    file.iter().filter(|(k, v)| here.get(*k).is_some_and(|h| h != *v)).map(|(k, _)| k.clone()).collect()
+}
+
+#[tauri::command(async)]
+pub fn auto_backup_status(s: State<'_, App>) -> Result<AutoBackupStatus> {
+    crate::autobackup::status(&s)
+}
+
+#[tauri::command]
+pub async fn auto_backup_set(
+    app: AppHandle,
+    s: State<'_, App>,
+    folder: String,
+    every_days: u32,
+    keep: u32,
+    password: Option<String>,
+    current_password: Option<String>,
+) -> Result<AutoBackupStatus> {
+    unlocked(&s)?;
+    if every_days == 0 {
+        crate::autobackup::configure(&s, AutoBackup::default(), None)?;
+        return crate::autobackup::status(&s);
+    }
+    if every_days != 1 && every_days != 7 {
+        return Err(AppError::Internal(format!("auto backup every {every_days} days")));
+    }
+    let password = password.unwrap_or_default();
+    if password.chars().count() < MIN_BACKUP_PASSWORD {
+        return Err(AppError::Invalid(tr!("Use at least {min} characters for the backup password.", min = MIN_BACKUP_PASSWORD)));
+    }
+    crate::autobackup::check_folder(&folder)?;
+    reauth(&app, &s, current_password, &export_prompt()).await?;
+    crate::autobackup::configure(&s, AutoBackup { every_days, keep: keep.clamp(1, 30), folder }, Some(&password))?;
+    throttle::record(&s.db, SecurityEventKind::AutoBackupSet, None, None);
+    auto_backup_run(app).await
+}
+
+#[tauri::command]
+pub async fn auto_backup_run(app: AppHandle) -> Result<AutoBackupStatus> {
+    blocking(move || {
+        let s = app.state::<App>();
+        crate::autobackup::run(&s)?;
+        crate::autobackup::status(&s)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn auto_backup_test(app: AppHandle) -> Result<BackupCounts> {
+    blocking(move || crate::autobackup::test(&app.state::<App>())).await?
+}
+
 fn check_backup(p: &backup::BackupPayload) -> Result<()> {
     let bad = |t: &str| t.chars().count() > 64;
     let wrong = p.version != 1
         || p.accounts.iter().any(|a| a.user_id <= 0 || bad(&a.username) || bad(&a.display_name))
-        || p.groups.iter().any(|g| bad(&g.name))
-        || p.favourites.iter().any(|f| f.name.is_empty() || bad(&f.name) || f.groups.len() > 200 || f.groups.iter().any(|g| bad(g)));
+        || p.game_rules.iter().any(|r| r.universe_id <= 0 || bad(&r.name));
+    let refused = || AppError::Invalid(tr!("This isn't a RoALT backup."));
     if wrong {
-        return Err(AppError::Invalid(tr!("This isn't a RoALT backup.")));
+        return Err(refused());
     }
+    check_shared(&p.groups, &p.favourites, refused)?;
     for a in &p.accounts {
         if let Some(args) = &a.launch_args {
             crate::launcher::launch_args(args)?;
@@ -3655,23 +3774,58 @@ fn check_backup(p: &backup::BackupPayload) -> Result<()> {
             crate::launcher::flags::check(f)?;
         }
     }
-    for d in p.groups.iter().filter_map(|g| g.defaults.as_ref()) {
-        check_group_defaults(d)?;
-    }
     p.accounts.iter().try_for_each(|a| crate::storage::check_meta(&AccountMeta { alias: a.alias.clone(), notes: a.notes.clone(), color: a.color.clone(), favourite: a.favourite }))
 }
 
-/// The backup's settings and Discord webhook onto this PC, through the checks a change in the UI
-/// gets (`set_settings`, `discord::set`): the file may be anyone's. False when they couldn't be
-/// applied.
+fn check_shared(groups: &[BackupGroup], favourites: &[backup::BackupFavourite], refused: impl Fn() -> AppError) -> Result<()> {
+    let bad = |t: &str| t.chars().count() > 64;
+    if groups.iter().any(|g| bad(&g.name)) || favourites.iter().any(|f| f.name.is_empty() || bad(&f.name) || f.groups.len() > 200 || f.groups.iter().any(|g| bad(g))) {
+        return Err(refused());
+    }
+    groups.iter().filter_map(|g| g.defaults.as_ref()).try_for_each(check_group_defaults)
+}
+
+fn import_groups(s: &App, groups: &[BackupGroup]) -> Result<()> {
+    let here = s.db.groups()?;
+    for g in groups {
+        let id = s.db.group_by_name_or_create(&g.name, g.color.as_deref())?;
+        if let Some(d) = &g.defaults
+            && here.iter().find(|h| h.id == id).is_none_or(|h| h.defaults == GroupDefaults::default())
+        {
+            s.db.set_group_defaults(id, d)?;
+        }
+    }
+    Ok(())
+}
+
+fn import_favourites(s: &App, favourites: &[backup::BackupFavourite]) -> Result<u32> {
+    let have: Vec<String> = s.db.favourites()?.into_iter().map(|f| f.name).collect();
+    let mut added = 0;
+    for f in favourites.iter().filter(|f| !have.contains(&f.name)) {
+        let ids: Vec<i64> = f.user_ids.iter().filter_map(|u| s.db.account_id_for_user(*u).ok().flatten()).collect();
+        let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.target).map_err(|e| AppError::Internal(e.to_string()))?);
+        let blob = s.vault.encrypt(FAVOURITE_AAD, &json)?;
+        let id = s.db.save_favourite(None, &f.name, &blob, &ids, f.in_tray)?;
+        let o = crate::model::FavouriteOptions {
+            same_server: f.options.same_server,
+            fps_cap: f.options.fps_cap.filter(|&fps| check_fps(fps).is_ok()),
+            group_ids: f.groups.iter().filter_map(|n| s.db.group_by_name_or_create(n, None).ok()).collect(),
+            profile: f.options.profile.clone().filter(|p| s.db.settings().is_ok_and(|v| crate::performance::check(p, &v).is_ok())),
+            ..Default::default()
+        };
+        s.db.set_favourite_options(id, &o)?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 fn restore_settings(app: &AppHandle, s: &App, payload: &BackupPayload) -> bool {
-    let Some(mut json) = payload.settings.clone().map(without_remote) else { return false };
+    let Some(mut json) = payload.settings.clone().map(without_local) else { return false };
     let apply = |json: serde_json::Value| serde_json::from_value::<SettingsPatch>(json).map_err(|e| AppError::Internal(e.to_string())).and_then(|p| set_settings_on_main(app, p));
-    // A global key another program holds on this PC must not cost every other setting.
     let done = apply(json.clone()).or_else(|e| {
         log::info!("backup settings refused ({e}); trying without its global keys");
         if let Some(o) = json.as_object_mut() {
-            for key in ["panicHotkey", "toggleHotkey", "tileHotkey", "minimizeHotkey"] {
+            for key in ["panicHotkey", "toggleHotkey", "tileHotkey", "minimizeHotkey", "nextClientHotkey", "prevClientHotkey"] {
                 o.remove(key);
             }
         }
@@ -3688,9 +3842,7 @@ fn restore_settings(app: &AppHandle, s: &App, payload: &BackupPayload) -> bool {
     done.is_ok()
 }
 
-/// `set_settings` on the main thread, where `settings_set` and the tray run it. Off it, it would hold
-/// the settings lock while waiting for the main thread to register a global key, and a change made
-/// there meanwhile would wait for that lock: both stuck.
+/// Global keys register on the main thread: off it, this would wait for it under the settings lock and deadlock.
 fn set_settings_on_main(app: &AppHandle, patch: SettingsPatch) -> Result<Settings> {
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = app.clone();
@@ -3699,24 +3851,12 @@ fn set_settings_on_main(app: &AppHandle, patch: SettingsPatch) -> Result<Setting
     rx.recv().map_err(|e| AppError::Internal(e.to_string()))?
 }
 
-/// `settings`: also restore the backup's settings and Discord webhook over this PC's.
 #[tauri::command]
 pub async fn backup_import(app: AppHandle, s: State<'_, App>, path: String, password: String, on_conflict: ConflictPolicy, settings: bool) -> Result<ImportReport> {
     unlocked(&s)?;
     let payload = blocking(move || backup::read(Path::new(&path), &password)).await??;
-    // The file comes from anyone, and its password with it: all of it is checked before anything
-    // is written, so a bad entry leaves nothing half done.
     check_backup(&payload)?;
-    let here = s.db.groups()?;
-    for g in &payload.groups {
-        let id = s.db.group_by_name_or_create(&g.name, g.color.as_deref())?;
-        // Its defaults come along, unless the group here already has some of its own.
-        if let Some(d) = &g.defaults
-            && here.iter().find(|h| h.id == id).is_none_or(|h| h.defaults == GroupDefaults::default())
-        {
-            s.db.set_group_defaults(id, d)?;
-        }
-    }
+    import_groups(&s, &payload.groups)?;
     let mut report = ImportReport::default();
     for a in &payload.accounts {
         let existing = s.db.account_id_for_user(a.user_id)?;
@@ -3728,8 +3868,6 @@ pub async fn backup_import(app: AppHandle, s: State<'_, App>, path: String, pass
             report.failed += 1;
             continue;
         };
-        // Over a stored cookie only if this one really signs in as that user: else it would
-        // destroy the only copy. Anything else (other user, dead cookie, no network) keeps the row.
         if existing.is_some() {
             match s.api.authenticated_user(0, &cookie).await {
                 Ok((u, rotated)) if u.id == a.user_id => cookie = rotated.unwrap_or(cookie),
@@ -3752,44 +3890,100 @@ pub async fn backup_import(app: AppHandle, s: State<'_, App>, path: String, pass
         s.db.set_meta(id, &AccountMeta { alias: a.alias.clone(), notes: a.notes.clone(), color: a.color.clone(), favourite: a.favourite })?;
         let gids = a.groups.iter().map(|n| s.db.group_by_name_or_create(n, None)).collect::<Result<Vec<_>>>()?;
         s.db.set_account_groups(id, &gids)?;
-        // A backup from before 0.7 never held these: what the account has now stays.
         if a.allow_disconnect.is_some() {
             s.db.update_account(id, &AccountPatch {
                 allow_disconnect: a.allow_disconnect,
+                rejoin_same_server: a.rejoin_same_server,
                 launch_args: Some(a.launch_args.clone().unwrap_or_default()),
                 discord_muted: Some(a.discord_muted),
                 fps_cap: Some(a.fps_cap.unwrap_or(0)),
                 full_quality: Some(a.full_quality),
                 custom_flags: a.custom_flags.clone(),
-                // One this PC's Settings would refuse is left out: what the account has now stays.
                 profile: a.profile.clone().filter(|p| s.db.settings().is_ok_and(|v| crate::performance::check(p, &v).is_ok())).map(crate::performance::per_client),
                 ..Default::default()
             })?;
         }
-        // Only ever marks: a backup's non-MAIN row doesn't unmark this PC's MAIN.
         if a.main {
             s.db.update_account(id, &AccountPatch { main: Some(true), ..Default::default() })?;
         }
         if existing.is_some() { report.updated += 1 } else { report.added += 1 }
     }
-    // Favourites this PC doesn't have yet, by name.
-    let have: Vec<String> = s.db.favourites()?.into_iter().map(|f| f.name).collect();
-    for f in payload.favourites.iter().filter(|f| !have.contains(&f.name)) {
-        let ids: Vec<i64> = f.user_ids.iter().filter_map(|u| s.db.account_id_for_user(*u).ok().flatten()).collect();
-        let json = zeroize::Zeroizing::new(serde_json::to_vec(&f.target).map_err(|e| AppError::Internal(e.to_string()))?);
-        let blob = s.vault.encrypt(FAVOURITE_AAD, &json)?;
-        let id = s.db.save_favourite(None, &f.name, &blob, &ids, f.in_tray)?;
-        // As saved, when it passes the checks a save in the UI gets; else the defaults.
-        let o = crate::model::FavouriteOptions {
-            same_server: f.options.same_server,
-            fps_cap: f.options.fps_cap.filter(|&fps| check_fps(fps).is_ok()),
-            // Its groups as they are called here (the backup's own were made above).
-            group_ids: f.groups.iter().filter_map(|n| s.db.group_by_name_or_create(n, None).ok()).collect(),
-            ..Default::default()
-        };
-        s.db.set_favourite_options(id, &o)?;
+    import_favourites(&s, &payload.favourites)?;
+    let (rules, v) = (s.db.game_rules()?, s.db.settings()?);
+    for r in payload.game_rules.iter().filter(|r| !rules.contains_key(&r.universe_id) && crate::performance::check(&r.profile, &v).is_ok()) {
+        s.db.set_game_rule(r.universe_id, &r.name, &crate::performance::per_client(r.profile.clone()))?;
     }
     if settings && payload.settings.is_some() {
+        report.settings = Some(restore_settings(&app, &s, &payload));
+    }
+    throttle::record(&s.db, SecurityEventKind::BackupImported, None, Some(&(report.added + report.updated).to_string()));
+    crate::tray::refresh(&app);
+    accounts_changed(&app);
+    Ok(report)
+}
+
+#[tauri::command(async)]
+pub fn config_export(s: State<'_, App>, path: String) -> Result<ConfigCounts> {
+    unlocked(&s)?;
+    let groups = s.db.groups()?;
+    let user_of = s.db.accounts()?.into_iter().map(|a| (a.id, a.user_id)).collect();
+    let (favourites, left_out) = backup_favourites(&s, &groups, &user_of, true)?;
+    let file = backup::ConfigFile {
+        format: backup::CONFIG_FORMAT.into(),
+        version: 1,
+        exported_at: now_ms(),
+        groups: backup_groups(&groups),
+        favourites,
+        settings: portable_settings(serde_json::to_value(s.db.settings()?).map_err(|e| AppError::Internal(e.to_string()))?),
+    };
+    let counts = ConfigCounts { groups: file.groups.len() as u32, favourites: file.favourites.len() as u32, left_out };
+    backup::write_atomic(Path::new(&path), &serde_json::to_vec_pretty(&file).map_err(|e| AppError::Internal(e.to_string()))?)?;
+    Ok(counts)
+}
+
+fn read_config(path: &str) -> Result<backup::ConfigFile> {
+    let refused = || AppError::Invalid(tr!("This isn't a RoALT settings file."));
+    if std::fs::metadata(path)?.len() > backup::MAX_CONFIG_BYTES {
+        return Err(refused());
+    }
+    let file = backup::parse_config(&std::fs::read(path)?)?;
+    check_shared(&file.groups, &file.favourites, refused)?;
+    Ok(file)
+}
+
+#[tauri::command(async)]
+pub fn config_preview(s: State<'_, App>, path: String) -> Result<ConfigDiff> {
+    let file = read_config(&path)?;
+    let groups = s.db.groups()?;
+    let favourites: Vec<String> = s.db.favourites()?.into_iter().map(|f| f.name).collect();
+    let (skipped, new): (Vec<String>, Vec<String>) = file.favourites.into_iter().map(|f| f.name).partition(|n| favourites.contains(n));
+    let here = serde_json::to_value(s.db.settings()?).map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(ConfigDiff {
+        new_groups: file.groups.into_iter().map(|g| g.name).filter(|n| !groups.iter().any(|h| h.name.to_lowercase() == n.trim().to_lowercase())).collect(),
+        new_favourites: new,
+        skipped_favourites: skipped,
+        settings_changed: changed_keys(&here, &file.settings),
+    })
+}
+
+#[tauri::command]
+pub async fn config_import(app: AppHandle, s: State<'_, App>, path: String, settings: bool) -> Result<ImportReport> {
+    unlocked(&s)?;
+    let file = read_config(&path)?;
+    import_groups(&s, &file.groups)?;
+    let added = import_favourites(&s, &file.favourites)?;
+    let mut report = ImportReport { added, skipped: file.favourites.len() as u32 - added, ..Default::default() };
+    if settings {
+        let payload = BackupPayload {
+            version: 1,
+            exported_at: file.exported_at,
+            accounts: Vec::new(),
+            groups: Vec::new(),
+            favourites: Vec::new(),
+            settings: Some(portable_settings(file.settings)),
+            discord_webhook: None,
+            game_rules: Vec::new(),
+        };
         report.settings = Some(restore_settings(&app, &s, &payload));
     }
     crate::tray::refresh(&app);
@@ -3797,14 +3991,11 @@ pub async fn backup_import(app: AppHandle, s: State<'_, App>, path: String, pass
     Ok(report)
 }
 
-// ---------- settings ----------
-
 #[tauri::command(async)]
 pub fn settings_get(s: State<'_, App>) -> Result<Settings> {
     s.db.settings()
 }
 
-/// The current performance settings as a profile (JSON), for a file or a share code.
 #[tauri::command]
 pub fn performance_profile(s: State<'_, App>, preview_fps: Option<u32>) -> Result<String> {
     Ok(crate::performance::of(&s.db.settings()?, preview_fps, now_ms()))
@@ -3816,8 +4007,6 @@ pub async fn performance_export(s: State<'_, App>, path: String, preview_fps: Op
     crate::vault::backup::write_atomic(Path::new(&path), text.as_bytes())
 }
 
-/// The profile in the file at `path`, checked; nothing is saved (the UI shows it, then saves it
-/// through `settings_set`).
 #[tauri::command]
 pub async fn performance_read(s: State<'_, App>, path: String) -> Result<crate::performance::Profile> {
     let refused = || AppError::Invalid(tr!("This isn't a RoALT performance profile."));
@@ -3828,32 +4017,71 @@ pub async fn performance_read(s: State<'_, App>, path: String) -> Result<crate::
     crate::performance::parse(&text, &s.db.settings()?)
 }
 
-/// As `performance_read`, for a profile's text (a pasted share code, decoded by the UI).
 #[tauri::command]
 pub fn performance_parse(s: State<'_, App>, text: String) -> Result<crate::performance::Profile> {
     crate::performance::parse(&text, &s.db.settings()?)
 }
 
-/// One benchmark at a time: each holds a blocking thread for about 22 s.
+#[tauri::command(async)]
+pub fn game_rules(s: State<'_, App>) -> Result<Vec<GameRule>> {
+    let mut rules: Vec<_> = s.db.game_rules()?.into_values().collect();
+    rules.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(rules)
+}
+
+#[tauri::command]
+pub async fn game_rule_set(s: State<'_, App>, target: LaunchTarget, profile: crate::performance::Profile) -> Result<GameRule> {
+    let universe_id = match target {
+        LaunchTarget::Universe { universe_id } => Some(universe_id),
+        LaunchTarget::Place { place_id, .. }
+        | LaunchTarget::Server { place_id, .. }
+        | LaunchTarget::PrivateLink { place_id, .. }
+        | LaunchTarget::PrivateAccess { place_id, .. } => crate::launcher::universe_of(&s.api, place_id).await?,
+        _ => return Err(AppError::Invalid(tr!("Pick a game, not a player or a share link."))),
+    };
+    let gone = || AppError::Invalid(tr!("This game no longer exists."));
+    let universe_id = universe_id.ok_or_else(gone)?;
+    let name = s.api.games(&[universe_id]).await?.into_iter().find(|g| g.universe_id == universe_id).ok_or_else(gone)?.name;
+    let profile = crate::performance::per_client(profile);
+    crate::performance::check(&profile, &s.db.settings()?)?;
+    s.db.set_game_rule(universe_id, &name, &profile)?;
+    Ok(GameRule { universe_id, name, profile })
+}
+
+#[tauri::command(async)]
+pub fn game_rule_remove(s: State<'_, App>, universe_id: i64) -> Result<()> {
+    s.db.remove_game_rule(universe_id)
+}
+
 static BENCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Rounds after the warm-up, and the time between them: over the metrics' 1.9 s cache.
 const BENCH_ROUNDS: usize = 8;
 const BENCH_GAP: Duration = Duration::from_millis(2500);
 
-/// Watches the clients in a game for about 22 s (nothing is launched or saved) and says what this
-/// PC could turn on for `target` clients like them (default: as many as are in a game).
 #[tauri::command]
-pub async fn performance_benchmark(app: AppHandle, target: Option<u32>) -> Result<crate::performance::Benchmark> {
+pub async fn performance_benchmark(app: AppHandle, target: Option<u32>, preset: Option<String>) -> Result<crate::performance::Benchmark> {
     use std::sync::atomic::Ordering;
     if BENCHING.swap(true, Ordering::SeqCst) {
         return Err(AppError::Invalid(tr!("A measurement is already running.")));
     }
-    let r = blocking(move || benchmark(&app.state::<App>(), target)).await;
+    let r = blocking(move || benchmark(&app.state::<App>(), target, preset)).await;
     BENCHING.store(false, Ordering::SeqCst);
     r?
 }
 
-fn benchmark(s: &App, target: Option<u32>) -> Result<crate::performance::Benchmark> {
+const MEASURED_KEY: &str = "measured_rooms";
+
+fn measured_rooms(s: &App) -> crate::performance::MeasuredRooms {
+    s.db.setting_value(MEASURED_KEY).ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
+}
+
+fn save_measured(s: &App, preset: &str, b: &crate::performance::Bench) -> Result<()> {
+    let mut rooms: crate::performance::MeasuredRooms = s.db.setting_value(MEASURED_KEY)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    rooms.insert(preset.to_owned(), crate::performance::Measured { per_mb: b.per_mb, per_cores: b.per_cores, at: now_ms(), ram_mb: b.ram_mb, cores: b.cores });
+    let raw = serde_json::to_string(&rooms).map_err(|e| AppError::Internal(e.to_string()))?;
+    s.db.set_setting_value(MEASURED_KEY, Some(&raw))
+}
+
+fn benchmark(s: &App, target: Option<u32>, preset: Option<String>) -> Result<crate::performance::Benchmark> {
     use crate::performance::{Bench, Benchmark, Caps, LONG_RUN_MS, Round, measured, suggest};
     let no_game = || AppError::Invalid(tr!("Start a client and let it reach a game first."));
     let in_game = || s.tracker.list().into_iter().filter(|i| i.state == InstanceState::InGame).collect::<Vec<_>>();
@@ -3862,7 +4090,6 @@ fn benchmark(s: &App, target: Option<u32>) -> Result<crate::performance::Benchma
     }
     let full_quality = s.db.full_quality_accounts()?;
     let mut rounds = Vec::new();
-    // Round 0 warms up: the first CPU and GPU readings are None, and the GPU counters open slowly once.
     for i in 0..=BENCH_ROUNDS {
         if i > 0 {
             std::thread::sleep(BENCH_GAP);
@@ -3888,7 +4115,6 @@ fn benchmark(s: &App, target: Option<u32>) -> Result<crate::performance::Benchma
     let last = rounds.last().ok_or_else(no_game)?;
     let list = in_game();
     let cap_of = |id: &str| list.iter().find(|i| i.id == id).and_then(|i| i.applied_limits.cpu_cap);
-    // No refusal only means none was tried, unless some client holds a cap.
     let caps = if !s.limiter.uncapped().is_empty() {
         Caps::Refused
     } else if list.iter().any(|i| i.applied_limits.cpu_cap.is_some()) {
@@ -3905,13 +4131,35 @@ fn benchmark(s: &App, target: Option<u32>) -> Result<crate::performance::Benchma
         long_crashes: crashes.iter().filter(|c| matches!(c.kind, CrashKind::Crash | CrashKind::Hang) && c.uptime_ms >= LONG_RUN_MS).count() as u32,
         ..measured(&rounds, cores())
     };
-    // `suggest` keeps only suggestions that pass `performance::check`.
     let advice = suggest(&bench, &s.db.settings()?, target);
-    Ok(Benchmark { bench, advice })
+    let saved = preset
+        .filter(|p| crate::performance::PRESET_IDS.contains(&p.as_str()) && crate::performance::worth_saving(&bench))
+        .filter(|p| save_measured(s, p, &bench).inspect_err(|e| log::warn!("could not save the measured room of {p}: {e}")).is_ok());
+    Ok(Benchmark { bench, advice, saved })
 }
 
-/// This PC's processor, memory and graphics card, and about how many clients each preset fits, by
-/// specs alone (nothing is launched). Running clients are left out of what the rest of the PC uses.
+const DISMISSED_KEY: &str = "insights_dismissed";
+
+fn dismissed_insights(s: &App) -> Result<Vec<String>> {
+    Ok(s.db.setting_value(DISMISSED_KEY)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
+}
+
+#[tauri::command(async)]
+pub fn performance_insights(s: State<'_, App>) -> Result<Vec<crate::performance::Insight>> {
+    let accounts: Vec<_> = s.db.accounts()?.into_iter().map(|a| (a.id, a.group_ids, a.profile)).collect();
+    Ok(crate::performance::insights(&s.db.crashes()?, &accounts, &s.db.settings()?, now_ms(), &dismissed_insights(&s)?))
+}
+
+#[tauri::command(async)]
+pub fn insight_dismiss(s: State<'_, App>, key: String) -> Result<()> {
+    if key.is_empty() || key.len() > 64 {
+        return Err(AppError::Internal("bad insight key".into()));
+    }
+    let kept = crate::performance::dismiss(dismissed_insights(&s)?, key);
+    let raw = serde_json::to_string(&kept).map_err(|e| AppError::Internal(e.to_string()))?;
+    s.db.set_setting_value(DISMISSED_KEY, Some(&raw))
+}
+
 #[tauri::command]
 pub async fn performance_specs(app: AppHandle) -> Result<crate::performance::Specs> {
     blocking(move || {
@@ -3924,6 +4172,7 @@ pub async fn performance_specs(app: AppHandle) -> Result<crate::performance::Spe
         let other_mb = (system.mem_used_mb - all.iter().map(|m| m.memory_mb).sum::<f64>()).max(0.0);
         let other_cores = system.cpu_pct.map_or(0.0, |c| (c - all.iter().filter_map(|m| m.cpu_pct).sum::<f64>()).max(0.0)) * f64::from(threads) / 100.0;
         let (gpu, vram_mb) = crate::instances::gpu::adapter().map_or((None, 0.0), |(name, mb)| (Some(name), mb));
+        let (rooms, measured) = crate::performance::spec_rooms(system.mem_total_mb, other_mb, threads, other_cores, &measured_rooms(&s));
         Ok(crate::performance::Specs {
             cpu: cpu.trim().to_owned(),
             threads,
@@ -3931,14 +4180,13 @@ pub async fn performance_specs(app: AppHandle) -> Result<crate::performance::Spe
             integrated: gpu.is_some() && crate::performance::integrated(vram_mb),
             gpu,
             vram_mb,
-            rooms: crate::performance::spec_rooms(system.mem_total_mb, other_mb, threads, other_cores),
+            rooms,
+            measured,
         })
     })
     .await?
 }
 
-/// The performance part of a settings change, checked and applied to `v` (no side effects): also
-/// what a performance profile is checked with (`performance::parse`).
 pub(crate) fn apply_performance(v: &mut Settings, patch: &SettingsPatch) -> Result<()> {
     if let Some(f) = patch.fps_cap {
         check_fps(f)?;
@@ -3969,6 +4217,12 @@ pub(crate) fn apply_performance(v: &mut Settings, patch: &SettingsPatch) -> Resu
         }
         v.mem_throttle = t;
     }
+    if let Some(p) = patch.mem_pressure_close_pct {
+        if p != 0 && !(80..=98).contains(&p) {
+            return Err(AppError::Invalid(tr!("The memory limit for closing alts must be off or 80 to 98 %.")));
+        }
+        v.mem_pressure_close_pct = p;
+    }
     if let Some(m) = patch.trim_every_min {
         if m > 24 * 60 {
             return Err(AppError::Invalid(tr!("Trimming can be at most once a day apart.")));
@@ -3977,6 +4231,7 @@ pub(crate) fn apply_performance(v: &mut Settings, patch: &SettingsPatch) -> Resu
     }
     if let Some(a) = patch.auto_spread { v.auto_spread = a }
     if let Some(f) = patch.fair_cap { v.fair_cap = f }
+    if let Some(x) = patch.load_shield { v.load_shield = x }
     if let Some(a) = patch.adaptive {
         check_limits(&a.background)?;
         v.adaptive = a;
@@ -3984,18 +4239,13 @@ pub(crate) fn apply_performance(v: &mut Settings, patch: &SettingsPatch) -> Resu
     Ok(())
 }
 
-/// The corner roundness choices, % of the design's radii.
 const CORNERS: [u8; 5] = [0, 50, 100, 150, 200];
-/// At most this many colours in a look (the UI has about 20 ids).
 const LOOK_MAX: usize = 64;
 
-/// `#rrggbb` (pure).
 fn is_colour(c: &str) -> bool {
     c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A look as it may be stored: few colours, short plain ids, each a `#rrggbb` (lower-cased). The
-/// ids aren't checked against the UI's list: one it doesn't know is ignored there (pure).
 fn checked_look(mut l: crate::model::Look) -> Result<crate::model::Look> {
     let id_ok = |k: &str| (1..=24).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if l.colors.len() > LOOK_MAX || !l.colors.iter().all(|(k, c)| id_ok(k) && is_colour(c)) {
@@ -4012,8 +4262,6 @@ pub fn settings_set(app: AppHandle, s: State<'_, App>, patch: SettingsPatch) -> 
     set_settings(&app, &s, patch)
 }
 
-/// Checks `patch`, saves it and makes it take effect (`settings_set`; also a backup's settings and
-/// the tray's Anti-AFK tick).
 pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Result<Settings> {
     if patch.auto_lock_minutes.is_some() || patch.lock_on_session_lock.is_some() {
         unlocked(s)?;
@@ -4070,6 +4318,8 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     }
     if let Some(r) = patch.auto_rejoin { v.auto_rejoin = r }
     if let Some(r) = patch.auto_restart_on_crash { v.auto_restart_on_crash = r }
+    if let Some(a) = patch.stay_awake { v.stay_awake = a }
+    if let Some(a) = patch.stuck_detect { v.stuck_detect = a }
     if let Some(n) = patch.breaker_max {
         if !(1..=20).contains(&n) {
             return Err(AppError::Invalid(tr!("The restart limit must be between 1 and 20.")));
@@ -4108,6 +4358,8 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     if let Some(p) = patch.protect_main { v.protect_main = p }
     if let Some(m) = patch.mute_on_launch { v.mute_on_launch = m }
     if let Some(l) = patch.window_layout { v.window_layout = l }
+    if let Some(t) = patch.window_titles { v.window_titles = t }
+    if let Some(m) = patch.streamer_mode { v.streamer_mode = m }
     if let Some(m) = patch.layout_monitor {
         if m.len() > 64 {
             return Err(AppError::Internal("monitor name too long".into()));
@@ -4126,10 +4378,14 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
         if d.status_every_min != 0 && !(5..=24 * 60).contains(&d.status_every_min) {
             return Err(AppError::Invalid(tr!("The status summary must be off (0) or every 5 minutes to 24 hours.")));
         }
+        if !crate::activity::valid_clock(&d.report_at) {
+            return Err(AppError::Invalid(tr!("The night report must be off or at a time like 07:00.")));
+        }
         d.ping = crate::discord::parse_ping(&d.ping)?;
         v.discord = d;
     }
     if let Some(a) = patch.auto_update { v.auto_update = a }
+    if let Some(a) = patch.restart_fleet_for_updates { v.restart_fleet_for_updates = a }
     if let Some(a) = patch.ask_browser_links { v.ask_browser_links = a }
     let self_update = patch.self_update.filter(|&u| u != v.self_update);
     if let Some(u) = self_update { v.self_update = u }
@@ -4154,6 +4410,7 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     if let Some(o) = patch.news { v.news = o }
     if let Some(o) = patch.show_sponsor { v.show_sponsor = o }
     if let Some(o) = patch.sign_in_watch { v.sign_in_watch = o }
+    if let Some(o) = patch.refresh_sessions { v.refresh_sessions = o }
     for (hours, to) in [(patch.restart_every_h, &mut v.restart_every_h), (patch.close_after_h, &mut v.close_after_h)] {
         if let Some(h) = hours {
             if h > 7 * 24 {
@@ -4170,18 +4427,14 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
         }
         v.launch_delay_ms = d;
     }
-    // Multi-instance itself goes through multi_instance_set (it has to take or drop the lock).
     let protect = patch.protect_shared_login.filter(|&p| p != v.protect_shared_login);
     if let Some(p) = protect { v.protect_shared_login = p }
     let had = v.panic_hotkey.clone();
-    // Not a key one of RoALT's other things has (`hotkeys`): each key does one thing.
     if let Some(k) = patch.panic_hotkey.as_deref()
         && parse_hotkey(k.trim()).is_ok_and(|p| crate::hotkeys::id_of(&p).is_some())
     {
         return Err(AppError::Invalid(tr!("{key} is set for two things. Give each its own key.", key = k.trim())));
     }
-    // Last: it takes effect at once, so only once everything else is valid; put back if
-    // anything after fails, so Windows and the settings agree.
     if let Some(k) = patch.panic_hotkey {
         set_panic_hotkey(app, &had, k.trim())?;
         v.panic_hotkey = k.trim().to_owned();
@@ -4193,9 +4446,7 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
         r.relay_url = crate::remote::validate_relay_url(&r.relay_url)?;
         v.remote = r;
     }
-    // The other global keys, tried before the save: one Windows won't give is refused, and the ones
-    // there stay.
-    let keys = [(&patch.toggle_hotkey, &mut v.toggle_hotkey), (&patch.tile_hotkey, &mut v.tile_hotkey), (&patch.minimize_hotkey, &mut v.minimize_hotkey)];
+    let keys = [(&patch.toggle_hotkey, &mut v.toggle_hotkey), (&patch.tile_hotkey, &mut v.tile_hotkey), (&patch.minimize_hotkey, &mut v.minimize_hotkey), (&patch.next_client_hotkey, &mut v.next_client_hotkey), (&patch.prev_client_hotkey, &mut v.prev_client_hotkey)];
     let (mut rekey, mut changed) = (false, Vec::new());
     for (new, to) in keys {
         if let Some(k) = new {
@@ -4216,7 +4467,6 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     }
     let rest = s.db.save_settings(&v);
     if rest.is_err() {
-        // As saved before: the keys follow the settings that are still there.
         if rekey {
             crate::hotkeys::sync(app);
         }
@@ -4228,7 +4478,6 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     }
     drop(change);
     rest?;
-    // Once saved: a refused change never drops the shared-login lock.
     match protect {
         Some(false) => s.multi.release_shared(),
         Some(true) if v.multi_instance => protect_running(s, &v),
@@ -4240,12 +4489,10 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
             log::warn!("could not forget the layout spots: {e}");
         }
     }
-    // Once saved: a refused change never loosens the lock Browse is under.
     crate::browse::set_lock(v.lock_purchases);
     if patch.language.is_some() {
         crate::i18n::set(&v.language);
     }
-    // Its language, and its Anti-AFK tick (nothing is rebuilt when neither changed).
     crate::tray::refresh(app);
     if let Some(u) = self_update {
         crate::self_update::switched(app, u);
@@ -4255,8 +4502,6 @@ pub(crate) fn set_settings(app: &AppHandle, s: &App, patch: SettingsPatch) -> Re
     }
     Ok(v)
 }
-
-// ---------- remote dashboard ----------
 
 #[tauri::command(async)]
 pub fn remote_status(app: AppHandle) -> Result<RemoteStatus> {
@@ -4279,6 +4524,11 @@ pub fn remote_pair_approve(app: AppHandle, viewer_id: String, approve: bool, rol
 }
 
 #[tauri::command(async)]
+pub fn security_events(s: State<'_, App>) -> Result<Vec<SecurityEvent>> {
+    s.db.security_events()
+}
+
+#[tauri::command(async)]
 pub fn remote_device_revoke(app: AppHandle, device_id: String) -> Result<()> {
     crate::remote::device_revoke(&app, &device_id)
 }
@@ -4293,9 +4543,11 @@ pub fn remote_set_paused(app: AppHandle, paused: bool) -> Result<()> {
     crate::remote::set_paused(&app, paused)
 }
 
-// ---------- network ----------
+#[tauri::command(async)]
+pub fn remote_push_test(app: AppHandle, device_id: String) -> Result<()> {
+    crate::remote::webpush::test(&app, &device_id)
+}
 
-/// Whether a Public network is connected (`network`); app://network sends changes.
 #[tauri::command]
 pub fn network_status(s: State<'_, App>) -> NetworkStatus {
     s.network.get()
@@ -4303,6 +4555,37 @@ pub fn network_status(s: State<'_, App>) -> NetworkStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn private_server_targets_are_not_shareable() {
+        use crate::model::LaunchTarget as T;
+        let yes = [T::Place { place_id: 1, launch_data: None }, T::Server { place_id: 1, job_id: "j".into() }, T::Universe { universe_id: 1 }, T::FollowUser { user_id: 1 }];
+        let no = [
+            T::PrivateLink { place_id: 1, link_code: "c".into() },
+            T::PrivateAccess { place_id: 1, access_code: "c".into() },
+            T::ShareLink { code: "c".into(), link_type: "Server".into() },
+            T::ShareLinkV2 { code: "c".into() },
+        ];
+        assert!(yes.iter().all(crate::commands::shareable));
+        assert!(!no.iter().any(crate::commands::shareable));
+    }
+
+    #[test]
+    fn portable_settings_drop_this_pcs_own() {
+        let v = crate::commands::portable_settings(serde_json::json!({ "remote": {}, "layoutMonitor": "x", "onboarded": true, "autoBackup": {}, "fpsCap": 20 }));
+        assert_eq!(v, serde_json::json!({ "fpsCap": 20 }));
+        let all = serde_json::to_string(&crate::commands::portable_settings(serde_json::to_value(crate::model::Settings::default()).unwrap())).unwrap().to_lowercase();
+        for secret in ["remote", "relay", "webhook", "cookie", "password"] {
+            assert!(!all.contains(secret), "{secret} would travel in a config file");
+        }
+    }
+
+    #[test]
+    fn changed_keys_are_the_differing_portable_ones() {
+        let here = serde_json::json!({ "fpsCap": 60, "language": "en", "lowGraphics": false, "onboarded": true, "remote": { "enabled": false } });
+        let file = serde_json::json!({ "fpsCap": 20, "language": "en", "lowGraphics": false, "onboarded": false, "remote": { "enabled": true }, "unknown": 1 });
+        assert_eq!(crate::commands::changed_keys(&here, &file), ["fpsCap"]);
+    }
+
     #[test]
     fn tail_keeps_the_last_lines() {
         let path = std::env::temp_dir().join(format!("roalt-tail-{}.log", uuid::Uuid::new_v4()));
@@ -4314,6 +4597,28 @@ mod tests {
     }
 
     #[test]
+    fn game_search_takes_2_to_50_characters() {
+        assert_eq!(super::search_query("  blox fruits ").unwrap(), "blox fruits");
+        assert!(super::search_query("ab").is_ok());
+        assert!(super::search_query(&"é".repeat(50)).is_ok());
+        for bad in ["", "a", "  a  "] {
+            assert!(super::search_query(bad).is_err(), "{bad:?}");
+        }
+        assert!(super::search_query(&"a".repeat(51)).is_err());
+    }
+
+    #[test]
+    fn memory_pressure_close_is_off_or_80_to_98() {
+        let set = |p| super::apply_performance(&mut crate::model::Settings::default(), &crate::model::SettingsPatch { mem_pressure_close_pct: Some(p), ..Default::default() });
+        for ok in [0, 80, 98] {
+            assert!(set(ok).is_ok(), "{ok}");
+        }
+        for bad in [1, 79, 99, 100] {
+            assert!(set(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn recovery_file_holds_only_a_code() {
         assert!(super::recovery_file_text("abc def 234").unwrap().contains("ABC-DEF-234"));
         for other in ["", "ABC-DEF-23", "ABC-DEF-230", "cookie=_|WARNING:-DO-NOT-SHARE", "ABC-DEF-234\nand more"] {
@@ -4321,7 +4626,7 @@ mod tests {
         }
     }
 
-    use super::{GameDetails, GameInfo, find_cookies, game_info_of, is_image, normalize_cookie, ram_accounts, shutdown_secs};
+    use super::{GameDetails, GameInfo, find_cookies, game_info_of, is_image, normalize_cookie, ram_accounts, shutdown_secs, close_at_secs, pending_close_at, CLOSE_AT_KEY, now_ms};
 
     #[test]
     fn servers_estimate_rounds_up_and_needs_a_size() {
@@ -4334,7 +4639,6 @@ mod tests {
         assert_eq!(servers_estimate(-3, 12), Some(0));
     }
 
-    /// What Rolimons says about an item it values at `value`.
     fn roli(value: Option<i64>) -> crate::model::RolimonsItem {
         crate::model::RolimonsItem {
             name: String::new(),
@@ -4360,7 +4664,6 @@ mod tests {
         assert_eq!((v.count, v.rap, v.value, v.fetched_at, v.partial), (4, 1_250, None, 5, false), "RAP of every copy; no value without Rolimons");
         assert_eq!(v.top.iter().map(|i| i.asset_id).collect::<Vec<_>>(), [2, 1, 3], "by worth each");
 
-        // Item 1 valued above its RAP, item 2 not valued (its RAP counts), item 3 unknown to Rolimons.
         let list = std::collections::HashMap::from([(1, roli(Some(900))), (2, roli(None))]);
         let v = value_of(&held, Some(&list));
         assert_eq!(v.value, Some(2 * 900 + 1_000 + 50));
@@ -4418,8 +4721,6 @@ nothing here
         assert!(find_cookies("no cookies").is_empty());
     }
 
-    /// A backup carries `Settings` and restores them as a `SettingsPatch` (`restore_settings`):
-    /// every setting must read back as its patch field, or the whole restore is refused.
     #[test]
     fn stored_settings_read_as_a_patch() {
         let json = serde_json::to_value(crate::model::Settings::default()).unwrap();
@@ -4447,13 +4748,38 @@ nothing here
     fn shutdown_delays() {
         let now = 1_000_000_000_000;
         assert_eq!(shutdown_secs(None, Some(3600), now).unwrap(), 3600);
-        // `in_secs` wins; a time is rounded up to the next second.
         assert_eq!(shutdown_secs(Some(now + 5_000_000), Some(60), now).unwrap(), 60);
         assert_eq!(shutdown_secs(Some(now + 90_001), None, now).unwrap(), 91);
         for bad in [(None, None), (None, Some(59)), (Some(now - 1000), None), (Some(now + 59_000), None), (None, Some(7 * 24 * 3600 + 1))] {
             assert!(shutdown_secs(bad.0, bad.1, now).is_err(), "{bad:?}");
         }
         assert_eq!(shutdown_secs(None, Some(7 * 24 * 3600), now).unwrap(), 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn close_at_takes_one_minute_to_seven_days() {
+        let now = 1_000_000_000_000;
+        assert!(close_at_secs(None, Some(59), now).is_err());
+        assert_eq!(close_at_secs(None, Some(60), now).unwrap(), 60);
+        assert!(close_at_secs(None, None, now).is_err());
+    }
+
+    #[test]
+    fn a_past_close_at_is_not_pending() {
+        let db = crate::storage::Db::open_in_memory().unwrap();
+        assert_eq!(pending_close_at(&db), None);
+        db.set_setting_value(CLOSE_AT_KEY, Some(&(now_ms() - 1000).to_string())).unwrap();
+        assert_eq!(pending_close_at(&db), None);
+        let ahead = now_ms() + 60_000;
+        db.set_setting_value(CLOSE_AT_KEY, Some(&ahead.to_string())).unwrap();
+        assert_eq!(pending_close_at(&db), Some(ahead));
+    }
+
+    #[test]
+    fn a_favourite_profile_settings_would_refuse_is_refused() {
+        let v = crate::model::Settings::default();
+        assert!(crate::performance::check(&crate::performance::Profile { fps_cap: Some(1), ..Default::default() }, &v).is_err());
+        assert!(crate::performance::check(&crate::performance::Profile { fps_cap: Some(30), ..Default::default() }, &v).is_ok());
     }
 
     #[test]
@@ -4491,7 +4817,6 @@ nothing here
             private_servers: true,
         };
         assert_eq!(info, want);
-        // What the cache stores reads back the same.
         assert_eq!(serde_json::from_str::<GameInfo>(&serde_json::to_string(&info).unwrap()).unwrap(), want);
     }
 
@@ -4510,5 +4835,28 @@ nothing here
         assert_eq!(super::csv_line(&["a", "b c", ""]), "a,b c,\r\n");
         assert_eq!(super::csv_line(&["say \"hi\", you", "two\nlines"]), "\"say \"\"hi\"\", you\",\"two\nlines\"\r\n");
         assert_eq!(super::csv_line(&["=1+1", "-5", "@x", "+1", "a=b"]), "'=1+1,'-5,'@x,'+1,a=b\r\n");
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use crate::error::AppError;
+
+    #[test]
+    fn swap_blocked_waits_for_browse_and_refuses_a_live_client() {
+        assert!(super::swap_blocked(false, false).is_ok());
+        assert!(matches!(super::swap_blocked(true, false), Err(AppError::Wait(_))));
+        assert!(matches!(super::swap_blocked(true, true), Err(AppError::Wait(_))));
+        assert!(matches!(super::swap_blocked(false, true), Err(AppError::Invalid(_))));
+    }
+
+    #[test]
+    fn resign_target_refuses_another_user() {
+        let u = super::AuthenticatedUser { id: 7, name: "other".into(), display_name: "Other".into() };
+        assert!(super::resign_target(7, "bob", &u).is_ok());
+        match super::resign_target(8, "bob", &u) {
+            Err(AppError::Invalid(m)) => assert!(m.contains("other") && m.contains("bob"), "{m}"),
+            r => panic!("{r:?}"),
+        }
     }
 }

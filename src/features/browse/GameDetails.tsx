@@ -1,6 +1,3 @@
-// A game's details from Roblox's own numbers: playing, visits, favourites, likes, its passes with
-// their prices and its badges with how rare they are. Opened from Browse (Popular, Playtime, its
-// toolbar on a game page) and the Servers view.
 import { useId, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type GameBadge, type GamePass, type GameStats } from "../../api";
@@ -13,10 +10,8 @@ import { num, StatGrid, type Stat } from "../../ui/StatGrid";
 import { Tabs } from "../../ui/Tabs";
 import { GameIcon, Problem } from "./Native";
 
-/** `open(placeId)` shows that game's details; render `dialog` once where it's used. */
 export function useGameDetails() {
   const [open, setOpen] = useState(false);
-  // Stays while the drawer slides out.
   const [place, setPlace] = useState<number | null>(null);
   const titleId = useId();
   const close = () => setOpen(false);
@@ -35,10 +30,8 @@ export function useGameDetails() {
 }
 
 function Details({ placeId, titleId, onClose }: { placeId: number; titleId: string; onClose: () => void }) {
-  // As the Servers view asks it: a game without its icon is asked for again.
   const game = useQuery({ queryKey: qk.game(placeId), queryFn: () => api.gameInfo(placeId), staleTime: (q) => (q.state.data?.iconUrl ? Infinity : 0) });
   const g = game.data;
-  // The backend keeps a full answer for a while: asking on each opening is cheap.
   const stats = useQuery({ queryKey: qk.gameStats(g?.universeId ?? 0), queryFn: () => api.gameStats(g!.universeId), enabled: !!g, staleTime: 0 });
   const s = stats.data;
   const genre = s?.genre && (s.subgenre ? `${s.genre} · ${s.subgenre}` : s.genre);
@@ -56,7 +49,6 @@ function Details({ placeId, titleId, onClose }: { placeId: number; titleId: stri
         <IconButton icon="x" label={t("common.close")} onClick={onClose} />
       </div>
       <div className="drawer-main scroll gap-5 pb-5">
-        {/* A refresh of the game that failed keeps what was there. */}
         {game.error && !g ? (
           <Problem error={game.error} onRetry={() => game.refetch()} />
         ) : stats.error && !s ? (
@@ -74,16 +66,13 @@ function Details({ placeId, titleId, onClose }: { placeId: number; titleId: stri
   );
 }
 
-/** An ISO date as a short day ("Jan 16, 2019"); null when there's none. */
 function day(iso: string | null): Stat[1] {
   const d = iso ? new Date(iso) : null;
   return d && !Number.isNaN(d.getTime()) ? fmtDate(d, { dateStyle: "medium" }) : null;
 }
 
-/** Roblox's avatar setting, as players know it. */
 const avatar = (v: string) => (v === "MorphToR6" ? "R6" : v === "MorphToR15" ? "R15" : v === "PlayerChoice" ? t("game.avatarChoice") : v);
 
-/** "Mild · 9+": Roblox's rating in its own words (English only), and the age it's for. */
 function age(s: GameStats): Stat[1] {
   const r = s.ageRating;
   if (!r) return null;
@@ -161,7 +150,6 @@ export function Listed<T extends { id: number; name: string; iconUrl: string | n
 }
 
 function Passes({ list, more }: { list: GamePass[] | null; more: boolean }) {
-  // For sale first, cheapest first; then the ones off sale.
   const sorted = list && [...list].sort((a, b) => (a.price ?? Infinity) - (b.price ?? Infinity));
   return (
     <Listed

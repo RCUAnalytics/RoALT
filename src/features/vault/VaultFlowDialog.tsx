@@ -11,18 +11,9 @@ import { RecoveryCodeStep } from "./RecoveryCodeDialog";
 import { publishRecoveryCode, recoveryCodeSaved, useRecoveryCodeClaim } from "./recoveryCode";
 import { useOpenCount } from "./useOpenCount";
 
-/** "setMaster": from Windows protection to a master password. "recovery": create or replace the code. */
 export type VaultFlow = "setMaster" | "recovery";
 type Step = "password" | "offer" | "code";
 
-/**
- * A vault flow in one dialog whose body morphs from step to step.
- * - setMaster: a new password and its confirmation, then "Create a recovery code?" (made with the
- *   password just set, no retype), then the code.
- * - recovery: the current password, then the new code (replacing the old one, if any).
- * Keep it mounted and drive `flow`; each opening starts over. A new code is published at once, so a
- * lock mid-flow (which unmounts this) can't lose it: RecoveryCodeHost shows it after the unlock.
- */
 export function VaultFlowDialog({ flow, onClose }: { flow: VaultFlow | null; onClose: () => void }) {
   const opened = useOpenCount(!!flow);
   return <Flow key={opened} flow={flow} onClose={onClose} />;
@@ -30,14 +21,12 @@ export function VaultFlowDialog({ flow, onClose }: { flow: VaultFlow | null; onC
 
 function Flow({ flow, onClose }: { flow: VaultFlow | null; onClose: () => void }) {
   const qc = useQueryClient();
-  // As it was when the flow opened: making the code changes it.
   const [replacing] = useState(() => !!qc.getQueryData<VaultStatus>(qk.vault)?.hasRecovery);
   const [step, setStep] = useState<Step>("password");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [refused, setRefused] = useState(0);
-  // The password just set, held for the offer step only.
   const held = useRef("");
   useRecoveryCodeClaim(!!flow);
   useEffect(() => () => void (held.current = ""), []);
@@ -51,7 +40,6 @@ function Flow({ flow, onClose }: { flow: VaultFlow | null; onClose: () => void }
     if (step === "code" && !saved) return setRefused((n) => n + 1);
     held.current = "";
     if (step === "code") recoveryCodeSaved();
-    // Closed, it keeps no code (one can reset the password); the Dialog's own copy covers the fade.
     setCode("");
     onClose();
   };

@@ -10,17 +10,11 @@ import { mb } from "../monitor/format";
 
 const CAPS = [0, 50, 25, 10, 5];
 
-/** `beside`: the left edge of the key that opened it, `x` its right edge. The menu opens on the
- * side the card's text starts from (left of the key, or right of it right to left), not over it,
- * where a second click would land on an item. */
 export type MenuAt = { inst: Instance; hidden: boolean; x: number; y: number; from: HTMLElement; beside?: number };
 
-/** Keyed by pid too: a close that reached only a bootstrapper ends with the client adopted under a
- * new pid, which can then be closed again. */
+// Roblox's bootstrapper can leave a closing client under a new pid.
 export const closeKey = (i: Instance) => `${i.id}:${i.pid}`;
 
-/** A card's menu: a popover, so Esc and a click outside close it; arrows move. Placed by hand, right
- * after it shows, so it only fades and slides in (a scale would throw off that measure). */
 export function ClientMenu({ at, account, onClose, afkOn, closing, onLimits, onCloseClient }: {
   at: MenuAt | null;
   account: AccountSummary | undefined;
@@ -32,18 +26,14 @@ export function ClientMenu({ at, account, onClose, afkOn, closing, onLimits, onC
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const settings = useSettings().data;
-  // While another launch starts, Play again says what that one is doing.
   const step = useLaunchStep();
-  // The checks stay open while they change: they read the client as it is now.
   const i = useInstances().data?.find((x) => x.id === at?.inst.id && x.state !== "exited");
 
-  // Its client ended while the menu was open: nothing left to act on.
   const gone = !!at && !i;
   useEffect(() => {
     if (gone && ref.current?.matches(":popover-open")) ref.current.hidePopover();
   }, [gone]);
 
-  // Its server, once the log named it: what a RoALT link can share.
   const server = i?.placeId && i.jobId ? ({ kind: "server", placeId: i.placeId, jobId: i.jobId } as const) : null;
   const tiny = { w: settings?.microWidth ?? 320, h: settings?.microHeight ?? 240 };
   const show = (what: WindowShow) => i && api.instanceShow(i.id, what).catch(toastError);

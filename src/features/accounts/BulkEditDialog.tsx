@@ -11,15 +11,11 @@ import { RANGES } from "../../ui/ranges";
 import { friendly, toast } from "../../ui/Toast";
 import { useOpenCount } from "../vault/useOpenCount";
 
-/** "": leave each account as it is. */
 type Tri = "" | "on" | "off";
 type Own = "" | "default" | "set";
 
-/** The overrides of several accounts at once: each field starts at "Leave as is", so only what was
- * picked is changed. One account after another; the first refusal stops it and says which. */
 export function BulkEditDialog({ accounts, groups, onClose }: { accounts: AccountSummary[] | null; groups: Group[]; onClose: () => void }) {
   const opened = useOpenCount(!!accounts);
-  // While it applies it stays open: a refusal part-way has to be seen.
   const [busy, setBusy] = useState(false);
   return (
     <Dialog open={!!accounts} onClose={() => !busy && onClose()} title={t("accounts.bulk.title")} width={460}>
@@ -45,7 +41,6 @@ function Form({ accounts, groups, busy, setBusy, onClose }: { accounts: AccountS
     ...(fullQuality && { fullQuality: fullQuality === "on" }),
     ...(bringBack && { allowDisconnect: bringBack === "off" }),
     ...(mute && { discordMuted: mute === "on" }),
-    // 0 and "" are the backend's "back to the default".
     ...(fps && { fpsCap: fps === "set" ? fpsCap : 0 }),
     ...(args && { launchArgs: args === "set" ? launchArgs : "" }),
     ...(gid !== null && a.groupIds.includes(gid) && { groupIds: a.groupIds.filter((g) => g !== gid) }),

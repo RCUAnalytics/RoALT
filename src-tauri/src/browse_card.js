@@ -1,10 +1,5 @@
-// Browse's profile card: RoALT's numbers on a player's roblox.com profile. Runs in Browse's page
-// (top frame only) before Roblox's own scripts. RoALT hands it the data (`browse_card`); the page
-// can't reach RoALT. Text only (textContent, never HTML), in a closed shadow root: Roblox's styles
-// don't reach it and its scripts can't read it. Shown only on the profile it belongs to.
 (() => {
   if (window.top !== window || location.hostname !== "www.roblox.com") return;
-  // Taken before Roblox's scripts run: a page that swaps it can't open the card.
   const attach = Element.prototype.attachShadow;
   const CSS = `
 :host { all: initial; position: fixed; left: 16px; bottom: 16px; z-index: 2147483000; }
@@ -74,14 +69,12 @@ li span:last-child { font-variant-numeric: tabular-nums; }`;
     const style = el("style", CSS);
     root.replaceChildren(style, box);
   }
-  // Not replaceable by the page: what RoALT sends goes to this card only.
   Object.defineProperty(window, "__roaltCard", {
     value: (c) => {
       card = c;
       render();
     },
   });
-  // Roblox moves between pages in place: the card leaves with its profile.
   let last = location.href;
   setInterval(() => {
     if (location.href !== last) {

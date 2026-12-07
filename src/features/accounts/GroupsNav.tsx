@@ -1,14 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { api, type AccountSummary, type Group } from "../../api";
-import { groupColor, qk, useSaveGroup } from "../../data";
-import { fmtNum, t, tx } from "../../i18n";
+import { groupColor, qk, removeLater, useSaveGroup } from "../../data";
+import { fmtNum, t } from "../../i18n";
 import { Chip } from "../../ui/Bits";
 import { Button, IconButton } from "../../ui/Button";
-import { ConfirmDialog } from "../../ui/Dialog";
 import { Num } from "../../ui/motion";
 import { Popover } from "../../ui/Popover";
-import { toast } from "../../ui/Toast";
 import { GroupDefaultsDialog } from "./GroupDefaultsDialog";
 import { SWATCHES } from "./shared";
 
@@ -16,8 +14,6 @@ const EDITOR = "acc-group-editor";
 const anchorOf = (id: number | "new") => `--acc-group-${id}`;
 const editor = () => document.getElementById(EDITOR);
 
-/** Group keys over the accounts list: a click filters, the pencil or a right-click edits, "New group"
- * creates. The editor opens from the chip it edits, over the list (nothing below moves). */
 export function GroupChips({ groups, accounts, active, onPick }: {
   groups: Group[];
   accounts: AccountSummary[];
@@ -26,13 +22,9 @@ export function GroupChips({ groups, accounts, active, onPick }: {
 }) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState<number | "new" | null>(null);
-  const [deleting, setDeleting] = useState<Group | null>(null);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  // The group whose defaults are being set (kept while its dialog closes).
   const [defaultsOf, setDefaultsOf] = useState<Group | null>(null);
   const [defaultsOpen, setDefaultsOpen] = useState(false);
   const chips = useRef<HTMLDivElement>(null);
-  const deleted = useRef(false);
   const counts = useMemo(() => {
     const m = new Map<number, number>();
     for (const a of accounts) for (const g of a.groupIds) m.set(g, (m.get(g) ?? 0) + 1);
@@ -40,38 +32,28 @@ export function GroupChips({ groups, accounts, active, onPick }: {
   }, [accounts]);
   const group = typeof editing === "number" ? groups.find((g) => g.id === editing) : undefined;
 
-  // The delete confirm, a modal, hides the editor (and it stays mounted, edits and all): it comes
-  // back once the confirm has closed, or the focus goes to All when the group is gone.
   useEffect(() => {
     const el = editor();
-    if (deleteOpen) return;
-    if (deleted.current) {
-      deleted.current = false;
-      chips.current?.querySelector<HTMLElement>(".chip")?.focus();
-    } else if (editing !== null && el) {
-      if (!el.matches(":popover-open")) el.showPopover();
-      el.querySelector("input")?.focus();
-    }
-  }, [editing, deleteOpen]);
+    if (editing === null || !el) return;
+    if (!el.matches(":popover-open")) el.showPopover();
+    el.querySelector("input")?.focus();
+  }, [editing]);
 
-  const remove = useMutation({
-    mutationFn: (g: Group) => api.groupRemove(g.id),
-    onSuccess: (_, g) => {
-      qc.setQueryData<Group[]>(qk.groups, (list) => list?.filter((x) => x.id !== g.id));
-      qc.invalidateQueries({ queryKey: qk.accounts });
-      // It left the favourites that named it.
-      qc.invalidateQueries({ queryKey: qk.favourites });
-      if (active === g.id) onPick(null);
-      deleted.current = true;
-      setEditing(null);
-      setDeleteOpen(false);
-      toast(t("accounts.groups.deleted", { name: g.name }));
-    },
-  });
+  const remove = (g: Group) => {
+    editor()?.hidePopover();
+    if (active === g.id) onPick(null);
+    chips.current?.querySelector<HTMLElement>(".chip")?.focus();
+    removeLater("groups", [g.id], t("accounts.groups.deleted", { name: g.name }), () =>
+      api.groupRemove(g.id).then(() => {
+        qc.setQueryData<Group[]>(qk.groups, (list) => list?.filter((x) => x.id !== g.id));
+        void qc.invalidateQueries({ queryKey: qk.accounts });
+        void qc.invalidateQueries({ queryKey: qk.favourites });
+      }),
+    );
+  };
 
   return (
     <>
-      {/* Capped, so many groups can't push the list off the window. */}
       <div ref={chips} className="scroll flex-[1_1_320px] min-w-0 flex flex-wrap items-center gap-2 max-h-[124px] p-1 -m-1">
         <Chip pressed={active === null} onClick={() => onPick(null)}>{t("accounts.filter.all")}</Chip>
         {groups.map((g) => (
@@ -115,7 +97,7 @@ export function GroupChips({ groups, accounts, active, onPick }: {
         role="dialog"
         label={group ? t("accounts.groups.edit", { name: group.name }) : t("accounts.groups.new")}
         className="acc-editor"
-        onToggle={(open) => !open && !deleteOpen && setEditing(null)}
+        onToggle={(open) => !open && setEditing(null)}
       >
         {editing !== null && (
           <GroupEditor
@@ -131,26 +113,11 @@ export function GroupChips({ groups, accounts, active, onPick }: {
                 editor()?.hidePopover();
               })
             }
-            onDelete={
-              group &&
-              (() => {
-                setDeleting(group);
-                setDeleteOpen(true);
-              })
-            }
+            onDelete={group && (() => remove(group))}
           />
         )}
       </Popover>
 
-      <ConfirmDialog
-        open={deleteOpen}
-        onClose={() => setDeleteOpen(false)}
-        onConfirm={() => deleting && remove.mutate(deleting)}
-        busy={remove.isPending}
-        title={t("accounts.groups.deleteTitle")}
-        text={tx("accounts.groups.deleteText", { name: <span className="text-fg font-medium">{deleting?.name}</span> })}
-        confirmLabel={t("accounts.groups.delete")}
-      />
       <GroupDefaultsDialog group={defaultsOpen ? (groups.find((g) => g.id === defaultsOf?.id) ?? null) : null} onClose={() => setDefaultsOpen(false)} />
     </>
   );
@@ -160,7 +127,6 @@ function GroupEditor({ group, groups, onDone, onDefaults, onDelete }: {
   group?: Group;
   groups: Group[];
   onDone: () => void;
-  /** Opens the group's defaults (an existing group only). */
   onDefaults?: () => void;
   onDelete?: () => void;
 }) {

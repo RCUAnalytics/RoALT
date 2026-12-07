@@ -2,11 +2,4 @@
 import type { ModItem } from "./ModItem";
 import type { ModsLast } from "./ModsLast";
 
-/**
- * The Mods view's state.
- */
-export type ModsList = { mods: Array<ModItem>, 
-/**
- * The last launch with mods on (since RoALT started).
- */
-last: ModsLast | null, };
+export type ModsList = { mods: Array<ModItem>, last: ModsLast | null, };

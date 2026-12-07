@@ -1,4 +1,3 @@
-// Wire types come straight from the Rust bindings (ts-rs) so the dashboard can't drift from what the PC sends.
 export type { AccountStatus } from "../../../src/bindings/AccountStatus";
 export type { BulkItem } from "../../../src/bindings/BulkItem";
 export type { BulkStage } from "../../../src/bindings/BulkStage";

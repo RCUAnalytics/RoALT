@@ -12,19 +12,14 @@ import "./launch.css";
 
 const FIELD = "servers-game-drawer";
 
-/** Play's server browser, in a sheet from the end side. The server picked becomes the target; a
- * private one masked, so its access code never shows in the field. `asker`: the account that asks
- * Roblox; `count`: how many accounts would join (for the room warnings). */
 export function ServerDrawer({ open, onClose, accounts, asker, count, seed, onUse, onServers }: {
   open: boolean;
   onClose: () => void;
   accounts: AccountSummary[];
   asker: AccountSummary | null;
   count: number;
-  /** Play's game: the drawer opens on it, else on the game it showed last. */
   seed: number | null;
   onUse: (d: Draft) => void;
-  /** The whole Servers view instead. */
   onServers: () => void;
 }) {
   const titleId = useId();
@@ -32,8 +27,6 @@ export function ServerDrawer({ open, onClose, accounts, asker, count, seed, onUs
   const [place, setPlace] = useState(seed);
   const [choice, setChoice] = useState<ServerChoice | null>(null);
   const [nudge, setNudge] = useState(0);
-  // Each opening starts afresh: no pick, and a new browser (reopened while the last one is still
-  // sliding out, it would keep showing a pick the footer no longer has).
   const [opening, setOpening] = useState(0);
   const [was, setWas] = useState(open);
   if (open !== was) {

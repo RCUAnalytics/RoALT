@@ -9,38 +9,30 @@ import { getLang, t } from "../../i18n";
 import { useOpenCount } from "./useOpenCount";
 import "./vault.css";
 
-export const MIN_PASSWORD = 8;
+const MIN_PASSWORD = 8;
 
 type FormProps = {
   text: ReactNode;
   submitLabel: string;
   onSubmit: (v: { current: string; next: string }) => Promise<unknown>;
-  /** After a successful submit. */
   onDone: () => void;
   onCancel: () => void;
-  /** While a submit runs (an owner can refuse to close meanwhile). */
   onBusy?: (busy: boolean) => void;
   current?: boolean;
   next?: boolean;
   currentLabel?: string;
   nextLabel?: string;
   cancelLabel?: string;
-  /** Minimum length for `next` (defaults to `MIN_PASSWORD`). */
   minLength?: number;
-  /** What a wrong password says, when it isn't the vault's (a backup's own password, say). */
   wrongText?: string;
 };
 
-/** Where a problem shows: under its field, or under the whole form. */
 type Slot = "current" | "next" | "confirm" | "form";
 
-/** A new password and its confirmation (this form's and the recovery card's), with the form's one
- * show/hide key. The form keeps its own problems: `fields` takes its edit and errorAt. */
 export function useNewPassword(minLength = MIN_PASSWORD) {
   const [nw, setNw] = useState("");
   const [confirm, setConfirm] = useState("");
   const [peek, setPeek] = useState(false);
-  // The confirmation is checked once it has been left, then as either field changes.
   const [left, setLeft] = useState(false);
   const mismatch = left && !!confirm && confirm !== nw;
   const togglePeek = () => setPeek(!peek);
@@ -49,7 +41,6 @@ export function useNewPassword(minLength = MIN_PASSWORD) {
     peek,
     togglePeek,
     clear: () => (setNw(""), setConfirm("")),
-    /** Too short, or not the same twice: where to say so, and what. */
     check: (): ["next" | "confirm", string] | null => {
       if (nw.length < minLength) return ["next", t("vault.tooShort", { count: minLength })];
       if (nw === confirm) return null;
@@ -91,13 +82,6 @@ export function useNewPassword(minLength = MIN_PASSWORD) {
   };
 }
 
-/**
- * The password step on its own (for a dialog with several steps): the current password, a new one
- * (with confirmation), both, or neither (a question with an async answer). onSubmit rejecting with
- * kind "cancelled" keeps it quietly; any other rejection shows inline, at the field it is about, and a
- * wrong password clears the field. One key shows or hides every field. Its passwords live in its own
- * state: they go once used, and when it unmounts.
- */
 export function PasswordForm({
   text, submitLabel, onSubmit, onDone, onCancel, onBusy, wrongText, minLength,
   current = false, next = false, currentLabel = t("settings.masterPassword"), nextLabel = t("vault.newPassword"), cancelLabel = t("common.cancel"),
@@ -116,12 +100,10 @@ export function PasswordForm({
   const fail = (at: Slot, msg: string) => {
     setProblem({ at, text: msg });
     setShakes((n) => n + 1);
-    // To the field to fix; a problem of the whole form leaves focus where it is.
     requestAnimationFrame(() => form.current?.querySelector<HTMLElement>("input[aria-invalid=true]")?.focus());
   };
   const edit = (at: Slot, set: (v: string) => void) => (v: string) => {
     set(v);
-    // A mismatch is about both passwords: either edit hands it to the live check.
     if (problem?.at === at || (at === "next" && problem?.at === "confirm")) setProblem(null);
   };
   const errorAt = (at: Slot) => (problem?.at === at ? problem.text : undefined);
@@ -136,7 +118,6 @@ export function PasswordForm({
     setProblem(null);
     try {
       await onSubmit({ current: cur, next: pw.nw });
-      // Used: the typed passwords go now, not once the step or the dialog has finished leaving.
       setCur("");
       pw.clear();
       onDone();
@@ -169,7 +150,7 @@ export function PasswordForm({
       {problem?.at === "form" && <p role="alert" className="alert">{problem.text}</p>}
       <div className="flex justify-end gap-2 pt-1">
         <Button onClick={onCancel} disabled={busy}>{cancelLabel}</Button>
-        {/* Not disabled while busy: the click that started it keeps focus (submit ignores a second one). */}
+        {/* Not disabled while busy: that would drop the keyboard focus. */}
         <Button type="submit" variant="primary" busy={busy} data-autofocus={(!current && !next) || undefined}>
           <Swap k={busy ? "busy" : "idle"}>{busy ? t("vault.working") : submitLabel}</Swap>
         </Button>
@@ -178,12 +159,9 @@ export function PasswordForm({
   );
 }
 
-/** PasswordForm in its own dialog, its height following the inline errors. Passwords and the
- * show/hide key reset with every opening, and are dropped when the dialog closes. */
 export function PasswordDialog({ open, onClose, title, ...form }: Omit<FormProps, "onDone" | "onCancel" | "onBusy"> & { open: boolean; onClose: () => void; title: string }) {
   const [busy, setBusy] = useState(false);
   const opened = useOpenCount(open);
-  // Closing mid-request would not cancel it, so wait for it.
   const close = () => {
     if (!busy) onClose();
   };
@@ -198,7 +176,6 @@ export function PasswordDialog({ open, onClose, title, ...form }: Omit<FormProps
   );
 }
 
-/** A password input with its label, hint and error (the unlock card's fields too). */
 export function PasswordField({ label, value, onChange, onBlur, autoComplete, hint, error, withKey, autoFocus, peek, onPeek }: {
   label: string;
   value: string;
@@ -207,13 +184,11 @@ export function PasswordField({ label, value, onChange, onBlur, autoComplete, hi
   autoComplete: string;
   hint?: string;
   error?: string;
-  /** The form's first field carries the key that shows or hides every field. */
   withKey?: boolean;
   autoFocus?: boolean;
   peek: boolean;
   onPeek: () => void;
 }) {
-  // A toggle keeps its name; aria-pressed (and the icon) tell whether it is on.
   const peekLabel = t("vault.showPassword");
   return (
     <Field label={label} hint={hint} error={error}>
@@ -237,7 +212,6 @@ export function PasswordField({ label, value, onChange, onBlur, autoComplete, hi
         return (
           <div className="field vault-pw">
             {input}
-            {/* A pointer press leaves focus in the field, so typing goes on. */}
             <button type="button" className="wc" aria-label={peekLabel} data-tip={peekLabel} aria-pressed={peek} onPointerDown={(e) => e.preventDefault()} onClick={onPeek}>
               <IconSwap name={peek ? "eyeOff" : "eye"} />
             </button>

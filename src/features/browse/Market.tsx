@@ -1,5 +1,3 @@
-// Browse › Limiteds: every limited with its RAP, value, demand and trend, from Rolimons' public
-// item list (only with Rolimons values on). Pictures come from Roblox, a page at a time.
 import { useEffect, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { api, type RolimonsItem } from "../../api";
@@ -25,13 +23,11 @@ const ORDER: Record<Sort, (a: Row, b: Row) => number> = {
   name: ([, a], [, b]) => a.name.localeCompare(b.name),
 };
 
-/** `onOpen`: the item's page on roblox.com, here in Browse. */
 export function LimitedsTab({ onOpen }: { onOpen: (path: string) => void }) {
   const q = useQuery({ queryKey: qk.market, queryFn: api.marketItems, staleTime: 5 * 60_000 });
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<Sort>("value");
   const [shown, setShown] = useState(PAGE);
-  // The search applies once typing pauses: each result asks Roblox for its pictures.
   const [find, setFind] = useState("");
   useEffect(() => {
     const timer = setTimeout(() => setFind(query.trim().toLowerCase()), 250);
@@ -41,7 +37,6 @@ export function LimitedsTab({ onOpen }: { onOpen: (path: string) => void }) {
   const all = q.data?.items ?? [];
   const list = all.filter(([, r]) => !find || r.name.toLowerCase().includes(find) || r.acronym?.toLowerCase() === find).sort(ORDER[sort]);
   const page = list.slice(0, shown);
-  // Pictures by page: asking again for the pages already shown costs nothing (cached).
   const chunks = Array.from({ length: Math.ceil(page.length / PAGE) }, (_, i) => page.slice(i * PAGE, (i + 1) * PAGE).map(([id]) => id));
   const thumbs = useQueries({
     queries: chunks.map((ids) => ({ queryKey: ["assetThumbs", ids], queryFn: () => api.assetThumbnails(ids), staleTime: Infinity, retry: false })),

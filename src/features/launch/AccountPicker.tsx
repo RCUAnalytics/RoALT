@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { AccountSummary } from "../../api";
 import { useGroups, useInstances, usePresence, useSettings } from "../../data";
 import { isRtl, t } from "../../i18n";
@@ -6,6 +6,8 @@ import { rovingKeys } from "../../ui/a11y";
 import { Chip } from "../../ui/Bits";
 import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Field";
+import { whenIdle } from "../../ui/idle";
+import { useListbox } from "../../ui/listbox";
 import { Icon } from "../../ui/Icon";
 import { Collapse, riseIn, STAGGER, useFlip, useFreshItems } from "../../ui/motion";
 import { accountName, avatarColor, Avatar, MainBadge, Status } from "../accounts/shared";
@@ -14,7 +16,6 @@ import "./launch.css";
 
 const matches = (a: AccountSummary, needle: string) => `${a.alias}\n${a.displayName}\n@${a.username}\n${a.userId}`.toLowerCase().includes(needle);
 
-/** Accounts whose client is on its way or in a game: they can't start another. */
 function useLive() {
   const instances = useInstances().data;
   return useMemo(() => new Set((instances ?? []).filter(isLive).map((i) => i.accountId)), [instances]);
@@ -36,8 +37,6 @@ function Search({ value, onChange, find }: { value: string; onChange: (v: string
 
 type Picks = { accounts: AccountSummary[]; picked: number[]; onPicked: (ids: number[]) => void; label: string };
 
-/** One of Play's tiles. Memoised on primitive props, so a pick or an instances poll re-renders only the
- * tiles that changed. */
 const Tile = memo(function Tile({ account: a, on, can, live, focusable, presence, i, flip, onToggle, onFocusId }: {
   account: AccountSummary;
   on: boolean;
@@ -62,7 +61,6 @@ const Tile = memo(function Tile({ account: a, on, can, live, focusable, presence
       tabIndex={focusable ? 0 : -1}
       style={{ "--i": Math.min(i, 12) } as CSSProperties}
       onFocus={() => onFocusId(a.id)}
-      // The second click of a double-click would undo the first.
       onClick={(e) => e.detail < 2 && onToggle(a.id, e.shiftKey)}
     >
       <span aria-hidden="true" className="tick"><Icon name="check" size={14} /></span>
@@ -80,11 +78,10 @@ const Tile = memo(function Tile({ account: a, on, can, live, focusable, presence
   );
 });
 
-/** Tiles rendered at first, and added each time the end comes near: thousands at once would freeze Play. */
 const PAGE = 120;
 
-/** Play's grid. Shift picks a range (click or Space), Ctrl+A and Select all take what's shown (the MAIN
- * account left out while Settings protects it, and the note says so). One Tab stop; arrows move. */
+const firstDrawn = () => Math.min(PAGE, Math.ceil(innerHeight / 60) * Math.max(2, Math.floor(innerWidth / 480)));
+
 function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className = "" }: Picks & { onAdd: () => void; onAccounts: () => void; className?: string }) {
   const groups = useGroups().data ?? [];
   const protect = useSettings().data?.protectMain !== false;
@@ -98,7 +95,6 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
 
   const can = (a: AccountSummary) => a.status === "valid" && !live.has(a.id);
   const validIds = accounts.filter(can).map((a) => a.id).sort((x, y) => x - y);
-  // ponytail: the first 100 only; one request per account each minute. Past that, tiles show Ready.
   const presence = usePresence(validIds.slice(0, 100)).data;
   const needle = q.trim().toLowerCase();
   const shown = accounts.filter((a) => (group === null || a.groupIds.includes(group)) && (!needle || matches(a, needle)));
@@ -110,7 +106,6 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
   const mainLeft = allPicked && mainId !== null && pool.includes(mainId) && !has.has(mainId);
   const count = accounts.filter((a) => a.status === "valid" && has.has(a.id)).length;
 
-  // A pick that is playing goes with this one, or it would come back by itself when its client ends.
   const add = (ids: number[]) => onPicked([...new Set([...picked.filter((id) => !live.has(id)), ...ids])]);
   const selectAll = () => {
     add(all);
@@ -118,7 +113,6 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
   };
   const clear = () => onPicked(picked.filter((id) => !shown.some((a) => a.id === id)));
   const toggle = (a: AccountSummary, range: boolean) => {
-    // A playing account is picked on its own: launching it moves its client (useMoveConfirm).
     if (a.status === "valid" && live.has(a.id)) {
       anchor.current = null;
       return onPicked(has.has(a.id) ? picked.filter((id) => id !== a.id) : [a.id]);
@@ -131,7 +125,6 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
     if (has.has(a.id)) onPicked(picked.filter((id) => !ids.includes(id)));
     else add(ids);
   };
-  // Stable callbacks for the memoised tiles; they reach the latest state through a ref.
   const latest = useRef({ toggle, accounts });
   latest.current = { toggle, accounts };
   const onToggle = useCallback((id: number, range: boolean) => {
@@ -139,20 +132,24 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
     if (a) latest.current.toggle(a, range);
   }, []);
   const onFocusId = useCallback((id: number) => setFocusId(id), []);
-  // The window: a new filter starts from the first page again.
   const windowKey = `${needle}\n${group}`;
-  const [win, setWin] = useState({ key: windowKey, n: PAGE });
+  const [win, setWin] = useState(() => ({ key: windowKey, n: firstDrawn() }));
   const limit = win.key === windowKey ? win.n : PAGE;
   const visible = shown.length > limit ? shown.slice(0, limit) : shown;
   const focusable = visible.some((a) => a.id === focusId) ? focusId : visible[0]?.id;
   const more = useRef<HTMLDivElement>(null);
+  const filling = limit < PAGE && visible.length < shown.length;
+  useEffect(() => {
+    if (!filling) return;
+    return whenIdle(() => setWin({ key: windowKey, n: PAGE }), 300);
+  }, [filling, windowKey]);
   useEffect(() => {
     const el = more.current;
     if (!el) return;
-    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && setWin({ key: windowKey, n: limit + PAGE }), { root: grid.current, rootMargin: "600px" });
+    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && setWin({ key: windowKey, n: limit < PAGE ? PAGE : limit + PAGE }), { root: grid.current, rootMargin: "600px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [windowKey, limit, visible.length < shown.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [windowKey, limit, visible.length < shown.length]);
   const keys = (e: KeyboardEvent<HTMLDivElement>) => {
     const tiles = [...e.currentTarget.querySelectorAll<HTMLElement>("[data-tile]")];
     const at = tiles.indexOf(document.activeElement as HTMLElement);
@@ -181,16 +178,21 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
     const timer = setTimeout(() => setCascading(false), 600);
     return () => clearTimeout(timer);
   }, [cascading]);
-  // A filter change: tiles that stay glide to their new places, the ones coming back rise in.
   const few = shown.length <= STAGGER.listLimit;
   useFlip(grid);
+  useLayoutEffect(() => {
+    if (!filling) return;
+    const end = more.current?.getBoundingClientRect().top;
+    const bottom = grid.current?.getBoundingClientRect().bottom;
+    if (end !== undefined && bottom !== undefined && end < bottom) setWin({ key: windowKey, n: PAGE });
+  });
   const fresh = useFreshItems(shown.map((a) => a.id));
   useLayoutEffect(() => {
     fresh.forEach((id, i) => {
       const el = grid.current?.querySelector(`[data-id="${id}"]`);
       if (el) riseIn(el, i);
     });
-  }, [fresh.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fresh.join()]);
 
   if (!accounts.length)
     return (
@@ -266,7 +268,6 @@ function Tiles({ accounts, picked, onPicked, label, onAdd, onAccounts, className
   );
 }
 
-/** Servers' send bar: the signed-in accounts as chips; a playing one can't be picked and says so. */
 function Chips({ accounts, picked, onPicked, label }: Picks) {
   const live = useLive();
   const [q, setQ] = useState("");
@@ -292,7 +293,6 @@ function Chips({ accounts, picked, onPicked, label }: Picks) {
               aria-pressed={has.has(a.id)}
               tabIndex={a.id === focusable ? 0 : -1}
               onFocus={() => setFocusId(a.id)}
-              // A playing account is picked on its own: launching it moves its client (useMoveConfirm).
               onClick={() => onPicked(has.has(a.id) ? picked.filter((id) => id !== a.id) : playing ? [a.id] : [...picked.filter((id) => !live.has(id)), a.id])}
             >
               <span aria-hidden="true" className="w-2 h-2 rounded-full flex-none" style={{ background: avatarColor(a) }} />
@@ -307,65 +307,33 @@ function Chips({ accounts, picked, onPicked, label }: Picks) {
   );
 }
 
-/** Home's "+": a search that keeps the focus, arrows move through the accounts, Enter picks. */
 function Menu({ accounts, label, onPick, onAdd }: { accounts: AccountSummary[]; label: string; onPick: (id: number) => void; onAdd: () => void }) {
-  const list = useId();
   const [q, setQ] = useState("");
-  const [active, setActive] = useState(0);
   const needle = q.trim().toLowerCase();
   const shown = needle ? accounts.filter((a) => matches(a, needle)) : accounts;
-  const at = Math.min(active, shown.length - 1);
-  const optionId = (a: AccountSummary) => `${list}-${a.id}`;
-  const activeId = shown[at] ? optionId(shown[at]) : undefined;
-  // Keeps the active option in sight within the list only (scrollIntoView would move the page too).
-  useLayoutEffect(() => {
-    const el = activeId ? document.getElementById(activeId) : null;
-    const box = el?.parentElement;
-    if (!el || !box) return;
-    if (el.offsetTop < box.scrollTop) box.scrollTop = el.offsetTop;
-    else if (el.offsetTop + el.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = el.offsetTop + el.offsetHeight - box.clientHeight;
-  }, [activeId]);
-  const keys = (e: KeyboardEvent<HTMLInputElement>) => {
-    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && shown.length) {
-      e.preventDefault();
-      const by = e.key === "ArrowDown" ? 1 : -1;
-      setActive((x) => (Math.min(x, shown.length - 1) + by + shown.length) % shown.length);
-    } else if (e.key === "Enter" && shown[at]) {
-      e.preventDefault();
-      onPick(shown[at].id);
-    }
-  };
+  const box = useListbox(shown.length, (i) => onPick(shown[i].id));
   return (
     <div className="flex flex-col gap-1">
       <Input
         leading="search"
         role="combobox"
         aria-expanded="true"
-        aria-controls={list}
+        aria-controls={box.listId}
         aria-autocomplete="list"
-        aria-activedescendant={activeId}
+        aria-activedescendant={box.activeId}
         aria-label={t("accounts.filterLabel")}
         placeholder={t("accounts.filterPlaceholder")}
         autoComplete="off"
         value={q}
         onChange={(e) => {
           setQ(e.target.value);
-          setActive(0);
+          box.reset();
         }}
-        onKeyDown={keys}
+        onKeyDown={box.onKeyDown}
       />
-      <ul id={list} role="listbox" aria-label={label} className="scroll relative flex flex-col max-h-[280px]">
+      <ul id={box.listId} role="listbox" aria-label={label} className="scroll relative flex flex-col max-h-[280px]">
         {shown.map((a, i) => (
-          <li
-            key={a.id}
-            id={optionId(a)}
-            role="option"
-            aria-selected={i === at}
-            className="menu-item launch-option"
-            data-active={i === at || undefined}
-            onPointerMove={() => i !== at && setActive(i)}
-            onClick={() => onPick(a.id)}
-          >
+          <li key={a.id} {...box.option(i)} className="menu-item launch-option">
             <Avatar account={a} size={24} />
             <span className="flex-1 min-w-0 truncate">{accountName(a)}</span>
             {a.status !== "valid" && (
@@ -386,7 +354,6 @@ function Menu({ accounts, label, onPick, onAdd }: { accounts: AccountSummary[]; 
   );
 }
 
-/** A favourite's default accounts: a checklist with each one's status. */
 function List({ accounts, picked, onPicked, label }: Picks) {
   const [q, setQ] = useState("");
   const needle = q.trim().toLowerCase();
@@ -418,10 +385,6 @@ export type AccountPickerProps =
   | ({ variant: "list" } & Picks)
   | { variant: "menu"; accounts: AccountSummary[]; label: string; onPick: (id: number) => void; onAdd: () => void };
 
-/** Who plays, one picker in four shapes: "tiles" (Play's grid), "chips" (Servers' send bar), "menu"
- * (Home's "+": Enter picks, then Add account) and "list" (a favourite's default accounts). `label`
- * names the group for screen readers. In tiles and chips, picking an account drops picks that are
- * playing (they'd come back by themselves once their client ends). */
 export function AccountPicker(props: AccountPickerProps) {
   switch (props.variant) {
     case "tiles":

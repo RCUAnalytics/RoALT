@@ -4,12 +4,8 @@ import { IconButton } from "./Button";
 import { isRtl, t } from "../i18n";
 import { DUR, Morph, SPRING, Swap, TWEEN, useReducedMotionFlag } from "./motion";
 
-/** How long .dlg takes to fade out (overlays.css, --dur-dialog-exit), and a little. */
 const FADE_MS = DUR.dialogExit + 90;
 
-/** A native modal <dialog> (Dialog, Drawer): showModal and close follow `open`; Esc and a click on the
- * backdrop call onClose. `opened` runs right after showModal, to place the focus. Spread the result
- * on the <dialog>. */
 export function useModal(open: boolean, onClose: () => void, opened: (d: HTMLDialogElement) => void): DialogHTMLAttributes<HTMLDialogElement> & { ref: RefObject<HTMLDialogElement | null> } {
   const ref = useRef<HTMLDialogElement>(null);
   const downOnBackdrop = useRef(false);
@@ -23,7 +19,7 @@ export function useModal(open: boolean, onClose: () => void, opened: (d: HTMLDia
       opened(d);
     }
     if (!open && d.open) d.close();
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open]);
   return {
     ref,
     // React passes a nested dialog's cancel and close up the tree: only this one's own count.
@@ -36,11 +32,9 @@ export function useModal(open: boolean, onClose: () => void, opened: (d: HTMLDia
     // A press on the backdrop let go inside is no click on the backdrop.
     onPointerUp: (e) => (downOnBackdrop.current &&= e.target === e.currentTarget),
     onClick: (e) => {
-      // Not the second click of the double-click that opened it.
       if (downOnBackdrop.current && e.target === e.currentTarget && Date.now() - openedAt.current > 400) onClose();
     },
-    // Should the browser close it anyway while its owner keeps it open (a second Esc closes a dialog
-    // natively, past onCancel): back, and ask the owner.
+    // A second Esc closes a dialog natively, past onCancel: reopen it and ask the owner.
     onClose: (e) => {
       if (e.target !== e.currentTarget) return;
       if (open && !e.currentTarget.open) {
@@ -51,11 +45,6 @@ export function useModal(open: boolean, onClose: () => void, opened: (d: HTMLDia
   };
 }
 
-/**
- * Native modal <dialog>. Keep it mounted and drive `open`, so CSS can animate it out.
- * Esc and a click on the backdrop call onClose. Focus goes to [data-autofocus] or the first text
- * field, else to the close button: a checkbox isn't a place to start (Space would change it).
- */
 export function Dialog({ open, onClose, title, width = 440, describedBy, children }: {
   open: boolean;
   onClose: () => void;
@@ -65,8 +54,6 @@ export function Dialog({ open, onClose, title, width = 440, describedBy, childre
   children: ReactNode;
 }) {
   const titleId = useId();
-  // While it fades out it keeps showing what it showed, whatever its owner has moved on to; then
-  // that is let go, so a closed dialog holds on to no typed cookie.
   const kept = useRef<{ title: string; children: ReactNode } | null>(null);
   const [, letGo] = useReducer((n: number) => n + 1, 0);
   if (open) kept.current = { title, children };
@@ -78,10 +65,7 @@ export function Dialog({ open, onClose, title, width = 440, describedBy, childre
     }, FADE_MS);
     return () => clearTimeout(timer);
   }, [open]);
-  // Closed and faded, it renders nothing: a closed dialog can hold a thousand rows otherwise.
   const shown = kept.current ?? { title, children: null };
-  // Each opening starts the title afresh: it cross-fades between steps, never from the title the
-  // owner had while closed (built from empty values).
   const opens = useRef(0);
   const wasOpen = useRef(open);
   if (open && !wasOpen.current) opens.current++;
@@ -101,9 +85,7 @@ export function Dialog({ open, onClose, title, width = 440, describedBy, childre
       aria-labelledby={titleId}
       aria-describedby={describedBy}
       data-tauri-drag-region="false"
-      // Esc is handled here, so the browser never force-closes the dialog (a second Esc skips
-      // `cancel`, and re-showing it would bury a dialog opened over it). Not while a menu inside
-      // has Esc, nor for a dialog nested in this one.
+      // Esc is handled here: a second Esc skips `cancel` and the browser would force-close the dialog.
       onKeyDown={(e) => {
         if (e.key !== "Escape" || e.defaultPrevented) return;
         const d = e.currentTarget;
@@ -113,7 +95,6 @@ export function Dialog({ open, onClose, title, width = 440, describedBy, childre
       }}
     >
       <div className="dlg-head">
-        {/* The title changes with the step of a flow: it cross-fades as the body slides. */}
         <h2 id={titleId} className="dlg-title relative">
           <Swap key={opens.current} k={shown.title}>{shown.title}</Swap>
         </h2>
@@ -124,9 +105,6 @@ export function Dialog({ open, onClose, title, width = 440, describedBy, childre
   );
 }
 
-/** Steps of one flow inside one dialog (confirm, password, result): the dialog springs to each
- * step's height while the step slides in from the side it comes from. Focus moves to the new step's
- * [data-autofocus]. `direction`: 1 forward, -1 back. */
 export function DialogSteps({ step, direction = 1, children }: { step: string | number; direction?: 1 | -1; children: ReactNode }) {
   const reduced = useReducedMotionFlag();
   const ref = useRef<HTMLDivElement>(null);
@@ -166,7 +144,6 @@ export function ConfirmDialog({ open, onClose, onConfirm, title, text, confirmLa
   text: ReactNode;
   confirmLabel: string;
   busy?: boolean;
-  /** Not destructive: the confirm button is the primary one, not the red one. */
   safe?: boolean;
 }) {
   const textId = useId();

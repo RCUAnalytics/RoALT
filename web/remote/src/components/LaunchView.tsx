@@ -144,7 +144,6 @@ export function LaunchView({
         </div>
       )}
 
-      {/* Game / link input */}
       <div className="glass-card space-y-3 rounded-2xl p-4">
         <div className="text-sm font-semibold text-white">Game, server, or private server link</div>
         <div className="flex flex-col gap-2 sm:flex-row">
@@ -175,7 +174,6 @@ export function LaunchView({
           <div className="text-xs text-red-300">{parsed.reason}</div>
         )}
 
-        {/* Saved favourites */}
         {snap.favourites.length > 0 && (
           <div className="pt-1">
             <div className="mb-1.5 text-xs text-zinc-400">Saved favourites</div>
@@ -196,7 +194,6 @@ export function LaunchView({
         )}
       </div>
 
-      {/* Account selection */}
       <div className="glass-card space-y-3 rounded-2xl p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">

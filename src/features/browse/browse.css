@@ -3,7 +3,6 @@
     padding: 12px 16px 16px;
     gap: 10px;
   }
-  /* One line while it fits: account, page buttons, tabs, then the search taking what is left. */
   .browse-bar {
     display: flex;
     flex-wrap: wrap;
@@ -24,14 +23,13 @@
     flex: 1 1 260px;
     min-width: 0;
   }
-  /* Roblox's page (in its box) and RoALT's own tabs over it share this place. */
   .browse-stage {
     position: relative;
     flex: 1;
     min-height: 0;
     display: flex;
   }
-  /* Roblox's page is drawn over this box by the system, not by the page: square corners. */
+  /* The system draws the native page over this box: square corners. */
   .browse-pane {
     flex: 1;
     min-height: 0;
@@ -77,8 +75,6 @@
   }
 }
 
-/* Playtime by day: a bar a day, as tall as its share of the busiest day shown; a day without play
-   is a stub on the baseline. */
 .playtime-bars {
   display: flex;
   align-items: flex-end;

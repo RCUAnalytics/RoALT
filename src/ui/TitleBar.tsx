@@ -3,10 +3,6 @@ import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
 import { CaptionGlyph } from "./Icon";
 import { t } from "../i18n";
 
-/** The custom title bar (window decorations are off): the app menu, the island in the middle
- * (`islandSlot` receives the element it is portalled into), the tools, and Windows' caption keys.
- * Empty space drags the window and a double click maximizes. Left to right in every language: the
- * window keys stay where Windows has them. */
 export function TitleBar({ start, tools, islandSlot }: { start: ReactNode; tools: ReactNode; islandSlot: (el: HTMLDivElement | null) => void }) {
   const win = useMemo(() => getCurrentWindow(), []);
   const maximized = useMaximized(win);
@@ -31,8 +27,7 @@ export function TitleBar({ start, tools, islandSlot }: { start: ReactNode; tools
   );
 }
 
-/** Whether `win` is maximized, asked again once a resize settles. */
-export function useMaximized(win: Window) {
+function useMaximized(win: Window) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -54,8 +49,6 @@ export function useMaximized(win: Window) {
   return maximized;
 }
 
-/** The window's 1px edge: the accent while RoALT has the focus, a faint line when it hasn't, none
- * when maximized. Above everything, the splash included. */
 export function WindowEdge() {
   const maximized = useMaximized(useMemo(() => getCurrentWindow(), []));
   const [focused, setFocused] = useState(() => document.hasFocus());

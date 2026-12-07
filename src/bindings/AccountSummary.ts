@@ -2,55 +2,6 @@
 import type { AccountStatus } from "./AccountStatus";
 import type { ClientPrefs } from "./ClientPrefs";
 import type { Profile } from "./Profile";
+import type { Standing } from "./Standing";
 
-/**
- * One stored account as the UI sees it. Never carries the cookie.
- */
-export type AccountSummary = { id: number, userId: number, username: string, displayName: string, alias: string, notes: string, color: string | null, favourite: boolean, sortOrder: number, groupIds: Array<number>, status: AccountStatus, 
-/**
- * Unix ms.
- */
-statusCheckedAt: number | null, 
-/**
- * Unix ms.
- */
-createdAt: number, 
-/**
- * Its clients may stay disconnected: never rejoined or restarted, and a batch counts a
- * disconnect as done.
- */
-allowDisconnect: boolean, 
-/**
- * Extra client arguments, used instead of `Settings.launch_args`; None: the default.
- */
-launchArgs: string | null, 
-/**
- * No Discord alerts about this account's clients (batch summaries and status still go).
- */
-discordMuted: boolean, 
-/**
- * Target FPS for its launches, used instead of `Settings.fps_cap`; None: the default.
- */
-fpsCap: number | null, 
-/**
- * Its clients keep the user's own graphics: no lowest graphics or lighter rendering.
- */
-fullQuality: boolean, 
-/**
- * The user's own account (at most one): listed first, left out of select-all while
- * `Settings.protect_main`, and confirmed before removal or showing its cookie.
- */
-main: boolean, 
-/**
- * Its own FFlags (`launcher::flags`), used while `Settings.custom_flags_scope` is Account.
- */
-customFlags: { [key in string]: string }, 
-/**
- * What was last set on one of its clients; its next client starts with it. None: nothing.
- */
-clientLimits: ClientPrefs | null, 
-/**
- * Its own performance profile: its clients get these settings instead of the ones in
- * Settings (`performance::overlay`). None: the ones in Settings.
- */
-profile: Profile | null, };
+export type AccountSummary = { id: number, userId: number, username: string, displayName: string, alias: string, notes: string, color: string | null, favourite: boolean, sortOrder: number, groupIds: Array<number>, status: AccountStatus, statusCheckedAt: number | null, createdAt: number, allowDisconnect: boolean, launchArgs: string | null, discordMuted: boolean, fpsCap: number | null, fullQuality: boolean, main: boolean, customFlags: { [key in string]: string }, clientLimits: ClientPrefs | null, profile: Profile | null, refreshedAt: number | null, standing: Standing, standingUntil: number | null, rejoinSameServer: boolean, };

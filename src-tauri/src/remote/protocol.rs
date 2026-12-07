@@ -1,10 +1,3 @@
-//! Versioned wire protocol between RoALT Desktop and `https://remote.roalt.dev/`.
-//!
-//! Plaintext inside every AES-256-GCM session frame starts with a 1-byte kind:
-//! - `0x01`: UTF-8 JSON (`RemoteCommand` viewer->PC, `RemoteEvent` PC->viewer).
-//! - `0x02`: Binary preview frame (PC->viewer):
-//!   `[0x02][id_len: u8][instance_id utf8][seq: u32 LE][age_ms: u32 LE][status: u8][jpeg_bytes...]`.
-
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +5,7 @@ use ts_rs::TS;
 
 use crate::model::{
     AccountStatus, AccountSummary, BulkItem, BulkProgress, BulkRequest, BulkStage, ClientMetrics, Crash, CrashKind, Favourite, Group, Instance,
-    InstanceState, LaunchTarget, Limits, RemoteRole, SystemUsage,
+    InstanceState, LaunchTarget, Limits, NextAction, RemoteRole, SystemUsage,
 };
 
 const MAX_REMOTE_TEXT: usize = 256;
@@ -24,22 +17,15 @@ fn clip(text: &str) -> String {
 pub const APP_KIND_JSON: u8 = 0x01;
 pub const APP_KIND_PREVIEW: u8 = 0x02;
 
-/// One preview subscription requested by the browser viewport.
 #[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RemotePreviewTarget {
     pub instance_id: String,
-    /// Clamped on PC to `160..=640`.
     pub max_w: u32,
-    /// Clamped on PC to `1..=30` FPS, at most 90 across one viewer's targets.
     pub fps: u8,
 }
 
-/// Strict allowlist of remote commands a viewer may send to a paired PC.
-///
-/// Security invariant: cookies, vault passwords, recovery codes, cookie exports, and account
-/// creation/deletion are intentionally absent and cannot be invoked remotely.
 #[derive(Deserialize, TS, Clone, Debug)]
 #[serde(tag = "op", rename_all = "camelCase")]
 #[ts(export)]
@@ -49,7 +35,6 @@ pub enum RemoteCommand {
     SubscribePreviews {
         targets: Vec<RemotePreviewTarget>,
     },
-    /// The viewer has drawn this instance's preview frames up to `seq`; never answered.
     PreviewAck {
         #[serde(rename = "instanceId")]
         instance_id: String,
@@ -58,6 +43,13 @@ pub enum RemoteCommand {
     TargetParse {
         input: String,
     },
+    PushSubscribe {
+        endpoint: String,
+        p256dh: String,
+        auth: String,
+        vapid: String,
+    },
+    PushUnsubscribe,
     Launch {
         #[serde(rename = "accountId")]
         #[ts(type = "number")]
@@ -69,7 +61,6 @@ pub enum RemoteCommand {
     BulkLaunch {
         request: BulkRequest,
     },
-    /// Launches a saved favourite where it points: with `accountIds`, or its own accounts when empty.
     LaunchFavourite {
         #[serde(rename = "favouriteId")]
         #[ts(type = "number")]
@@ -95,7 +86,6 @@ pub enum RemoteCommand {
         #[serde(rename = "fpsCap", default)]
         fps_cap: Option<u32>,
     },
-    /// Rejoins a running client where it is, or relaunches an ended one where it was.
     InstanceRejoin {
         id: String,
     },
@@ -112,11 +102,9 @@ pub enum RemoteCommand {
     },
     InstanceShow {
         id: String,
-        /// `"focus" | "minimize" | "restore"`
         what: String,
     },
     InstancesShowAll {
-        /// `"minimize" | "restore"`
         what: String,
     },
     InstanceMicro {
@@ -140,8 +128,6 @@ pub enum RemoteCommand {
         close_clients: bool,
     },
     ShutdownCancel,
-    /// One finger on a client's live view, sent to the client as real touch: `touch` is the
-    /// phone's id for the finger, `x`, `y` 0..=1 across the picture, `what` is `"down" | "move" | "up"`.
     InputTouch {
         id: String,
         touch: u32,
@@ -149,25 +135,19 @@ pub enum RemoteCommand {
         y: f32,
         what: String,
     },
-    /// A finger dragging on a client's live view to turn the camera (right button held on the PC):
-    /// `x`, `y` 0..=1 across the picture, `what` is `"down" | "move" | "up"`.
     InputCamera {
         id: String,
         x: f32,
         y: f32,
         what: String,
     },
-    /// A movement key held by the phone's joystick or jump button: `code` is one of
-    /// `"KeyW" | "KeyA" | "KeyS" | "KeyD" | "Space"` (nothing else is accepted).
     InputKey {
         id: String,
         code: String,
         down: bool,
-        /// A refresh of a key the phone still holds: never presses it again.
         #[serde(default)]
         repeat: bool,
     },
-    /// Phase 2 reserved WebRTC signaling envelope (SDP offer/answer + ICE candidates).
     WebRtcSignal {
         #[serde(rename = "instanceId")]
         #[allow(dead_code)]
@@ -179,26 +159,28 @@ pub enum RemoteCommand {
 }
 
 impl RemoteCommand {
-    /// True for read-only commands allowed when the paired device has `RemoteRole::Readonly`.
     pub fn is_readonly(&self) -> bool {
         matches!(
             self,
-            Self::Ping | Self::RequestSnapshot | Self::SubscribePreviews { .. } | Self::PreviewAck { .. } | Self::TargetParse { .. }
+            Self::Ping
+                | Self::RequestSnapshot
+                | Self::SubscribePreviews { .. }
+                | Self::PreviewAck { .. }
+                | Self::TargetParse { .. }
+                | Self::PushSubscribe { .. }
+                | Self::PushUnsubscribe
         )
     }
 }
 
-/// Viewer->PC RPC envelope.
-#[derive(Deserialize, TS, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct RemoteRpcRequest {
     pub req_id: u32,
     #[serde(flatten)]
     pub cmd: RemoteCommand,
 }
 
-/// What a viewer sees of an account: never its notes, launch arguments, flags or profile.
 #[derive(Serialize, TS, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -242,13 +224,10 @@ impl From<&Group> for RemoteGroup {
     }
 }
 
-/// A launch target without its codes, job id or launch data: viewers relaunch by instance or
-/// favourite id and the PC resolves the real target.
 #[derive(Serialize, TS, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RemoteTarget {
-    /// `LaunchTarget`'s `kind`.
     pub kind: String,
     pub place_id: Option<i64>,
 }
@@ -269,7 +248,6 @@ impl From<&LaunchTarget> for RemoteTarget {
     }
 }
 
-/// A saved favourite by name; `LaunchFavourite` launches it by `id`.
 #[derive(Serialize, TS, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -301,6 +279,7 @@ pub struct RemoteInstance {
     pub anti_afk: bool,
     pub fps_cap: Option<u32>,
     pub relaunching: bool,
+    pub next: Vec<NextAction>,
 }
 
 impl From<&Instance> for RemoteInstance {
@@ -318,6 +297,7 @@ impl From<&Instance> for RemoteInstance {
             anti_afk: i.anti_afk,
             fps_cap: i.fps_cap,
             relaunching: i.relaunching,
+            next: i.next.clone(),
         }
     }
 }
@@ -361,8 +341,6 @@ impl From<&BulkProgress> for RemoteBulk {
     }
 }
 
-/// Full PC state sent upon viewer connect or explicit `RequestSnapshot`. Every list holds its first
-/// page: `AccountsPage` and `Page` events right after it carry the rest.
 #[derive(Serialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -384,44 +362,34 @@ pub struct RemoteSnapshot {
     pub crashes: Vec<RemoteCrash>,
 }
 
-/// PC->Viewer encrypted JSON event. An event carrying first pages has a `batch` number that each
-/// of its `AccountsPage` and `Page` events repeats, so a page is only ever added to the lists of
-/// the event it belongs to.
 #[derive(Serialize, TS, Clone, Debug)]
 #[serde(tag = "t", rename_all = "camelCase")]
 #[ts(export)]
-#[allow(clippy::large_enum_variant)] // built once per send and serialized right away
+#[allow(clippy::large_enum_variant)]
 pub enum RemoteEvent {
     Snapshot {
         batch: u32,
         data: RemoteSnapshot,
     },
-    /// Both lists are first pages, as in `Snapshot`.
     AccountsUpdated {
         batch: u32,
         accounts: Vec<RemoteAccount>,
         groups: Vec<RemoteGroup>,
     },
-    /// The next accounts after the `Snapshot` or `AccountsUpdated` of `batch`, from index `offset` on.
     AccountsPage {
         batch: u32,
         offset: u32,
         accounts: Vec<RemoteAccount>,
     },
-    /// The next items of the list `page` names, from index `offset` on, right after the event of
-    /// `batch` that carried its first page (`Snapshot`, `AccountsUpdated`, `InstancesUpdated`,
-    /// `MetricsUpdated` or `BulkProgress`).
     Page {
         batch: u32,
         offset: u32,
         page: RemotePage,
     },
-    /// `instances` is the first page, as in `Snapshot`.
     InstancesUpdated {
         batch: u32,
         instances: Vec<RemoteInstance>,
     },
-    /// `metrics` is the first page, as in `Snapshot`.
     MetricsUpdated {
         batch: u32,
         metrics: Vec<ClientMetrics>,
@@ -435,7 +403,6 @@ pub enum RemoteEvent {
         #[ts(type = "number | null")]
         shutdown_at: Option<i64>,
     },
-    /// `progress.items` is the first page, as in `Snapshot`.
     BulkProgress {
         batch: u32,
         progress: RemoteBulk,
@@ -452,12 +419,10 @@ pub enum RemoteEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
-    #[allow(dead_code)]
     Notice {
         error: bool,
         message: String,
     },
-    /// Phase 2 reserved WebRTC signaling envelope.
     #[allow(dead_code)]
     WebRtcSignal {
         #[serde(rename = "instanceId")]
@@ -467,7 +432,6 @@ pub enum RemoteEvent {
     },
 }
 
-/// The rest of one of the lists that can grow; accounts have `AccountsPage`.
 #[derive(Serialize, TS, Clone, Debug)]
 #[serde(tag = "list", content = "items", rename_all = "camelCase")]
 #[ts(export)]
@@ -477,16 +441,11 @@ pub enum RemotePage {
     Instances(Vec<RemoteInstance>),
     Metrics(Vec<ClientMetrics>),
     Crashes(Vec<RemoteCrash>),
-    /// `BulkProgress.items` of the batch just sent.
     BulkItems(Vec<BulkItem>),
 }
 
-/// JSON bytes of one list per event: a snapshot carries the first page of each of its seven lists
-/// and stays under the relay's frame cap however long they get.
 pub const PAGE_BYTES: usize = 24 * 1024;
 
-/// Splits a list into pages of at most `PAGE_BYTES` of JSON each (an item bigger than that gets a
-/// page of its own); one page even when empty.
 pub fn pages<T: Serialize>(items: Vec<T>) -> Vec<Vec<T>> {
     let mut pages: Vec<Vec<T>> = vec![Vec::new()];
     let mut size = 0;
@@ -504,7 +463,6 @@ pub fn pages<T: Serialize>(items: Vec<T>) -> Vec<Vec<T>> {
     pages
 }
 
-/// The pages that follow one event carrying first pages, all of its `batch`.
 pub struct Pages {
     pub batch: u32,
     rest: Vec<RemoteEvent>,
@@ -518,13 +476,11 @@ impl Default for Pages {
 }
 
 impl Pages {
-    /// The event `first` makes for this batch, then its pages.
     pub fn after(self, first: impl FnOnce(u32) -> RemoteEvent) -> Vec<RemoteEvent> {
         std::iter::once(first(self.batch)).chain(self.rest).collect()
     }
 }
 
-/// The first page of `items`; each further page goes to `more` as `rest(batch, offset, page)`.
 pub fn first_page<T: Serialize>(items: Vec<T>, more: &mut Pages, rest: impl Fn(u32, u32, Vec<T>) -> RemoteEvent) -> Vec<T> {
     let mut pages = pages(items).into_iter();
     let first = pages.next().unwrap_or_default();
@@ -537,17 +493,14 @@ pub fn first_page<T: Serialize>(items: Vec<T>, more: &mut Pages, rest: impl Fn(u
     first
 }
 
-/// `rest` for `first_page`: a `Page` of the list `wrap` makes.
 pub fn page_of<T>(wrap: fn(Vec<T>) -> RemotePage) -> impl Fn(u32, u32, Vec<T>) -> RemoteEvent {
     move |batch, offset, items| RemoteEvent::Page { batch, offset, page: wrap(items) }
 }
 
-/// `rest` for `first_page`: an `AccountsPage`.
 pub fn accounts_page(batch: u32, offset: u32, accounts: Vec<RemoteAccount>) -> RemoteEvent {
     RemoteEvent::AccountsPage { batch, offset, accounts }
 }
 
-/// Encodes a JSON message with the `APP_KIND_JSON` prefix.
 pub fn encode_json<T: Serialize>(v: &T) -> Option<Vec<u8>> {
     let json = serde_json::to_vec(v).ok()?;
     let mut out = Vec::with_capacity(1 + json.len());
@@ -556,7 +509,6 @@ pub fn encode_json<T: Serialize>(v: &T) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Encodes a binary JPEG preview frame with `APP_KIND_PREVIEW` prefix.
 pub fn encode_preview_frame(instance_id: &str, seq: u32, age_ms: u32, status: u8, jpeg: &[u8]) -> Option<Vec<u8>> {
     let id_bytes = instance_id.as_bytes();
     if id_bytes.len() > 255 {
@@ -602,35 +554,19 @@ mod tests {
             custom_flags: [("FFlagSECRET".to_owned(), "1".to_owned())].into(),
             client_limits: None,
             profile: Some(Default::default()),
+            refreshed_at: None,
+            standing: Default::default(),
+            standing_until: None,
+            rejoin_same_server: false,
         }
     }
 
     fn instance() -> Instance {
         Instance {
-            id: "i1".into(),
-            account_id: 1,
             pid: 4,
-            state: InstanceState::InGame,
             target: LaunchTarget::PrivateAccess { place_id: 1818, access_code: "ACCESS_SECRET".into() },
-            place_id: Some(1818),
             job_id: Some("JOB_SECRET".into()),
-            started_at: 0,
-            ended_at: None,
-            via_bootstrapper: false,
-            note: None,
-            rejoins: 0,
-            limits: Limits::default(),
-            anti_afk: true,
-            afk_at: None,
-            throttled: false,
-            micro: false,
-            micro_size: None,
-            fps_cap: None,
-            relaunching: false,
-            relaunch_problem: None,
-            sign_in_problem: false,
-            applied_limits: Limits::default(),
-            held: false,
+            ..Instance::sample()
         }
     }
 
@@ -729,6 +665,7 @@ mod tests {
             place_id: None,
             has_log: false,
             verdict: None,
+            advice: None,
         };
         let metric = ClientMetrics {
             instance_id: long.clone(),

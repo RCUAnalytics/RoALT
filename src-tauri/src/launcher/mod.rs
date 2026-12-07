@@ -1,7 +1,3 @@
-//! Launching one account into a target, the way roblox.com's Play button does:
-//! resolve the target with that account's cookie, get an authentication ticket, build the
-//! `roblox-player:` URI and start the client. Tickets and URIs are secrets: never logged.
-
 pub mod authenticode;
 pub mod bulk;
 pub mod client;
@@ -22,24 +18,19 @@ use crate::roblox_api::Client;
 use crate::roblox_api::types::{ShareLinkResolution, ShareLinkV2, ShareTarget};
 use crate::vault::{Secret, cookie_aad};
 
-/// Roblox's limit on launch data, in bytes.
+// Roblox's limit on launch data, in bytes.
 const MAX_LAUNCH_DATA: usize = 200;
 
-/// A target resolved for one account: what PlaceLauncher is asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Join {
-    /// `RequestGame`.
     Game { place_id: i64, launch_data: Option<String> },
-    /// `RequestGameJob` (`gameId` = job id).
     Job { place_id: i64, job_id: String },
-    /// `RequestPrivateGame`; share-link and `privateServerLinkCode` joins send only the link code.
+    // Share-link and privateServerLinkCode joins send only the link code.
     Private { place_id: i64, link_code: Option<String>, access_code: Option<String> },
-    /// `RequestFollowUser`.
     Follow { user_id: i64 },
 }
 
 impl Join {
-    /// The place the client goes to, when known before it starts.
     pub fn place_id(&self) -> Option<i64> {
         match self {
             Join::Game { place_id, .. } | Join::Job { place_id, .. } | Join::Private { place_id, .. } => Some(*place_id),
@@ -48,20 +39,6 @@ impl Join {
     }
 }
 
-/// Resolves `target` with the account's own cookie into a `Join`:
-/// - `ShareLink` → `POST apis.roblox.com/sharelinks/v1/resolve-link`. Server links use
-///   `privateServerInviteData` (`placeId` + `linkCode`; universe → root place only when
-///   `placeId` is missing). `Invalid` status → `AppError::Invalid("This share link is no
-///   longer valid.")`; `Expired` still joins, as the website does, with a warning.
-///   ExperienceInvite / NotificationExperienceInvite with an instance → `Job`; ExperienceDetails /
-///   Affiliate / Event / Screenshot → the game (root place, launch data when given); Profile →
-///   `Follow`; other types → `Invalid`.
-/// - `ShareLinkV2` → `POST apis.roblox.com/deeplinks/v2/resolve`; `Experience` → `Game`
-///   (`targetId` place, `customData` as launch data); other link types → `Invalid`.
-/// - `Universe` → its root place (`games.roblox.com/v1/games?universeIds=`).
-/// - Launch data over 200 bytes is dropped (Roblox's limit) with a warning.
-///
-/// The second value is a warning for the user (expired link, dropped launch data).
 pub async fn resolve(
     api: &Client,
     account_id: i64,
@@ -105,10 +82,7 @@ fn expired_warning() -> String {
 const MAX_ARGS_LEN: usize = 512;
 const MAX_ARGS: usize = 32;
 
-/// Extra client arguments typed by the user, split on whitespace. Refused (`Invalid`): over
-/// 512 characters or 32 arguments, quotes, control characters (newlines), `& | < > ^` (a
-/// bootstrapper may hand them to a shell), and anything starting with `roblox-player:` (a
-/// second launch URI). They go after the launch URI as typed; never logged.
+// A bootstrapper may hand these arguments to a shell.
 pub fn launch_args(text: &str) -> Result<Vec<String>> {
     let invalid = |why: String| Err(AppError::Invalid(why));
     if text.chars().count() > MAX_ARGS_LEN {
@@ -131,40 +105,30 @@ pub fn launch_args(text: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-/// The account's own launch arguments, else its groups', else the default from settings (`launch_args`).
 fn args_for(s: &App, account_id: i64) -> Result<Vec<String>> {
     let own = s.db.effective(account_id)?.launch_args;
     launch_args(&own.map_or_else(|| s.db.settings().map(|v| v.launch_args), Ok)?)
 }
 
-/// One launch: resolve → `client-assertion` (failure ignored) → `authentication-ticket` →
-/// URI with a fresh `browsertrackerid` → start the client (`update::launch_client` + `client::start`,
-/// with the account's or the default launch arguments after the URI). Just before the client
-/// starts, `fps_cap`, else the account's or the default FPS cap, and the lowest graphics when
-/// `Settings.low_graphics` is on, go into Roblox's settings file (`client_settings`). It returns
-/// once the client has started; a task keeps `client_settings::LOCK` until the client has read
-/// the file and the user's own are back, so the next launch waits for that, not the caller.
-/// `AppError::Locked` when the vault is locked; cookie errors as the API client maps them.
 pub async fn launch(s: &App, account_id: i64, target: &LaunchTarget, fps_cap: Option<u32>) -> Result<LaunchInfo> {
-    // First: the previous launch's client may still be reading the settings file, and this
-    // launch's exe, ticket and start time should come after that wait, not before it.
     let held = client_settings::LOCK.lock().await;
     let cookie = account_cookie(s, account_id)?;
-    // Before any cookie call: no ticket is fetched when Roblox isn't installed or the arguments
-    // are refused.
     let (exe, production, self_updates) = update::launch_client(s).await?;
     let args = args_for(s, account_id)?;
     let (join, warning) = resolve(&s.api, account_id, &cookie, target).await?;
     let (join, warning) = through_start_place(&s.api, account_id, &cookie, join, warning).await;
-    // After everything that can refuse the launch, so a refused one builds no copy.
-    // Up to a few seconds of file work (a plain copy where links fail): off the async workers.
+    let rules = s.db.game_rules()?;
+    let universe_id = match join.place_id() {
+        Some(place_id) if !rules.is_empty() => universe_of(&s.api, place_id).await.inspect_err(|e| log::info!("game of place {place_id} unknown, no game rule: {e}")).ok().flatten(),
+        _ => None,
+    };
     let (exe, mods_skipped) = tokio::task::block_in_place(|| crate::mods::runtime::prepare(s, exe, self_updates));
     let warning = match (warning, mods_skipped) {
         (w, None) => w,
         (None, Some(m)) => Some(tr!("Modpacks weren't applied: {why}", why = m)),
         (Some(w), Some(m)) => Some(format!("{w} {}", tr!("Modpacks weren't applied: {why}", why = m))),
     };
-    // Read again before each call: Roblox can rotate the cookie in any answer, and the old one stops working.
+    // Roblox can rotate the cookie in any answer, and the old one stops working.
     let assertion = s
         .api
         .client_assertion(account_id, &account_cookie(s, account_id)?)
@@ -175,13 +139,16 @@ pub async fn launch(s: &App, account_id: i64, target: &LaunchTarget, fps_cap: Op
     let (browser_tracker_id, started_at) = (uri::new_browser_tracker_id(), crate::commands::now_ms());
     let place = uri::PlaceLaunch { join: &join, browser_tracker_id, join_attempt_id: Uuid::new_v4() };
     let global = s.db.settings()?;
-    // With its groups' defaults: the cap and Full quality may come from them.
     let account = s.db.effective(account_id)?;
-    // Its own performance profile's settings over the ones in Settings.
-    let settings = crate::performance::overlay(&global, account.profile.as_ref());
-    // The account's own cap, then its own profile's, then its groups': what is set on the account wins.
+    let rule = universe_id.and_then(|u| rules.get(&u)).map(|r| &r.profile);
+    let settings = crate::performance::layered(&global, rule, account.profile.as_ref());
     let own_cap = s.db.account(account_id)?.fps_cap;
-    let fps = fps_cap.or(own_cap).or(account.profile.as_ref().and_then(|p| p.fps_cap)).or(account.fps_cap).unwrap_or(global.fps_cap);
+    let fps = fps_cap
+        .or(own_cap)
+        .or(account.profile.as_ref().and_then(|p| p.fps_cap))
+        .or(rule.and_then(|p| p.fps_cap))
+        .or(account.fps_cap)
+        .unwrap_or(global.fps_cap);
     let full_quality = account.full_quality;
     let undo = client_settings::apply(&s.db, fps, settings.low_graphics && !full_quality);
     let lighter = (settings.lighter_rendering && !full_quality).then_some(&settings.render_flags);
@@ -211,7 +178,7 @@ pub async fn launch(s: &App, account_id: i64, target: &LaunchTarget, fps_cap: Op
     let started = client::start(&exe, &uri::player_uri(&ticket, started_at, &place, production), &args);
     match &started {
         Ok((pid, pid_start)) if waiting => {
-            // A bootstrapper's own process exits by design: only the log tells then.
+            // A bootstrapper exits by design; only the log tells.
             let client = (!exe.bootstrapper).then_some((*pid, *pid_start));
             tauri::async_runtime::spawn(async move {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -255,12 +222,10 @@ pub async fn launch(s: &App, account_id: i64, target: &LaunchTarget, fps_cap: Op
         warning,
         fps_cap,
         pid_start: Some(pid_start),
+        universe_id,
     })
 }
 
-/// The account's decrypted cookie (`Locked` when the vault is locked).
-/// Would `launch` get past Roblox now? Everything it asks for before starting a client, the login
-/// ticket too (unused, it just expires). For a relaunch, before the old client is closed for it.
 pub async fn launch_check(s: &App, account_id: i64, target: &LaunchTarget) -> Result<()> {
     let cookie = account_cookie(s, account_id)?;
     client::find()?;
@@ -282,8 +247,6 @@ enum ShareKind {
     Profile,
 }
 
-/// The filled `*Data` object of a share-link answer, mapped as `resolve` describes, and
-/// whether the link has expired.
 async fn share_join(api: &Client, r: ShareLinkResolution) -> Result<(Join, bool)> {
     let filled = [
         (ShareKind::Server, r.private_server_invite_data),
@@ -301,7 +264,7 @@ async fn share_join(api: &Client, r: ShareLinkResolution) -> Result<(Join, bool)
     if is_status(&t.status, "Invalid") {
         return Err(no_longer_valid());
     }
-    // As the website does, an invite joins its server only while it is Valid.
+    // As the website does: an invite joins its server only while it is Valid.
     let job = match kind {
         ShareKind::Invite if t.status.is_none() || is_status(&t.status, "Valid") => code(t.instance_id.clone()),
         _ => None,
@@ -324,7 +287,6 @@ async fn share_join(api: &Client, r: ShareLinkResolution) -> Result<(Join, bool)
     Ok((join, expired))
 }
 
-/// `deeplinks/v2/resolve`: only `Experience` links launch a game.
 fn v2_join(v: ShareLinkV2) -> Result<Join> {
     if is_status(&v.status, "Invalid") {
         return Err(no_longer_valid());
@@ -337,7 +299,6 @@ fn v2_join(v: ShareLinkV2) -> Result<Join> {
     }
 }
 
-/// The payload's place, else its universe's root place.
 async fn share_place(api: &Client, t: &ShareTarget) -> Result<i64> {
     match (t.place_id, t.universe_id) {
         (Some(place_id), _) => Ok(place_id),
@@ -346,15 +307,10 @@ async fn share_place(api: &Client, t: &ShareTarget) -> Result<i64> {
     }
 }
 
-/// Place → its game's start place when Roblox refuses direct joins to it (a sub-place of a game
-/// with "Allow direct access" off), None when it is launched as it is. Learnt once per run.
-// shortcut: per place, not per account; an account refused for its own reason (an unbought paid game) sends the rest through the start place too.
+// Roblox refuses direct joins to a sub-place with "Allow direct access" off.
 static START_INSTEAD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i64, Option<i64>>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// A game or server join into a place Roblox won't let anyone straight into (RoALT learns
-/// sub-places from the client's log after the game teleports there) goes to the game's start
-/// place instead, which sends the player on. Any failed lookup launches as asked.
 pub(crate) async fn through_start_place(
     api: &Client,
     account_id: i64,
@@ -379,9 +335,8 @@ async fn start_place_instead(api: &Client, account_id: i64, cookie: &Secret, pla
         return *known;
     }
     let found = async {
-        let Some(universe_id) = api.place_universe(place_id).await? else { return Ok(None) };
+        let Some(universe_id) = universe_of(api, place_id).await? else { return Ok(None) };
         let start = root_place(api, universe_id).await?;
-        // Only a sub-place is asked about: a start place is launched as it is.
         Ok::<_, AppError>((start != place_id && api.join_refused(account_id, cookie, place_id).await?).then_some(start))
     };
     match found.await {
@@ -393,13 +348,24 @@ async fn start_place_instead(api: &Client, account_id: i64, cookie: &Secret, pla
     }
 }
 
+static UNIVERSE_OF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i64, Option<i64>>>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) async fn universe_of(api: &Client, place_id: i64) -> Result<Option<i64>> {
+    let cache = || UNIVERSE_OF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(known) = cache().get(&place_id) {
+        return Ok(*known);
+    }
+    let found = api.place_universe(place_id).await?;
+    cache().insert(place_id, found);
+    Ok(found)
+}
+
 pub(crate) async fn root_place(api: &Client, universe_id: i64) -> Result<i64> {
     let mut found = api.universe_root_places(&[universe_id]).await?;
     let place = found.remove(&universe_id).map(|(place_id, _)| place_id);
     place.ok_or_else(|| AppError::Invalid(tr!("This game no longer exists.")))
 }
 
-/// Drops launch data over Roblox's 200-byte limit (true when it did). Its content is never logged.
 fn cap_launch_data(join: Join) -> (Join, bool) {
     match join {
         Join::Game { place_id, launch_data: Some(d) } if d.len() > MAX_LAUNCH_DATA => {
@@ -410,12 +376,10 @@ fn cap_launch_data(join: Join) -> (Join, bool) {
     }
 }
 
-/// A link code or job id from Roblox, kept only if it is a plain token (letters, digits, `-`).
 fn code(v: Option<String>) -> Option<String> {
     v.filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-'))
 }
 
-/// Launch data as Roblox hands it over: a string as is, other JSON as its text.
 fn text(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
@@ -436,6 +400,13 @@ fn no_longer_valid() -> AppError {
 mod tests {
     use super::launch_args;
 
+    #[tokio::test]
+    async fn a_known_places_game_comes_from_the_cache() {
+        super::UNIVERSE_OF.lock().unwrap().insert(5, Some(77));
+        let api = crate::roblox_api::Client::new(std::sync::Arc::new(|_, _| {}));
+        assert_eq!(super::universe_of(&api, 5).await.unwrap(), Some(77));
+    }
+
     #[test]
     fn launch_args_are_plain_words() {
         assert_eq!(launch_args("").unwrap(), Vec::<String>::new());
@@ -450,7 +421,6 @@ mod tests {
         assert!(launch_args(&"x ".repeat(33)).is_err(), "33 words");
         assert!(launch_args(&"x".repeat(513)).is_err());
         assert!(launch_args(&"x".repeat(512)).is_ok());
-        // The message never echoes what was typed, beyond the one refused character.
         let e = launch_args("secret&").unwrap_err().to_string();
         assert!(!e.contains("secret") && e.contains('&'), "{e}");
     }

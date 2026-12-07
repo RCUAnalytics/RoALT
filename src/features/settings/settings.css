@@ -1,6 +1,4 @@
-/* Settings' screen, and the settings kit's rows (Performance and Discord draw them too). */
 @layer views {
-  /* Settings' page: a list of its blocks at the side, which stays put, and every block in one scroll. */
   .set-map {
     display: grid;
     grid-template-columns: clamp(172px, 22%, 216px) minmax(0, 1fr);
@@ -9,18 +7,14 @@
     max-width: 1120px;
     margin-inline: auto;
   }
-  /* Goals are sentences: their list gets a wider column. */
   .set-map[data-by="goals"] {
     grid-template-columns: clamp(216px, 30%, 288px) minmax(0, 1fr);
   }
   .set-side {
     position: sticky;
-    /* Measured from inside the page's padding, so 0 holds it where it starts. */
     top: 0;
     display: grid;
     gap: 8px;
-    /* The window less the title bar and the page's padding; past that the list scrolls by itself.
-       The 2px keep focus rings inside that scroll. */
     max-height: calc(100vh - var(--titlebar-h) - var(--page-pt) - 16px);
     margin: -2px;
     padding: 2px;
@@ -39,7 +33,6 @@
     display: grid;
     gap: 1px;
   }
-  /* 34px: the eleven goals then fit the smallest window (600px tall) without scrolling. */
   .set-nav-item {
     display: flex;
     align-items: center;
@@ -68,7 +61,6 @@
     background: var(--surface-3);
     color: var(--fg);
   }
-  /* An area's groups, under it while the page is in that area. */
   .set-nav-subs {
     display: grid;
     gap: 1px;
@@ -93,7 +85,6 @@
     font-weight: 500;
   }
 
-  /* A part of the page (an area, a goal): its title, then its groups. */
   .set-area + .set-area {
     margin-top: 56px;
   }
@@ -103,8 +94,12 @@
   .set-goal-head {
     margin-bottom: 24px;
   }
+  .set-area > .set-section {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 400px;
+    overflow-clip-margin: 8px;
+  }
 
-  /* A group: its heading, then one panel of rows. More room above a heading than below it. */
   .set-section + .set-section {
     margin-top: 32px;
   }
@@ -116,8 +111,6 @@
     padding: 4px;
   }
 
-  /* A row: its words at the start, its control at the end, wrapping under the words when narrow.
-     Concentric with the panel: 16px outside, 4px padding, 12px here. */
   .set-row {
     position: relative;
     padding: 14px;
@@ -181,7 +174,11 @@
     display: none;
   }
 
-  /* "More about": a quiet chevron after the hint; its text opens to its height under the row. */
+  .risk-tag {
+    display: inline-flex;
+    max-width: 100%;
+    border-radius: var(--r-pill);
+  }
   .set-more-btn {
     display: inline-grid;
     place-items: center;
@@ -214,7 +211,6 @@
     text-wrap: pretty;
   }
 
-  /* Rows that depend on this one: indented, one surface step up. */
   .set-subs-pad {
     padding-top: 12px;
     padding-inline-start: 16px;
@@ -241,11 +237,9 @@
     color: var(--fg-2);
   }
 
-  /* Search results: groups spaced like an area's (inside each item, so a leaving one folds whole). */
   .set-results > * + * > .set-section {
     padding-top: 32px;
   }
-  /* A hit in another view: the whole row goes there. */
   .set-link {
     display: flex;
     align-items: center;
@@ -280,7 +274,6 @@
     color: var(--fg);
   }
 
-  /* Accent swatches. The ring that marks the pick is one element that travels between them. */
   .set-swatches {
     display: flex;
     flex-wrap: wrap;
@@ -297,13 +290,11 @@
     border-radius: var(--r-pill);
     pointer-events: none;
   }
-  /* The swatches keep their own colours there, the ring with them: a system one, so it shows. */
   @media (forced-colors: active) {
     .set-ring {
       border-color: Highlight;
     }
   }
-  /* Monochrome: half white, half ink, in either theme. */
   .set-mono {
     background: var(--fg);
   }
@@ -334,7 +325,6 @@
     outline-offset: 2px;
   }
 
-  /* A built-in theme's chip: its ground, text and accent as three dots. */
   .look-dots {
     display: inline-flex;
   }
@@ -347,7 +337,6 @@
   .look-dots i + i {
     margin-inline-start: -3px;
   }
-  /* The custom look's parts, under its row: swatch, name and a reset, in as many columns as fit. */
   .look-editor {
     display: grid;
     gap: 12px;
@@ -396,7 +385,6 @@
     gap: 7px;
   }
 
-  /* The import's report: four counts in one well. */
   .set-report {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -409,7 +397,6 @@
     letter-spacing: -0.02em;
   }
 
-  /* Shortcuts: two lists side by side when there is room, rows apart by hairlines. */
   .set-keys {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));

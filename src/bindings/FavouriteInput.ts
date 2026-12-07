@@ -2,8 +2,4 @@
 import type { FavouriteOptions } from "./FavouriteOptions";
 import type { LaunchTarget } from "./LaunchTarget";
 
-export type FavouriteInput = { id?: number, name: string, target: LaunchTarget, accountIds: Array<number>, inTray: boolean, 
-/**
- * Left out: an edit keeps what the favourite has, a new one gets the defaults.
- */
-options?: FavouriteOptions, };
+export type FavouriteInput = { id?: number, name: string, target: LaunchTarget, accountIds: Array<number>, inTray: boolean, options?: FavouriteOptions, };

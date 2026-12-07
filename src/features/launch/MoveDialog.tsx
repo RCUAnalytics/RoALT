@@ -6,9 +6,6 @@ import { ConfirmDialog } from "../../ui/Dialog";
 import { accountName } from "../accounts/shared";
 import { isLive } from "./Running";
 
-/** A launch of an account that is already playing: asked first, then `go` gets its client's id
- * (`launchOne`'s `moveFrom`), which closes before it launches again. Render `dialog` beside the
- * button. `liveOf`: the account's playing client, if it has one. */
 export function useMoveConfirm() {
   const instances = useInstances().data ?? [];
   const [asking, setAsking] = useState<{ account: AccountSummary; go: (moveFrom: string) => void } | null>(null);
@@ -21,7 +18,6 @@ export function useMoveConfirm() {
       onConfirm={() => {
         const inst = asking && liveOf(asking.account);
         setAsking(null);
-        // Its client may have ended while the question was open: then it is a plain launch.
         asking?.go(inst?.id ?? "");
       }}
       title={t("move.title", { name })}

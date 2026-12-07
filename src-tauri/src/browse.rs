@@ -1,15 +1,3 @@
-//! Browse: roblox.com inside the RoALT window, as one stored account at a time. A child webview
-//! (`LABEL`) of the main window on that account's kept profile (`webview::session_profile`), set
-//! up as the sign-in window is (`webview::harden`: no context menu, accelerator keys or password
-//! saving; the account's cookie put in before the first page loads; navigation kept on Roblox and
-//! off Create, `webview::allowed`). It reaches no command: `main_only` refuses every one from a
-//! webview other than the UI's. The UI places it over its own page (`browse_bounds`) and hides it
-//! under its dialogs and menus. A link meant for a new window opens here; downloads are refused.
-//!
-//! It closes (`close`) on an account switch, `browse_close`, the vault locking, quitting and the
-//! account's removal: the cookie it ended with is kept when it still signs in as the same user
-//! (Roblox rotates it, a sign-in again there fixes a dead one), then deleted from the profile.
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,44 +16,33 @@ use crate::webview;
 const LABEL: &str = "browse";
 const ROBLOX: &str = "https://www.roblox.com/";
 
-/// Who Browse is open as, and what to wait for when it closes.
 struct Open {
     account_id: i64,
     user_id: i64,
-    /// Its WebView2 browser process: the profile stays locked until it has exited.
     pid: u32,
     profile: PathBuf,
 }
 
-/// Held while Browse opens or closes, so one never runs into the other.
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
-/// From the moment Browse starts opening until it has closed: its profile is in use.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Browse is open, or still opening or closing.
 pub fn is_open() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-/// `Settings.lock_purchases`, as Browse's request handler reads it (set when Browse opens and when
-/// the setting changes; on by default).
 static LOCK: AtomicBool = AtomicBool::new(true);
 
 pub fn set_lock(on: bool) {
     LOCK.store(on, Ordering::Relaxed);
 }
 
-/// What a page or request would spend.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Spend {
-    /// A purchase at price 0: a free item.
     Free,
     Robux,
-    /// Buying Robux or Premium, billing.
     Money,
 }
 
-/// Roblox's real-money pages (pure): Robux and Premium upgrades, billing, payments.
 fn money_page(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
@@ -75,18 +52,11 @@ fn money_page(url: &Url) -> bool {
         || (matches!(host.as_str(), "www.roblox.com" | "roblox.com") && (under("/upgrades") || under("/premium") || under("/robux")))
 }
 
-/// What a request spends under the purchase lock (pure), for the account with Roblox user id `me`:
-/// None for anything that spends nothing. A Robux purchase (`expectedPrice` in its body, the
-/// website's own buy calls) is Free only at a price of 0. Anything else that costs Robux counts
-/// whatever its body: creating or renaming a community, changing the username, a group payout, accepting a
-/// trade (what it gives isn't in the call). A trade sent or countered spends when this account's
-/// side offers Robux. A body it can't read counts as spending.
 fn spend_of(method: &str, url: &Url, body: Option<&[u8]>, me: i64) -> Option<Spend> {
     use serde_json::Value;
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
-    // Redeeming a gift card or a promo code adds Robux or credit: nothing is spent. Only those two
-    // (turning credit into Robux, `/credit/redeem-robux`, spends).
+    // Gift card and promo code redeems spend nothing; /credit/redeem-robux does.
     if host == "billing.roblox.com" && (path.ends_with("/gamecard/redeem") || path.ends_with("/promocodes/redeem")) {
         return None;
     }
@@ -98,12 +68,10 @@ fn spend_of(method: &str, url: &Url, body: Option<&[u8]>, me: i64) -> Option<Spe
     }
     let json = || body.and_then(|b| serde_json::from_slice::<Value>(b).ok());
     match host.as_str() {
-        // Renewing a private server's subscription spends each month; turning it off spends nothing.
         "games.roblox.com" if path.starts_with("/v1/vip-servers/") && path.ends_with("/subscription") => {
             let off = json().and_then(|v| v.get("active").and_then(Value::as_bool)) == Some(false);
             return Some(if off { Spend::Free } else { Spend::Robux });
         }
-        // Creating a community, renaming one (100 Robux), paying out.
         "groups.roblox.com" if path == "/v1/groups/create" || path.ends_with("/name") || path.contains("/payouts") => return Some(Spend::Robux),
         "auth.roblox.com" if path.ends_with("/username") => return Some(Spend::Robux),
         "trades.roblox.com" if path.ends_with("/accept") => return Some(Spend::Robux),
@@ -116,7 +84,6 @@ fn spend_of(method: &str, url: &Url, body: Option<&[u8]>, me: i64) -> Option<Spe
                 let offers = v.get("offers")?.as_array()?;
                 offers.iter().find(|o| o.get("userId").and_then(Value::as_i64) == Some(me))?.get("robux").and_then(Value::as_i64)
             };
-            // Only a readable offer of 0 Robux from this account passes.
             return if json().and_then(mine) == Some(0) { None } else { Some(Spend::Robux) };
         }
         _ => {}
@@ -130,15 +97,12 @@ fn spend_of(method: &str, url: &Url, body: Option<&[u8]>, me: i64) -> Option<Spe
     Some(if price == Some(0) { Spend::Free } else { Spend::Robux })
 }
 
-/// Roblox's Log Out (pure): it ends the very session RoALT keeps for the account (Browse runs on
-/// the stored cookie), so it is never sent from Browse, lock or not.
 fn signs_out(method: &str, url: &Url) -> bool {
     method.eq_ignore_ascii_case("POST")
         && url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("auth.roblox.com"))
         && matches!(url.path().to_ascii_lowercase().as_str(), "/v1/logout" | "/v2/logout")
 }
 
-/// `browse://blocked`: what Browse just refused, for the UI to say.
 #[derive(Serialize, TS, Clone, Copy, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -149,7 +113,6 @@ pub enum BrowseBlocked {
     SignOut,
 }
 
-/// Where Browse's page goes, in the main window's logical pixels (the UI's CSS pixels).
 #[derive(Deserialize, TS, Clone, Copy, Debug)]
 #[ts(export)]
 pub struct PaneRect {
@@ -159,28 +122,22 @@ pub struct PaneRect {
     pub height: f64,
 }
 
-/// `browse://page`: the page Browse finished loading.
 #[derive(Serialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BrowsePage {
     pub account_id: i64,
-    /// Path and query on www.roblox.com, like "games/123/x" or "search/users?keyword=bob".
     pub path: String,
 }
 
-/// The card RoALT shows on a player's profile in Browse (`browse_card.js`).
 const CARD_JS: &str = include_str!("browse_card.js");
 
-/// What the profile card shows, in the UI's language: label/value rows, a note, the most
-/// valuable limiteds. Only text: the page script puts it in with `textContent`.
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PageCard {
     pub user_id: i64,
     pub title: String,
-    /// The collapse button's label.
     pub toggle: String,
     pub rows: Vec<(String, String)>,
     pub note: Option<String>,
@@ -189,7 +146,6 @@ pub struct PageCard {
 }
 
 impl PageCard {
-    /// Kept small whatever the UI sends.
     fn clipped(mut self) -> Self {
         let cut = |s: &mut String| *s = s.chars().take(120).collect();
         self.rows.truncate(20);
@@ -208,18 +164,14 @@ impl PageCard {
     }
 }
 
-/// Shows `card` on Browse's profile page (None: takes it away). Ignored when Browse is closed,
-/// or the page shows another profile by now (the script checks).
 #[tauri::command]
 pub fn browse_card(app: AppHandle, card: Option<PageCard>) -> Result<()> {
     let Some(wv) = app.get_webview(LABEL) else { return Ok(()) };
     let json = serde_json::to_string(&card.map(PageCard::clipped)).map_err(|e| AppError::Internal(e.to_string()))?;
-    // JSON is a JS expression: no string of the card's can become code.
     wv.eval(format!("window.__roaltCard&&window.__roaltCard({json})"))?;
     Ok(())
 }
 
-/// Browse's page buttons.
 #[derive(Deserialize, TS, Clone, Copy, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -229,8 +181,6 @@ pub enum BrowseNav {
     Reload,
 }
 
-/// A path on www.roblox.com as a page Browse may show (pure): the same host, and `allowed`
-/// (never Create).
 fn page_url(path: &str) -> Result<Url> {
     let refused = || AppError::Invalid(tr!("That page isn't available in Browse."));
     let url = Url::parse(ROBLOX).and_then(|base| base.join(path.trim_start_matches('/'))).map_err(|_| refused())?;
@@ -240,14 +190,11 @@ fn page_url(path: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// What the UI shows for a page: its path and query on Roblox (pure).
 fn path_of(url: &Url) -> String {
     let path = url.path().trim_start_matches('/');
     url.query().map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"))
 }
 
-/// Shows www.roblox.com/`path` as `account_id` at `rect` (first opening it, or moving it over from
-/// another account). Returns once the page is on its way.
 #[tauri::command]
 pub async fn browse_open(app: AppHandle, s: State<'_, App>, account_id: i64, path: String, rect: PaneRect) -> Result<()> {
     if s.vault.is_locked() {
@@ -257,16 +204,11 @@ pub async fn browse_open(app: AppHandle, s: State<'_, App>, account_id: i64, pat
     let a = s.db.account(account_id)?;
     let cookie = crate::launcher::account_cookie(&s, account_id)?;
     let data_dir = s.data_dir.clone();
-    // Off the async threads: making the webview waits for the main thread, closing one waits for
-    // its browser process.
     tauri::async_runtime::spawn_blocking(move || open(&app, &data_dir, a.id, a.user_id, cookie, url, rect)).await?
 }
 
-/// The UI shows Browse's page (`browse_bounds`). The main window going to the tray or minimizing
-/// hides the page too; coming back shows it again only if so.
 static PANE_SHOWN: AtomicBool = AtomicBool::new(false);
 
-/// Moves Browse's page to `rect`, and shows or hides it (under a dialog, on another view).
 #[tauri::command]
 pub fn browse_bounds(app: AppHandle, rect: PaneRect, shown: bool) -> Result<()> {
     let Some(wv) = app.get_webview(LABEL) else { return Ok(()) };
@@ -276,7 +218,6 @@ pub fn browse_bounds(app: AppHandle, rect: PaneRect, shown: bool) -> Result<()> 
     Ok(())
 }
 
-/// The main window went to the tray or minimized (`shown` false), or is back.
 pub fn window_shown(app: &AppHandle, shown: bool) {
     let Some(wv) = app.get_webview(LABEL) else { return };
     if let Err(e) = if shown && PANE_SHOWN.load(Ordering::Relaxed) { wv.show() } else { wv.hide() } {
@@ -304,7 +245,6 @@ pub fn browse_nav(app: AppHandle, action: BrowseNav) -> Result<()> {
     Ok(())
 }
 
-/// Closes Browse, keeping the cookie it ended with (`close`).
 #[tauri::command]
 pub async fn browse_close(app: AppHandle) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || close(&app)).await?;
@@ -317,19 +257,15 @@ fn place(wv: &Webview, rect: PaneRect) -> Result<()> {
     Ok(())
 }
 
-/// Blocking (never on the main thread): the webview needs it free.
 fn open(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cookie: Secret, url: Url, rect: PaneRect) -> Result<()> {
     let mut slot = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    // Waited behind a lock's close: the vault is locked now, and nothing opens over its screen.
     if app.state::<App>().vault.is_locked() {
         return Err(AppError::Locked);
     }
     if slot.as_ref().is_some_and(|o| o.account_id == account_id)
         && let Some(wv) = app.get_webview(LABEL)
     {
-        // Shown by the UI's next bounds, once Browse is still on screen with nothing over it.
         place(&wv, rect)?;
-        // Back on Browse with its page still there: it stays as it was, not loaded again.
         if wv.url().ok().as_ref() != Some(&url) {
             wv.navigate(url)?;
         }
@@ -353,8 +289,6 @@ fn open(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cookie:
 
 fn create(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cookie: Secret, url: Url, rect: PaneRect) -> Result<Open> {
     let profile = webview::session_profile(data_dir, account_id);
-    // Marked with nothing open: left by a crash or a removal that failed (maybe of an earlier
-    // account with this id), so nothing of it is reused.
     if profile.join(webview::OPEN_MARK).exists() {
         webview::remove_profile(&profile);
     }
@@ -364,7 +298,6 @@ fn create(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cooki
         set_lock(v.lock_purchases);
     }
     let (links, pages, refused) = (app.clone(), app.clone(), app.clone());
-    // Blank first, so nothing loads from Roblox before the cookie is in place.
     let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(webview::parse_url("about:blank")?))
         .data_directory(profile.clone())
         .incognito(false)
@@ -385,7 +318,6 @@ fn create(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cooki
             webview::allowed(url)
         })
         .on_new_window(move |url, _| {
-            // A new window or tab would be out of RoALT's hands: the link opens here instead.
             if webview::allowed(&url)
                 && let Some(wv) = links.get_webview(LABEL)
                 && let Err(e) = wv.navigate(url)
@@ -397,21 +329,16 @@ fn create(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cooki
         .on_download(|_, _| false)
         .on_page_load(move |_, p| {
             if p.event() == PageLoadEvent::Finished && p.url().host_str() == Some("www.roblox.com") {
-                // Browsing is using RoALT: the master password's auto-lock waits.
                 pages.state::<App>().vault.touch();
                 let _ = pages.emit("browse://page", BrowsePage { account_id, path: path_of(p.url()) });
             }
         });
     let wv = window.add_child(builder, LogicalPosition::new(rect.x, rect.y), LogicalSize::new(rect.width.max(1.0), rect.height.max(1.0)))?;
     let set_up = || -> Result<u32> {
-        // Hidden until the UI shows it: Browse may be gone, or a dialog up, by the time this returns.
         PANE_SHOWN.store(false, Ordering::Relaxed);
         wv.hide()?;
-        // On this blocking thread: not an async one, so waiting here is allowed.
         let card = zeroize::Zeroizing::new(CARD_JS.to_owned());
         let pid = tauri::async_runtime::block_on(webview::harden(&wv, Some(cookie), Some(card), false))?;
-        // A Google / Apple sign-in left in this profile goes before the page loads (the account's
-        // own cookie, just put in, stays).
         webview::clear_cookies(&wv, false);
         watch_play(&wv, app.clone(), account_id)?;
         watch_page(&wv, app.clone(), account_id)?;
@@ -420,19 +347,13 @@ fn create(app: &AppHandle, data_dir: &Path, account_id: i64, user_id: i64, cooki
         Ok(pid)
     };
     let pid = set_up().inspect_err(|_| {
-        // Half set up (no purchase lock, maybe): it goes. The profile stays marked: the next start
-        // deletes it.
         let _ = wv.close();
     })?;
     watch_cookie(app.clone(), account_id, user_id, pid);
     Ok(Open { account_id, user_id, pid, profile })
 }
 
-/// Play or Join on a Roblox page starts the client through a `roblox-player:` link: Browse never
-/// lets it out (the system would start Roblox past RoALT, with the page's own ticket). It is
-/// cancelled, and its target goes to the UI (`browse://play`), which launches the account through
-/// RoALT. Top-frame links show in NavigationStarting (which `harden` cancels), others in
-/// LaunchingExternalUriScheme (WebView2 1.0.1518+), which also keeps every other app's link in.
+/// Top-frame `roblox-player:` links show in NavigationStarting, others only in LaunchingExternalUriScheme (WebView2 1.0.1518+).
 fn watch_play(wv: &Webview, app: AppHandle, account_id: i64) -> Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_18;
     use webview2_com::{LaunchingExternalUriSchemeEventHandler, NavigationStartingEventHandler, take_pwstr};
@@ -472,9 +393,7 @@ fn watch_play(wv: &Webview, app: AppHandle, account_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Roblox moves between many of its pages in place (a search result to a profile): no page load
-/// says so, only WebView2's SourceChanged. Each new address goes to the UI as `browse://page`, as a
-/// finished load does, so the toolbar knows a game or profile is up.
+/// Roblox changes pages in place: only WebView2's SourceChanged says so.
 fn watch_page(wv: &Webview, app: AppHandle, account_id: i64) -> Result<()> {
     use webview2_com::{SourceChangedEventHandler, take_pwstr};
     use windows::core::PWSTR;
@@ -506,10 +425,6 @@ fn watch_page(wv: &Webview, app: AppHandle, account_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// The purchase lock on Browse's page: while `LOCK` is on, a request that would spend (`spend_of`,
-/// for user `me`) is answered with an empty 403 before it leaves, so Roblox's page shows its own
-/// "failed". Log Out (`signs_out`) is answered so always. Only the hosts Roblox spends or signs
-/// out through are watched; a body is read only for POST and PATCH while the lock is on.
 fn guard_purchases(wv: &Webview, app: AppHandle, me: i64) -> Result<()> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, ICoreWebView2_2};
     use webview2_com::{WebResourceRequestedEventHandler, take_pwstr};
@@ -520,7 +435,6 @@ fn guard_purchases(wv: &Webview, app: AppHandle, me: i64) -> Result<()> {
         let r = unsafe {
             pv.controller().CoreWebView2().and_then(|core| {
                 let env = core.cast::<ICoreWebView2_2>()?.Environment()?;
-                // Not www: its pages are refused before they load (`on_navigation`), and it serves most requests.
                 for host in ["economy", "apis", "games", "catalog", "billing", "groups", "auth", "trades"] {
                     core.AddWebResourceRequestedFilter(&HSTRING::from(format!("https://{host}.roblox.com/*")), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
                 }
@@ -564,8 +478,6 @@ fn guard_purchases(wv: &Webview, app: AppHandle, me: i64) -> Result<()> {
     Ok(())
 }
 
-/// A request body, up to 64 KB (a buy call is a few hundred bytes), rewound after for the request.
-///
 /// # Safety
 /// A live stream, on the thread WebView2 handed it out on.
 unsafe fn read_stream(s: &windows::Win32::System::Com::IStream) -> Vec<u8> {
@@ -586,7 +498,6 @@ unsafe fn read_stream(s: &windows::Win32::System::Com::IStream) -> Vec<u8> {
     out
 }
 
-/// `browse://play`: a Play or Join on Browse's page, for RoALT to launch.
 #[derive(Serialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -595,8 +506,6 @@ pub struct BrowsePlay {
     pub target: crate::model::LaunchTarget,
 }
 
-/// Hands a `roblox-player:` link's target to the UI, once: a page may try twice (a frame, then the
-/// top). Never logs the link: it carries a launch ticket.
 fn play(app: &AppHandle, account_id: i64, uri: &str) {
     static LAST: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
     if !uri.get(..14).is_some_and(|p| p.eq_ignore_ascii_case("roblox-player:")) {
@@ -615,13 +524,10 @@ fn play(app: &AppHandle, account_id: i64, uri: &str) {
     let _ = app.emit("browse://play", BrowsePlay { account_id, target });
 }
 
-/// While this page stays open: once a minute, a cookie that changed (Roblox rotated it, or the
-/// user signed in again there) is kept at once (`keep_session_cookie`), not only when it closes.
 fn watch_cookie(app: AppHandle, account_id: i64, user_id: i64, pid: u32) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
-            // Closed, or open again as another account or page since: this watch is over.
             let still = OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|o| o.pid == pid && o.account_id == account_id);
             let Some(wv) = app.get_webview(LABEL).filter(|_| still) else { return };
             let Ok(Some(now)) = wv.cookies().map(webview::pick_roblosecurity) else { continue };
@@ -634,13 +540,11 @@ fn watch_cookie(app: AppHandle, account_id: i64, user_id: i64, pid: u32) {
     });
 }
 
-/// Closes Browse (blocking: never on the main thread, where `cookies()` would deadlock), keeping
-/// the cookie it ended with when it still signs in as the same user.
+/// Blocking: never on the main thread, where `cookies()` would deadlock.
 pub fn close(app: &AppHandle) {
     close_then(app, || {});
 }
 
-/// `close`, then `then` before Browse can open again (the vault locking).
 pub fn close_then(app: &AppHandle, then: impl FnOnce()) {
     let mut slot = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = slot.take() {
@@ -650,7 +554,6 @@ pub fn close_then(app: &AppHandle, then: impl FnOnce()) {
     then();
 }
 
-/// Closes Browse if it is open as `account_id`, whose row is gone: nothing of it is kept.
 pub fn close_if(app: &AppHandle, account_id: i64) {
     let mut slot = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|o| o.account_id == account_id) {
@@ -661,10 +564,7 @@ pub fn close_if(app: &AppHandle, account_id: i64) {
     }
 }
 
-/// Reads the cookie the page ended with (`keep`: hands it to `keep_session_cookie`), deletes it
-/// from the profile, closes the page and waits for its browser to exit.
 fn end(app: &AppHandle, o: Open, keep: bool) {
-    // A restore while this runs (its cookie check takes seconds) must not show the closing page.
     PANE_SHOWN.store(false, Ordering::Relaxed);
     if let Some(wv) = app.get_webview(LABEL) {
         let _ = wv.hide();
@@ -675,8 +575,6 @@ fn end(app: &AppHandle, o: Open, keep: bool) {
                 Err(e) => log::warn!("could not read Browse's cookies for account {}: {e}", o.account_id),
             }
         }
-        // Unmarked before the page goes: once it is closed a new one can open on this profile, and
-        // its mark must not be removed by this one.
         if webview::clear_cookies(&wv, true) {
             webview::mark_closed(&o.profile);
         }
@@ -724,7 +622,6 @@ mod tests {
         let sub = "https://games.roblox.com/v1/vip-servers/7/subscription";
         assert_eq!(spend("PATCH", sub, Some(br#"{"active":true,"price":100}"#)), Some(Spend::Robux));
         assert_eq!(spend("PATCH", sub, Some(br#"{"active":false}"#)), Some(Spend::Free));
-        // Robux spent without a buy call: a community, a new username, a payout, a trade.
         assert_eq!(spend("POST", "https://groups.roblox.com/v1/groups/create", Some(b"--multipart--")), Some(Spend::Robux));
         assert_eq!(spend("PATCH", "https://groups.roblox.com/v1/groups/9/name", Some(br#"{"name":"x"}"#)), Some(Spend::Robux), "a rename costs 100");
         assert_eq!(spend("PATCH", "https://groups.roblox.com/v1/groups/9/description", Some(b"{}")), None);

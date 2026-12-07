@@ -284,7 +284,7 @@ and play. You approve every device on the PC, and it's end-to-end encrypted. [Wh
 
 | Area | What you get |
 |---|---|
-| 🔐 **Vault** | DPAPI by default (opens silently). Optional master password with auto-lock after idle, and an optional one-use recovery code for it. Encrypted `.roalt` backups you can export and import: accounts, groups, favourites, and your settings and Discord webhook (restored only when you tick it on import). Copied cookies are kept out of clipboard history and cleared after 30 s. |
+| 🔐 **Vault** | DPAPI by default (opens silently). Optional master password with auto-lock after idle, and an optional one-use recovery code for it. Encrypted `.roalt` backups you can export and import: accounts, groups, favourites, and your settings and Discord webhook (restored only when you tick it on import). Optional automatic backups (Settings › Data) write the same file daily or weekly to a folder you pick and keep the newest few. Copied cookies are kept out of clipboard history and cleared after 30 s. |
 | 👥 **Accounts** | Add through Roblox's sign-in page (passkeys and security keys work), by pasting a cookie, by pasting many cookies at once, by pasting `username:password` lines (Roblox's sign-in opens filled in for each; passwords are never saved), or by importing from Roblox Account Manager (an unlocked `AccountData.json`; its groups come along). A new account goes into the group you have open, or the one you pick. Groups, alias, notes, colour, favourite, drag to reorder; the filter box also searches notes, and **Overrides** lists the accounts with settings of their own. A group can carry **defaults** for its accounts (FPS cap, Full quality, launch arguments, Mute Discord, Bring back, and a new client's limits and anti-AFK): an account's own setting wins, then the first group in the list that sets it, then your settings. **Columns** adds Added, Checked, FPS cap, Playtime, Robux and limiteds value to the list; click a heading to sort by it, **My order** goes back to yours. **Edit…** on a selection changes Full quality, Bring back, Mute Discord, the FPS cap, launch arguments or the group of all of them at once. Presence, Robux, Plus / Premium (legacy), friend and follower counts, join date, email and 2-step status. **Limiteds**: count an account's limited items for their total RAP and the most valuable ones (only when you press Count; with opt-in **Rolimons values**, also their value, demand and trend). "Open on roblox.com" opens Browse as that account. **MAIN** stays out of select-all (a setting). **Export cookies** of the accounts you pick as `username:cookie` lines; the file is deleted after 10 minutes or when RoALT closes. |
 | 🚀 **Play** | Game links, place IDs, `roblox://` links, job IDs, private server links, `roblox.com/share` links (both formats), universes, profiles, `@username`. Join a friend or one of your other accounts. Favourites on the Play page and in the tray; each keeps its accounts and groups (whoever is in a group when it launches), its server mode and FPS cap, and can have a global key of its own. **Recent** offers the games your accounts played last, and **Last played…** the exact servers they were in (a public one rejoins as it was). **Browse games** opens roblox.com as the first picked account; Play or Join there fills in Play instead of launching. `Ctrl+Enter` to launch. An account that's already playing can be picked too: RoALT asks, then moves its client (into the same game, to the emptiest other server). |
 | 🌐 **Browse** | roblox.com inside RoALT, signed in as any account: games, the Marketplace, people search, friends, editing each account's avatar. Play on a game page launches through RoALT (opened from Play's **Browse games**, it fills in Play instead); **Play…** takes the game to the Play page for more accounts, and **Save as favourite** keeps it. **Popular** lists Roblox's charts without the ads; **Limiteds** lists every limited with its RAP, Rolimons value, demand and trend, to search and sort (only with Rolimons values on); **Playtime** shows how long each account spent in each game, and per day for the last 90 days (as bars, and as a CSV file). **Details** on a game (in Popular, Playtime, on a game's page and in Servers) shows its players, visits, favourites, likes, about how many servers run, its age rating, avatar type, places, the owning group's members, passes with their prices and badges with how many players won them. **Player details** on a profile page shows when they joined, where they are now, friends, followers, groups with their role, Roblox badges, the games they made, and their limiteds (RAP, the most valuable, or that the inventory is private). Create isn't there, and **Lock purchases** (on by default) stops spending Robux and buying Robux or Premium while free items still work. |
@@ -337,10 +337,13 @@ and play. You approve every device on the PC, and it's end-to-end encrypted. [Wh
 > The installer isn't code-signed yet, so Windows SmartScreen shows a warning on first run.
 > Click **More info → Run anyway** to install.
 >
-> *(Optional)* To verify the download against `SHA256SUMS.txt` on the release page:
+> *(Optional)* Once RoALT runs, **Settings › About › Verify this copy** compares the installed `RoALT.exe` with
+> the hash the release lists in `SHA256SUMS.txt`. To check by hand, the installer before you run it or the installed app:
 >
 > ```powershell
 > Get-FileHash .\RoALT-Setup-<version>.exe -Algorithm SHA256
+> Get-FileHash "$env:LOCALAPPDATA\Programs\RoALT\RoALT.exe" -Algorithm SHA256
+> gh attestation verify .\RoALT-Setup-<version>.exe --repo inspectsoftware/RoALT
 > ```
 
 Your accounts and settings live in `%LOCALAPPDATA%\RoALT`. Uninstalling asks whether to keep them
@@ -427,7 +430,7 @@ In **Settings → Launching**, turn on **Auto-rejoin** (and, if you like, **Auto
 
 #### ✅ What RoALT does
 
-- Talks **only** to `*.roblox.com` and `*.rbxcdn.com`, plus GitHub for RoALT updates and for News' list of RoALT releases (each can be turned off; an update downloads from `github.com` and GitHub's `objects.githubusercontent.com` / `release-assets.githubusercontent.com`), RoALT's online counter (`roalt-online.roalt-counterlive.workers.dev`, can be turned off), the Remote relay (`wss://remote.roalt.dev/ws/remote`, only while Remote is on and a device is paired or pairing), `roalt.dev` for the sponsor (can be turned off) and, while Settings › About is open, the supporter names, Rolimons' public item list (only with Rolimons values on), and your Discord webhook. *(Embedded Roblox webviews restrict top-level navigation to Roblox/sign-in hosts; third-party subresources embedded by Roblox's own web pages load as in any browser.)*
+- Talks **only** to `*.roblox.com` and `*.rbxcdn.com`, plus GitHub for RoALT updates and for News' list of RoALT releases (each can be turned off; an update downloads from `github.com` and GitHub's `objects.githubusercontent.com` / `release-assets.githubusercontent.com`), RoALT's online counter (`roalt-online.roalt-counterlive.workers.dev`, can be turned off), the Remote relay (`wss://remote.roalt.dev/ws/remote`, only while Remote is on and a device is paired or pairing), `roalt.dev` for the sponsor (can be turned off) and, while Settings › About is open, the supporter names, Rolimons' public item list (only with Rolimons values on), your Discord webhook, and, only with **Send alerts to paired devices** on and a device that turned alerts on, that device's browser push service (`fcm.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com` or `*.notify.windows.com`). *(Embedded Roblox webviews restrict top-level navigation to Roblox/sign-in hosts; third-party subresources embedded by Roblox's own web pages load as in any browser.)*
 - Encrypts every cookie with **AES-256-GCM** under a key protected by **Windows DPAPI** (stops another PC or Windows user, not software running as you), plus your master password if you set one (locks the key whenever RoALT is locked).
 - Encrypts the **whole database** too (SQLCipher, AES-256), with its own DPAPI-protected key: a copied `roalt.db` can't be read on another PC or Windows account.
 - Signs you in through **Roblox's own page**, in a browser profile of its own that keeps no Roblox, Google or Apple sign-in once the window closes. Besides Roblox, that window opens only Google's and Apple's sign-in pages (`accounts.google.com`, `appleid.apple.com`), when you pick them.
@@ -479,6 +482,9 @@ In **Settings → Launching**, turn on **Auto-rejoin** (and, if you like, **Auto
   the RoALT you run and the installer must be the one signed for that version. It installs silently, and RoALT starts again.
   Roblox clients keep running through it, and the restarted RoALT follows them again (also after you close and reopen
   RoALT). Their limits are lifted while RoALT is closed and set again when it starts.
+- **RoALT's own requests** in Settings › About lists every outside host RoALT itself contacted since it started, by
+  feature, with a count and the last time. Only host names are kept, in memory. Browse (WebView2) and the Roblox client
+  aren't counted. **Verify this copy** asks GitHub for this version's `SHA256SUMS.txt` only when you click Check.
 - **Multi-instance** works by creating one named Windows object before Roblox starts. RoALT also holds Roblox's shared
   sign-in files while its clients run, so clients can't sign each other out.
 - **Limits** go through Windows itself (job objects, priority, affinity). RoALT only ever opens a client with the
@@ -522,6 +528,16 @@ In **Settings → Launching**, turn on **Auto-rejoin** (and, if you like, **Auto
   game through taps and launches, so give it only to your own devices; and whoever runs the server that serves the
   dashboard could serve changed code to browsers already paired. Never show the QR code or the pairing code on a
   stream or to anyone. More in [the Remote threat model](docs/REMOTE_THREAT_MODEL.md).
+- **Alerts to paired devices (opt-in, off by default).** With **Send alerts to paired devices** on in Settings › Remote,
+  a device that turns on **Alerts on this device** in the dashboard gets the alerts picked under Discord as
+  notifications, also with no webhook set and while RoALT is locked. The device gives the PC its push address and keys
+  over the encrypted Remote channel; RoALT stores them in its encrypted database and deletes them with the device. Each
+  alert is end-to-end encrypted to that device (Web Push, RFC 8291) and posted by the PC straight to the device's push
+  service: Google (`fcm.googleapis.com`), Mozilla (`updates.push.services.mozilla.com`), Apple (`web.push.apple.com`)
+  or Microsoft (`*.notify.windows.com`). That service can't read the alert, but it sees your PC's IP address and when
+  alerts are sent. One browser uses one push address for all your PCs, so PCs you paired could tell they reach the same
+  device. The dashboard keeps the last 50 alerts in the browser. On iPhone and iPad, alerts work only from the
+  dashboard added to the Home Screen.
 - **Rolimons values (opt-in, off by default).** While counting or with Browse › Limiteds open, RoALT downloads Rolimons' public item list from
   `api.rolimons.com` (at most every 30 minutes) with only `RoALT/<version>` as its user agent, and keeps it in the
   database. Nothing about you or your accounts is sent. Rolimons isn't part of Roblox, and its terms don't allow
@@ -591,6 +607,22 @@ password. The code works once and you get a new one. It's optional: make one whe
 
 Without a code the password can't be recovered: that is what makes it safe. Remove the data folder
 (`%LOCALAPPDATA%\RoALT`) and add your accounts again, or import a `.roalt` backup whose password you know.
+
+</details>
+
+<details>
+<summary><b>An update went wrong. Can I get my old data back?</b></summary>
+<br>
+
+Before an update changes the database, RoALT copies it to `%LOCALAPPDATA%\RoALT\snapshots` as
+`roalt-v<version>-<date>-<time>.db` with its `.db.key` beside it, and keeps the newest 3. To go back to one:
+
+1. Quit RoALT (tray icon › Quit) and install the RoALT release you used before the update.
+2. In `%LOCALAPPDATA%\RoALT`, move `roalt.db`, `roalt.db-wal`, `roalt.db-shm` and `roalt.db.key` somewhere safe.
+3. Copy the snapshot and its key in, renamed to `roalt.db` and `roalt.db.key`, and start RoALT.
+
+A snapshot opens only for the same Windows user on the same PC, and with the master password you had then.
+Changing the master password, the vault mode or the recovery code deletes every snapshot.
 
 </details>
 
@@ -728,8 +760,8 @@ npm run tauri dev        # run the app with hot reload
 | `npm run build` | Type-checks and builds the UI into `dist/`. |
 | `npm run bindings` | Regenerates the TypeScript types in `src/bindings/` from the Rust types. Run it after changing a `#[ts(export)]` type. |
 | `powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1` | Release build plus installer: `dist-installer\RoALT-Setup-<version>.exe` and its SHA-256. |
-| `…\build-installer.ps1 -Dev` | Also keeps `installers\RoALT-Setup-<version>-dev-<stamp>.exe`, one per change. |
-| `…\build-installer.ps1 -Qa` | The QA team's build, `installers\RoALT-Setup-<version>-qa-<stamp>.exe`: as `-Dev`, and the first-run setup replays every time RoALT starts. |
+| `…\build-installer.ps1 -Dev` | Also copies it to your Downloads folder as `RoALT-Setup-<version>-dev-<stamp>.exe`, one per change, and keeps its exe and PDB in `installers\<that name>-symbols\`. |
+| `…\build-installer.ps1 -Qa` | The QA team's build, `RoALT-Setup-<version>-qa-<stamp>.exe` in Downloads: as `-Dev`, and the first-run setup replays every time RoALT starts. |
 
 > [!TIP]
 > Set `ROALT_DATA_DIR` to a scratch folder to run a build without touching your real accounts.
@@ -759,7 +791,7 @@ npm run tauri dev        # run the app with hot reload
 ├─ web/remote/             Remote dashboard (remote.roalt.dev), deployed apart from the app
 ├─ server/                 online-counter/ (Cloudflare Worker) · remote-relay/ (Remote's relay, Docker)
 ├─ installer/RoALT.iss     Inno Setup script
-├─ scripts/                build-installer.ps1 · check-i18n.mjs · test-*.mjs
+├─ scripts/                build-installer.ps1 · check-i18n.mjs · check-ipc.mjs · test-*.mjs
 ├─ docs/                   images/ · research/fixtures/ (recorded Roblox responses the tests read, no real cookies)
 └─ .github/workflows/      ci.yml · release.yml · winget.yml
 ```
@@ -771,7 +803,8 @@ npm run tauri dev        # run the app with hot reload
 ```powershell
 npm run typecheck                              # TypeScript
 npm run i18n:check                             # every language has every text
-npm run test:sounds; npm run test:news; npm run test:liquid; npm run test:look
+npm run test:sounds; npm run test:news; npm run test:checkup; npm run test:liquid; npm run test:look; npm run test:mask
+npm run test:selection; npm run test:palette; npm run test:undo; npm run test:suggest; npm run test:risk
 cd src-tauri
 cargo test --locked                            # Rust unit tests
 cargo clippy --all-targets --locked -- -D warnings

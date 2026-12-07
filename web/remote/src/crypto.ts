@@ -1,8 +1,3 @@
-/**
- * End-to-end cryptography matching `src-tauri/src/remote/crypto.rs` byte-for-byte.
- * Uses native WebCrypto (`SubtleCrypto`) P-256 ECDH + ECDSA SHA-256 + HKDF-SHA256 + AES-256-GCM.
- */
-
 export const FRAME_HANDSHAKE = 0x01;
 export const FRAME_DATA = 0x02;
 export const DIR_PC_TO_VIEWER = 0x01;
@@ -68,14 +63,12 @@ export function concat(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** Generates a persistent non-extractable ECDSA P-256 identity keypair (safe to store in IndexedDB). */
 export async function generateIdentityKeyPair(): Promise<{ keyPair: CryptoKeyPair; publicKeyRaw: Uint8Array }> {
   const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
   return { keyPair, publicKeyRaw: raw };
 }
 
-/** Generates an ephemeral P-256 ECDH keypair for one session or manual pairing. */
 export async function generateEphemeralEcdh(): Promise<{ keyPair: CryptoKeyPair; publicKeyRaw: Uint8Array }> {
   const keyPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
@@ -86,7 +79,6 @@ function handshakeTranscript(role: number, pcId: string, deviceId: string, ephem
   return concat(HANDSHAKE_DOMAIN, new Uint8Array([role]), uuidToBytes(pcId), uuidToBytes(deviceId), ephemPub);
 }
 
-/** Builds a 130-byte handshake frame: `[0x01][ephem_pub: 65B][ecdsa_sig: 64B]`. */
 export async function buildHandshake(
   staticSignKey: CryptoKey,
   ephemPub: Uint8Array,
@@ -99,7 +91,6 @@ export async function buildHandshake(
   return concat(new Uint8Array([FRAME_HANDSHAKE]), ephemPub, sig);
 }
 
-/** Verifies a 130-byte handshake frame from the peer and returns its 65-byte ephemeral public key. */
 export async function verifyHandshake(
   peerStaticPubRaw: Uint8Array,
   frame: Uint8Array,
@@ -141,7 +132,6 @@ function nonceAndAad(dir: number, seq: bigint): { nonce: Uint8Array; aad: Uint8A
   return { nonce, aad };
 }
 
-/** Bidirectional AES-256-GCM session cipher with replay protection. */
 export class SessionCipher {
   private txSeq = 1n;
   private rxSeqNext = 1n;
@@ -210,7 +200,6 @@ async function sha256(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", asBuf(data)));
 }
 
-/** Pairing transcript hash; must match `pair_transcript` in crypto.rs (QR passes empty ephemerals). */
 export async function pairTranscript(
   mode: number,
   pairId: string,
@@ -223,7 +212,6 @@ export async function pairTranscript(
   return sha256(concat(PAIR_TRANSCRIPT_DOMAIN, new Uint8Array([mode, id.length]), id, pcEphemPub, browserEphemPub, nonce));
 }
 
-/** Commitment to the browser's ephemeral key, sent before it sees the PC's ephemeral key. */
 export async function pairCommit(browserEphemPub: Uint8Array, nonce: Uint8Array): Promise<Uint8Array> {
   return sha256(concat(PAIR_COMMIT_DOMAIN, browserEphemPub, nonce));
 }
@@ -246,7 +234,6 @@ function pairBlobAad(dir: number, pairId: string): Uint8Array {
   return concat(PAIR_BLOB_DOMAIN, new Uint8Array([dir]), enc.encode(pairId));
 }
 
-/** Seals a pairing payload for one direction (`DIR_VIEWER_TO_PC` or `DIR_PC_TO_VIEWER`). */
 export async function sealPairBlob(key: CryptoKey, dir: number, pairId: string, plaintext: Uint8Array): Promise<string> {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(
@@ -265,7 +252,6 @@ export async function openPairBlob(key: CryptoKey, dir: number, pairId: string, 
   );
 }
 
-/** Proves this browser holds `devicePub`'s private key for this pairing transcript (64-byte P1363). */
 export async function signDeviceBinding(
   deviceSignKey: CryptoKey,
   transcript: Uint8Array,
@@ -276,7 +262,6 @@ export async function signDeviceBinding(
   return new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, deviceSignKey, asBuf(msg)));
 }
 
-/** Checks the PC's signature binding its static key `pcPub` to this pairing transcript. */
 export async function verifyPcBinding(
   pcPub: Uint8Array,
   transcript: Uint8Array,

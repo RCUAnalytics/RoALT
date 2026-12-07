@@ -1,32 +1,17 @@
-//! RoALT's own updates (Roblox's are `launcher::update`).
-//!
-//! - Check: `GET api.github.com/repos/inspectsoftware/RoALT/releases/latest` (published releases
-//!   only, never a draft or prerelease) at start and every 6 h while `self_update` is on,
-//!   or on Check now. A `vX.Y.Z` tag newer than this build (`newer`: never the same or older)
-//!   with the assets `RoALT-Setup-X.Y.Z.exe` and `.exe.sig` is an update; `app://update` says so.
-//! - Install (`install`, only on the user's click): asks GitHub again, downloads both (https only,
-//!   from github.com, redirected only to GitHub's asset hosts; ≤ 200 MB and ≤ 4 KB) into a fresh
-//!   temp folder, write-locks the installer, reads it back through that handle and checks the
-//!   ECDSA P-256 / SHA-256 signature of `RoALT-Setup-X.Y.Z.exe\n` followed by exactly those bytes
-//!   against `PUBLIC_KEY` (Windows CNG): the version is signed too, so an older installer can't
-//!   pass as a newer one. Only then, and if no launch or Roblox install started meanwhile, runs it
-//!   silently with `/RELAUNCH` (RoALT.iss starts RoALT again afterwards) and
-//!   quits, so its files can be replaced. The folder is left to the installer; the next start
-//!   deletes it.
-
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use reqwest::Url;
 use reqwest::header::ACCEPT;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_FLAGS,
@@ -37,31 +22,29 @@ use windows::core::{Owned, PCWSTR};
 
 use crate::App;
 use crate::error::{AppError, Result};
-use crate::launcher::update::{FILE_SHARE_READ, TempDir, blocking};
-use crate::model::AppUpdate;
+use crate::commands::{blocking, lock};
+use crate::launcher::update::{FILE_SHARE_READ, TempDir};
+use crate::model::{AppUpdate, CopyCheck, CopyState, Feature};
 
 pub const UPDATE_EVENT: &str = "app://update";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-/// An indev build (`build-installer.ps1 -Dev`): its code is newer than the published release its
-/// version trails, so it never offers that release, which would replace it with older code.
 const DEV: bool = option_env!("ROALT_DEV").is_some();
 const LATEST: &str = "https://api.github.com/repos/inspectsoftware/RoALT/releases/latest";
+const TAGGED: &str = "https://api.github.com/repos/inspectsoftware/RoALT/releases/tags/v";
+const SUMS: &str = "SHA256SUMS.txt";
+const APP_EXE: &str = "RoALT.exe";
+const MAX_SUMS: u64 = 16_000;
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_JSON: u64 = 1_000_000;
 const MAX_INSTALLER: u64 = 200_000_000;
 const MAX_SIG: u64 = 4_096;
-/// Where release assets may come from: github.com, then GitHub's redirect to its storage.
 const ASSET_HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
 const TEMP_PREFIX: &str = "roalt-update-";
-/// Inno Setup's silent install; `/RELAUNCH` is RoALT.iss's own: start RoALT when done.
 const INSTALLER_ARGS: [&str; 5] = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH"];
-/// The release signing key (P-256, uncompressed X‖Y): its private half is the `ROALT_UPDATE_KEY`
-/// secret of the release workflow, never in this repository.
 const PUBLIC_KEY: &str = "75e2530761806230914528bcedce3565121808e8576bf27eb82864485f7e5cc3031aecb007e08d37cb04bd67809c9b06c901ce058794e536ea6b71a406908623";
 
 #[derive(Default)]
 pub struct SelfUpdater {
-    /// The newer version the last check found.
     available: Mutex<Option<String>>,
     installing: AtomicBool,
 }
@@ -76,7 +59,6 @@ impl SelfUpdater {
     }
 }
 
-/// A newer release and where its signed installer is.
 #[derive(Debug, PartialEq)]
 pub struct Release {
     pub version: String,
@@ -101,8 +83,6 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// `X.Y.Z` (numbers without leading zeros), optionally `-prerelease`, as an ordering key: a
-/// prerelease sorts before its release. None for anything else (build metadata included).
 fn version_key(s: &str) -> Option<(u64, u64, u64, bool)> {
     let (core, pre) = match s.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -121,16 +101,13 @@ fn version_key(s: &str) -> Option<(u64, u64, u64, bool)> {
     parts.next().is_none().then_some(key)
 }
 
-/// The version of `tag` (`vX.Y.Z`, no prerelease) when it is newer than `current`; never the same
-/// or an older one, nor anything when `current` can't be read.
 pub fn newer(current: &str, tag: &str) -> Option<String> {
     let v = tag.strip_prefix('v')?;
     let new = version_key(v).filter(|k| k.3)?;
     (new > version_key(current)?).then(|| v.to_owned())
 }
 
-/// `url` is https on the default port, without credentials, on one of `hosts`.
-fn allowed(url: &Url, hosts: &[&str]) -> bool {
+pub(crate) fn allowed(url: &Url, hosts: &[&str]) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
@@ -138,8 +115,6 @@ fn allowed(url: &Url, hosts: &[&str]) -> bool {
         && url.host_str().is_some_and(|h| hosts.contains(&h))
 }
 
-/// The update in a releases/latest answer for a build at `current`: None when there is nothing
-/// newer; Err when there is, but without its installer and signature on github.com.
 pub fn pick(body: &[u8], current: &str) -> Result<Option<Release>> {
     let l: Latest = serde_json::from_slice(body).map_err(|e| {
         log::debug!("update: GitHub answer unreadable: {e}");
@@ -167,7 +142,57 @@ pub fn pick(body: &[u8], current: &str) -> Result<Option<Release>> {
     }
 }
 
-/// Standard base64 with `=` padding (surrounding whitespace ignored); None when malformed.
+fn sums_url(body: &[u8]) -> Result<Option<String>> {
+    let l: Latest = serde_json::from_slice(body).map_err(|e| {
+        log::debug!("verify: GitHub answer unreadable: {e}");
+        failed(tr!("GitHub's answer couldn't be read."))
+    })?;
+    Ok(l.assets
+        .into_iter()
+        .find(|a| a.name == SUMS)
+        .map(|a| a.browser_download_url)
+        .filter(|u| Url::parse(u).is_ok_and(|u| allowed(&u, &ASSET_HOSTS[..1]))))
+}
+
+fn listed_hash(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, file) = l.trim().split_once(char::is_whitespace)?;
+        let file = file.trim_start().trim_start_matches('*');
+        (file.eq_ignore_ascii_case(name) && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+async fn published_hash() -> Result<Option<String>> {
+    let http = http()?;
+    let body = get(&http, &format!("{TAGGED}{CURRENT}"), "application/vnd.github+json", MAX_JSON, Duration::from_secs(20)).await?;
+    let Some(url) = sums_url(&body)? else { return Ok(None) };
+    let sums = get(&http, &url, "application/octet-stream", MAX_SUMS, Duration::from_secs(20)).await?;
+    Ok(listed_hash(&String::from_utf8_lossy(&sums), APP_EXE))
+}
+
+pub async fn verify_copy(online: bool) -> Result<CopyCheck> {
+    let exe = std::env::current_exe()?;
+    let sha256 = blocking(move || -> Result<String> {
+        let mut h = Sha256::new();
+        std::io::copy(&mut File::open(exe)?, &mut h)?;
+        Ok(hex::encode(h.finalize()))
+    })
+    .await??;
+    let state = if DEV {
+        Some(CopyState::Dev)
+    } else if online {
+        Some(match published_hash().await? {
+            Some(listed) if listed == sha256 => CopyState::Match,
+            Some(_) => CopyState::Mismatch,
+            None => CopyState::Unlisted,
+        })
+    } else {
+        None
+    };
+    Ok(CopyCheck { sha256, version: CURRENT.into(), state })
+}
+
 fn base64(text: &str) -> Option<Vec<u8>> {
     let s = text.trim().as_bytes();
     if !s.len().is_multiple_of(4) {
@@ -206,8 +231,7 @@ fn public_key() -> [u8; 64] {
     k
 }
 
-/// True only when `sig` (IEEE P1363 r‖s, 64 bytes) is a valid ECDSA P-256 signature of the
-/// SHA-256 of `data` by `public` (uncompressed X‖Y), checked with Windows CNG.
+// `sig` is IEEE P1363 r‖s, as CNG takes it; `public` is uncompressed X‖Y.
 fn verify(public: &[u8; 64], data: &[u8], sig: &[u8]) -> bool {
     if sig.len() != 64 {
         return false;
@@ -218,8 +242,7 @@ fn verify(public: &[u8; 64], data: &[u8], sig: &[u8]) -> bool {
     blob.extend_from_slice(&32u32.to_le_bytes());
     blob.extend_from_slice(public);
     let mut hash = [0u8; 32];
-    // SAFETY: every buffer is a live slice passed with its own length; the algorithm and key
-    // handles are only used while their `Owned` wrappers (closed on drop, key first) live.
+    // SAFETY: every buffer is a live slice with its own length; the handles are used only while their `Owned` wrappers live.
     unsafe {
         let st = BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash);
         if st.is_err() {
@@ -244,15 +267,10 @@ fn verify(public: &[u8; 64], data: &[u8], sig: &[u8]) -> bool {
     }
 }
 
-/// What the release workflow signs for `version`: its installer's name and a newline, then the
-/// installer's bytes (appended by the caller).
 fn signed_prefix(version: &str) -> Vec<u8> {
     format!("RoALT-Setup-{version}.exe\n").into_bytes()
 }
 
-/// Writes `bytes` to the new file `path`, reopens it so nothing can write or delete it while the
-/// handle lives, and checks the signature of `version` and what the file holds, read back through
-/// that handle: the bytes checked are the bytes that run. The handle is returned to keep the lock.
 fn write_verified(path: &Path, version: &str, bytes: &[u8], sig: &[u8], key: &[u8; 64]) -> Result<File> {
     File::create_new(path)?.write_all(bytes)?;
     let mut pinned = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)?;
@@ -269,7 +287,6 @@ fn failed(why: String) -> AppError {
     AppError::Internal(why)
 }
 
-/// No path or query (asset URLs carry signed tokens): what went wrong, with the host.
 fn network(e: reqwest::Error) -> AppError {
     let e = e.without_url();
     log::warn!("update: GitHub request failed: {e}");
@@ -291,6 +308,7 @@ fn http() -> Result<reqwest::Client> {
             if a.previous().len() >= 5 {
                 a.error("too many redirects")
             } else if allowed(a.url(), &ASSET_HOSTS) {
+                crate::http::note(a.url().as_str(), Feature::Update);
                 a.follow()
             } else {
                 a.stop()
@@ -304,8 +322,8 @@ fn http() -> Result<reqwest::Client> {
         })
 }
 
-/// GETs `url` within `timeout`; refused over `max` bytes (by `Content-Length`, or while reading).
 async fn get(http: &reqwest::Client, url: &str, accept: &'static str, max: u64, timeout: Duration) -> Result<Vec<u8>> {
+    crate::http::note(url, Feature::Update);
     let mut resp = http.get(url).header(ACCEPT, accept).timeout(timeout).send().await.map_err(network)?;
     if !resp.status().is_success() {
         log::warn!("update: GitHub answered HTTP {}", resp.status().as_u16());
@@ -328,7 +346,6 @@ async fn get(http: &reqwest::Client, url: &str, accept: &'static str, max: u64, 
     Ok(out)
 }
 
-/// The newer release on GitHub, if any (never for an indev build, `DEV`).
 async fn latest(http: &reqwest::Client) -> Result<Option<Release>> {
     if DEV {
         return Ok(None);
@@ -337,12 +354,10 @@ async fn latest(http: &reqwest::Client) -> Result<Option<Release>> {
     pick(&body, CURRENT)
 }
 
-/// This build's version and the newer one found last (no network).
 pub fn status(s: &App) -> AppUpdate {
     AppUpdate { current: CURRENT.into(), available: lock(&s.self_update.available).clone() }
 }
 
-/// Asks GitHub now.
 pub async fn check(app: &AppHandle) -> Result<AppUpdate> {
     let available = latest(&http()?).await?.map(|r| r.version);
     let s = app.state::<App>();
@@ -350,7 +365,6 @@ pub async fn check(app: &AppHandle) -> Result<AppUpdate> {
     Ok(status(&s))
 }
 
-/// After the switch changed: off forgets (and hides) what was found, on checks at once.
 pub fn switched(app: &AppHandle, on: bool) {
     if !on {
         *lock(&app.state::<App>().self_update.available) = None;
@@ -368,14 +382,12 @@ pub fn switched(app: &AppHandle, on: bool) {
     });
 }
 
-/// Tells Discord of `version` once (which one was told is kept, so a restart doesn't say it again).
 fn told_discord(app: &AppHandle, version: &str) {
     const KEY: &str = "discordToldUpdate";
     let db = &app.state::<App>().db;
     if db.setting_value(KEY).ok().flatten().as_deref() == Some(version) {
         return;
     }
-    // Not queued (no webhook, switched off, vault locked): the next check tries again.
     if crate::discord::notify(app, crate::discord::Event::Update { version: version.to_owned() })
         && let Err(e) = db.set_setting_value(KEY, Some(version))
     {
@@ -383,11 +395,8 @@ fn told_discord(app: &AppHandle, version: &str) {
     }
 }
 
-/// Deletes what earlier updates left in %TEMP%, then checks at start and every 6 hours
-/// while `settings.self_update` is on; `app://update` when there is a newer version.
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        // First thing at start: no delay before the first check.
         tauri::async_runtime::spawn_blocking(sweep);
         loop {
             let on = app
@@ -426,8 +435,6 @@ fn sweep() {
     }
 }
 
-/// Downloads, verifies and runs the newer release's installer, then quits (see the module notes).
-/// Refused while a launch, batch, auto-rejoin or Roblox install runs, and when nothing is newer.
 pub async fn install(app: &AppHandle) -> Result<()> {
     let s = app.state::<App>();
     s.self_update
@@ -445,7 +452,6 @@ pub async fn install(app: &AppHandle) -> Result<()> {
     result
 }
 
-/// Refused while a launch, batch, auto-rejoin or Roblox install runs: RoALT quits for the installer.
 fn idle(s: &App) -> Result<()> {
     if s.bulk.any_busy() {
         return Err(AppError::Invalid(tr!("Wait for the running launch, batch or auto-rejoin to finish, then update RoALT.")));
@@ -469,8 +475,7 @@ async fn run_install(s: &App) -> Result<()> {
     let dir = TempDir::new(TEMP_PREFIX)?;
     let exe = dir.0.join(format!("RoALT-Setup-{}.exe", release.version));
     let (checked, version) = (exe.clone(), release.version.clone());
-    let pinned = blocking(move || write_verified(&checked, &version, &bytes, &sig, &public_key())).await?;
-    // Again: one may have started during the download, and quitting now would cut it off.
+    let pinned = blocking(move || write_verified(&checked, &version, &bytes, &sig, &public_key())).await??;
     idle(s)?;
     log::info!("running RoALT {}'s installer (signature checked)", release.version);
     Command::new(&exe)
@@ -481,14 +486,8 @@ async fn run_install(s: &App) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| AppError::Internal(tr!("Could not start RoALT's installer: {why}", why = e)))?;
-    // The installer runs from the folder: kept (write-locked until RoALT exits) for the next start
-    // to delete.
     std::mem::forget((pinned, dir));
     Ok(())
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -545,7 +544,6 @@ mod tests {
         serde_json::to_vec(v).unwrap()
     }
 
-    /// A recorded releases/latest answer (v0.5.1, which has no `.sig` yet).
     #[test]
     fn picks_the_signed_installer() {
         let recorded = fixture();
@@ -568,7 +566,6 @@ mod tests {
             v[flag] = true.into();
             assert_eq!(pick(&body(&v), "0.5.0").unwrap(), None, "{flag}");
         }
-        // Asset names must match exactly, and come from github.com over https.
         for (field, value) in [
             ("name", "roalt-setup-0.5.1.exe"),
             ("browser_download_url", "http://github.com/inspectsoftware/RoALT/releases/download/v0.5.1/RoALT-Setup-0.5.1.exe"),
@@ -583,6 +580,47 @@ mod tests {
             assert!(pick(&body(&v), "0.5.0").is_err(), "{field} = {value}");
         }
         assert!(pick(b"<html>", "0.5.0").is_err());
+    }
+
+    #[test]
+    fn finds_the_sums_on_github_only() {
+        let recorded = fixture();
+        assert_eq!(
+            sums_url(&body(&recorded)).unwrap().as_deref(),
+            Some("https://github.com/inspectsoftware/RoALT/releases/download/v0.5.1/SHA256SUMS.txt")
+        );
+        let i = recorded["assets"].as_array().unwrap().iter().position(|a| a["name"] == SUMS).unwrap();
+        for url in ["https://objects.githubusercontent.com/SHA256SUMS.txt", "http://github.com/SHA256SUMS.txt", "https://evil.example/SHA256SUMS.txt"] {
+            let mut v = recorded.clone();
+            v["assets"][i]["browser_download_url"] = url.into();
+            assert_eq!(sums_url(&body(&v)).unwrap(), None, "{url}");
+        }
+        let mut none = recorded.clone();
+        none["assets"].as_array_mut().unwrap().remove(i);
+        assert_eq!(sums_url(&body(&none)).unwrap(), None);
+        assert!(sums_url(b"<html>").is_err());
+    }
+
+    #[test]
+    fn reads_the_app_hash_from_the_sums() {
+        let h = "ab".repeat(32);
+        let sums = format!(
+            "{}  RoALT-Setup-1.5.1.exe
+{}  RoALT-Setup-1.5.1.exe.sig
+nothex{}  RoALT.exe
+{}  RoALT.exe
+{} *roalt.EXE
+",
+            "cd".repeat(32),
+            "ef".repeat(32),
+            "0".repeat(58),
+            &h[..63],
+            h.to_uppercase()
+        );
+        assert_eq!(listed_hash(&sums, APP_EXE), Some(h));
+        assert_eq!(listed_hash(&format!("{}  RoALT-Setup-1.5.1.exe
+", "cd".repeat(32)), APP_EXE), None);
+        assert_eq!(listed_hash("", APP_EXE), None);
     }
 
     #[test]
@@ -610,9 +648,6 @@ mod tests {
         }
     }
 
-    /// A throwaway key made with Node for this test only (crypto.generateKeyPairSync("ec",
-    /// P-256), crypto.sign("sha256", MESSAGE, { dsaEncoding: "ieee-p1363" })), as release.yml
-    /// signs `RoALT-Setup-0.6.0.exe\n` + DATA.
     const TEST_KEY: &str = "1bb1dec977d50faa29ab7620751690b318bd88e35f0b2d851d74f6440b34eacdc64b254b1782dede62cfc67f513e25d2f426e29e26e95c23a50d09d981be94e7";
     const MESSAGE: &[u8] = b"RoALT-Setup-0.6.0.exe\nRoALT self-update test vector";
     const DATA: &[u8] = b"RoALT self-update test vector";

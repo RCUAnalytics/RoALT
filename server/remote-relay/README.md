@@ -75,6 +75,12 @@ remote.roalt.dev {
 		}
 	}
 
+	handle /sw.js {
+		header Cache-Control "no-cache"
+		root * /opt/roalt-remote/web
+		file_server
+	}
+
 	handle {
 		root * /opt/roalt-remote/web
 		try_files {path} /index.html
@@ -103,6 +109,7 @@ remote.roalt.dev {
 ```
 
 - `log_skip` (Caddy 2.9+; `skip_log` before) keeps relay connections out of the access log.
+- `/sw.js` is the dashboard's service worker (alerts and their inbox). `no-cache` makes browsers check it on every visit, or an old worker sticks. `default-src 'self'` already allows it, and the relay needs no change: PCs post alerts straight to the push services.
 - `header_up X-Real-IP {remote_host}` overwrites any client-sent value. The relay ignores every other forwarding header.
 - The CSP allows only same-origin scripts and styles, and only the production relay socket. Do not widen `connect-src`. The hosted dashboard ignores `?relay=`, and QR links never carry a relay; custom relays are for local dev builds only.
 - `roalt.dev` keeps serving the marketing site and must no longer serve the dashboard or proxy `/ws/remote`.

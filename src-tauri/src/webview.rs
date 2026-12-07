@@ -1,9 +1,4 @@
-//! Roblox pages on kept WebView2 profiles: the sign-in window, and each account's own profile
-//! for Browse (`browse`, Roblox inside the RoALT window). A fresh profile each time looked like a
-//! never-seen browser to Roblox and drew a captcha (403) on most sign-ins. `.ROBLOSECURITY` (the
-//! vault holds it) and Google / Apple sign-ins are deleted when a page opens and again before it
-//! closes. One that never closed normally (crash, quit with it open) leaves an `OPEN_MARK` behind:
-//! that profile is deleted whole at exit or the next start (`sweep_dirty_profiles`).
+// A fresh WebView2 profile per sign-in drew Roblox's captcha (403) on most sign-ins, so profiles are kept.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -26,16 +21,14 @@ use crate::error::{AppError, Result};
 use crate::roblox_api::endpoints;
 use crate::vault::Secret;
 
-/// Where earlier versions put their throw-away profiles (still swept at start-up).
 const TMP_DIR: &str = "tmp-webview";
 const LOGIN_DIR: &str = "webview-login";
 const SESSIONS_DIR: &str = "webview-sessions";
-/// In a profile while its window is open; still there at start-up → the profile may hold a cookie.
 pub(crate) const OPEN_MARK: &str = ".roalt-open";
 const POLL: Duration = Duration::from_millis(700);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Variables WebView2 reads before (and instead of) the options Tauri passes it.
+// Variables WebView2 reads before (and instead of) the options Tauri passes it.
 const WEBVIEW2_VARS: [&str; 6] = [
     "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
     "WEBVIEW2_USER_DATA_FOLDER",
@@ -47,16 +40,12 @@ const WEBVIEW2_VARS: [&str; 6] = [
 
 static LOGIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// A sign-in to fill in for the user (a bulk import's `user:pass` line). Only ever put into the
-/// login page's fields; never stored.
 pub struct LoginFill {
     pub username: String,
     pub password: Secret,
 }
 
-/// What fills Roblox's login form (pure): on www.roblox.com's top frame only, once its fields
-/// show (up to 20 s), each one still empty; the input events tell its React state. Never presses
-/// Log In: the user does, after any captcha. Values are JSON-escaped.
+// Roblox's login form is React: only input events tell it the values.
 fn fill_script(username: &str, password: &str) -> Zeroizing<String> {
     const BODY: &str = r#"if (location.hostname !== "www.roblox.com" || window.top !== window) return;
 const set = (el, v) => {
@@ -70,28 +59,20 @@ const timer = setInterval(() => {
   if (u && p) {
     clearInterval(timer);
     if (!u.value) set(u, user);
-    if (!p.value) set(p, pass);
-    p.focus();
+    if (pass && !p.value) set(p, pass);
+    if (u.value) p.focus();
   } else if (++tries >= 100) clearInterval(timer);
 }, 200);"#;
     let json = |s: &str| Zeroizing::new(serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()));
     Zeroizing::new(format!("(() => {{\nconst user = {}, pass = {};\n{BODY}\n}})();", *json(username), *json(password)))
 }
 
-/// Opens `https://www.roblox.com/login` in a `login-<uuid>` window on the kept sign-in profile
-/// `<data_dir>/webview-login` (no devtools, no autofill, no context menu, no IPC capability),
-/// with any `.ROBLOSECURITY` deleted before the page loads, so the last account's cookie can't
-/// be taken for this one. `fill`: its username and password go into the form (`fill_script`).
-/// A worker thread polls `cookies()` every ~700 ms until a non-empty
-/// `.ROBLOSECURITY` appears, deletes it from the profile, closes the window and waits for its
-/// browser process to exit. Closing the window first → `AppError::Cancelled`.
 pub async fn capture_login(app: &AppHandle, data_dir: &Path, fill: Option<&LoginFill>) -> Result<Secret> {
     let slot = LoginSlot::take(app)?;
     let login = parse_url(endpoints::LOGIN_PAGE)?;
     let label = format!("login-{}", uuid::Uuid::new_v4());
     let profile = login_profile(data_dir);
     mark_open(&profile);
-    // Blank first: the old cookie goes before anything loads from Roblox.
     let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parse_url("about:blank")?))
         .title(tr!("Sign in to Roblox — RoALT"))
         .inner_size(480.0, 760.0)
@@ -104,15 +85,12 @@ pub async fn capture_login(app: &AppHandle, data_dir: &Path, fill: Option<&Login
         .build()?;
     let script = fill.map(|f| fill_script(&f.username, f.password.expose()));
     let (pid, cookie) = match harden(window.as_ref(), None, script, true).await {
-        // A Google / Apple sign-in left by an earlier window goes before the page loads.
         Ok(pid) => match (clear_cookies_async(window.as_ref(), false).await, window.navigate(login)) {
             (_, Ok(())) => (Some(pid), wait_for_cookie(app.clone(), label.clone()).await),
             (_, Err(e)) => (Some(pid), Err(e.into())),
         },
         Err(e) => (None, Err(e)),
     };
-    // Closed by the user: its cookies (a half-done Google sign-in too) can't be deleted any more, so
-    // the whole profile goes once its browser has exited (kept marked if that fails: next start).
     let cleared = app.get_webview_window(&label).is_some() && clear_cookies_async(window.as_ref(), true).await;
     if cleared {
         mark_closed(&profile);
@@ -129,12 +107,10 @@ pub async fn capture_login(app: &AppHandle, data_dir: &Path, fill: Option<&Login
         }
     })
     .await;
-    // Only now: the next sign-in shares this profile, which the old browser held until it exited.
     drop(slot);
     cookie
 }
 
-/// Closes an open sign-in window: its `capture_login` ends `Cancelled` (a bulk import's Stop).
 pub fn close_login(app: &AppHandle) {
     for (label, w) in app.webview_windows() {
         if label.starts_with("login-")
@@ -145,14 +121,12 @@ pub fn close_login(app: &AppHandle) {
     }
 }
 
-/// Marks `profile` as in use (created if needed). Logged, not an error: the window still works.
 pub(crate) fn mark_open(profile: &Path) {
     if let Err(e) = std::fs::create_dir_all(profile).and_then(|()| std::fs::write(profile.join(OPEN_MARK), b"")) {
         log::warn!("could not mark browser profile {} as open: {e}", profile.display());
     }
 }
 
-/// After a normal close, once the cookies were deleted.
 pub(crate) fn mark_closed(profile: &Path) {
     match std::fs::remove_file(profile.join(OPEN_MARK)) {
         Err(e) if e.kind() != ErrorKind::NotFound => log::warn!("could not unmark browser profile {}: {e}", profile.display()),
@@ -160,8 +134,6 @@ pub(crate) fn mark_closed(profile: &Path) {
     }
 }
 
-/// Deletes the kept profiles a window never closed normally in (crash, quit with it open):
-/// they may still hold a `.ROBLOSECURITY` or a Google / Apple sign-in. At start-up and exit.
 pub fn sweep_dirty_profiles(data_dir: &Path) {
     for p in std::iter::once(login_profile(data_dir)).chain(profile_dirs(data_dir)) {
         if p.join(OPEN_MARK).exists() {
@@ -175,44 +147,31 @@ fn login_profile(data_dir: &Path) -> PathBuf {
     data_dir.join(LOGIN_DIR)
 }
 
-/// An account's kept profile, the one Browse uses as that account.
 pub(crate) fn session_profile(data_dir: &Path, account_id: i64) -> PathBuf {
     data_dir.join(SESSIONS_DIR).join(account_id.to_string())
 }
 
-/// Deletes the sign-in profile and every session profile (blocking: removal retries), unless the
-/// sign-in window or Browse is open, whose browser holds one: then nothing, and `false`.
-/// Only browser state goes (captchas may come back); the cookies are in the vault.
 pub fn reset_profiles(app: &AppHandle, data_dir: &Path) -> bool {
     if browsing(app) {
         return false;
     }
-    // All tried, even when one fails (a browser that is still exiting holds its folder). One by
-    // one, so a profile that stays behind keeps its mark.
     let login = remove_profile(&login_profile(data_dir));
     let sessions = profile_dirs(data_dir).fold(true, |ok, p| remove_profile(&p) & ok);
     login && sessions
 }
 
-/// The sign-in window or Browse is open (or Browse is still closing): its browser holds a
-/// profile, and Browse may yet hand over a newer cookie.
 pub fn browsing(app: &AppHandle) -> bool {
     crate::browse::is_open() || signing_in(app)
 }
 
-/// The sign-in window is open: the cookie it captures is encrypted as it closes, which needs the
-/// vault open (auto-lock waits for it).
 pub fn signing_in(app: &AppHandle) -> bool {
     LOGIN_ACTIVE.load(Ordering::Acquire) || app.webview_windows().keys().any(|l| l.starts_with("login-"))
 }
 
-/// The folders in `webview-sessions` (none if it is missing).
 fn profile_dirs(data_dir: &Path) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(data_dir.join(SESSIONS_DIR)).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path())
 }
 
-/// Deletes the session profiles of accounts that no longer exist (start-up, before any window),
-/// so a later account can't get an old one's.
 pub fn sweep_orphan_profiles(data_dir: &Path, account_ids: &[i64]) {
     for p in profile_dirs(data_dir) {
         let id = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<i64>().ok());
@@ -223,15 +182,12 @@ pub fn sweep_orphan_profiles(data_dir: &Path, account_ids: &[i64]) {
     }
 }
 
-/// Deletes a removed account's session profile (blocking; logged, never an error). Browse, open
-/// as that account, closes first (its cookie isn't kept: the account is gone).
 pub fn remove_account_profile(app: &AppHandle, data_dir: &Path, account_id: i64) {
     crate::browse::close_if(app, account_id);
     remove_profile(&session_profile(data_dir, account_id));
 }
 
 
-/// Deletes leftover `tmp-webview/*` profiles from earlier runs.
 pub fn sweep_temp_profiles(data_dir: &Path) {
     let entries = match std::fs::read_dir(data_dir.join(TMP_DIR)) {
         Ok(entries) => entries,
@@ -250,17 +206,13 @@ pub fn sweep_temp_profiles(data_dir: &Path) {
     }
 }
 
-/// Removes `WEBVIEW2_*` override variables so they cannot redirect or merge profiles.
-/// Called first thing in `main`, before any thread starts.
 pub fn clear_webview2_env() {
     for name in WEBVIEW2_VARS {
-        // SAFETY: runs first thing in `main`, before any other thread exists, so nothing can
-        // read the environment at the same time.
+        // SAFETY: runs first thing in `main`, before any other thread exists.
         unsafe { std::env::remove_var(name) };
     }
 }
 
-/// One login window at a time (a double click must not open two).
 struct LoginSlot;
 
 impl LoginSlot {
@@ -282,9 +234,6 @@ impl Drop for LoginSlot {
     }
 }
 
-/// Turns off what Tauri does not expose, adds `cookie` as `.ROBLOSECURITY` and `script` to
-/// every page if given, and returns the profile's browser process id. `sign_in`: the sign-in
-/// window, which may also go to Google's and Apple's sign-in pages (`allowed_sign_in`).
 pub(crate) async fn harden(window: &Webview, cookie: Option<Secret>, script: Option<Zeroizing<String>>, sign_in: bool) -> Result<u32> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     window.with_webview(move |pv| {
@@ -301,8 +250,7 @@ pub(crate) async fn harden(window: &Webview, cookie: Option<Secret>, script: Opt
 }
 
 fn harden_webview(pv: &PlatformWebview, cookie: Option<&Secret>, script: Option<&[u16]>, sign_in: bool) -> windows::core::Result<u32> {
-    // SAFETY: COM calls on the main thread (with_webview), on live interfaces from WebView2;
-    // `value` outlives the call that reads it.
+    // SAFETY: COM calls on the main thread (with_webview) on live WebView2 interfaces; `value` outlives the call that reads it.
     unsafe {
         let wv = pv.controller().CoreWebView2()?;
         let settings = wv.Settings()?;
@@ -310,8 +258,7 @@ fn harden_webview(pv: &PlatformWebview, cookie: Option<&Secret>, script: Option<
         let settings = settings.cast::<ICoreWebView2Settings4>()?;
         settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
         settings.SetIsPasswordAutosaveEnabled(false)?;
-        // As well as on_navigation: Tauri lets through any address it can't parse, and a page on
-        // such a host panics Tauri's IPC, which ends the app.
+        // As well as on_navigation: Tauri lets through any address it can't parse, and such a host panics Tauri's IPC.
         let guard = webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args {
                 let mut uri = windows::core::PWSTR::null();
@@ -325,7 +272,6 @@ fn harden_webview(pv: &PlatformWebview, cookie: Option<&Secret>, script: Option<
         }));
         let mut token = Default::default();
         wv.add_NavigationStarting(&guard, &mut token)?;
-        // A crash can leave the last sign-in in a kept profile: never start with one.
         delete_auth_cookie(&wv)?;
         if let Some(cookie) = cookie {
             // WebView2's own manager: `.roblox.com` keeps its dot (Tauri's `set_cookie` drops it).
@@ -338,7 +284,6 @@ fn harden_webview(pv: &PlatformWebview, cookie: Option<&Secret>, script: Option<
             mgr.AddOrUpdateCookie(&c)?;
         }
         if let Some(script) = script {
-            // NUL-terminated (`wide`); registered before the first navigation, so the login page has it.
             let done = webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
             wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &done)?;
         }
@@ -348,8 +293,6 @@ fn harden_webview(pv: &PlatformWebview, cookie: Option<&Secret>, script: Option<
     }
 }
 
-/// Deletes `.ROBLOSECURITY` from the profile, as a domain cookie and as any host-only one.
-///
 /// # Safety
 /// A live `wv`, on the main thread (inside `with_webview`).
 unsafe fn delete_auth_cookie(wv: &ICoreWebView2) -> windows::core::Result<()> {
@@ -361,8 +304,6 @@ unsafe fn delete_auth_cookie(wv: &ICoreWebView2) -> windows::core::Result<()> {
     }
 }
 
-/// Sign-in providers Roblox hands off to; their sessions are the user's own and must not stay
-/// in a kept profile.
 const SIGN_IN_PROVIDERS: [&str; 2] = ["google.com", "apple.com"];
 
 fn is_sign_in_provider(domain: &str) -> bool {
@@ -370,8 +311,6 @@ fn is_sign_in_provider(domain: &str) -> bool {
     SIGN_IN_PROVIDERS.iter().any(|p| d == *p || d.ends_with(&format!(".{p}")))
 }
 
-/// Deletes the Google / Apple cookies in `list`.
-///
 /// # Safety
 /// Live interfaces, on the main thread (WebView2 calls the GetCookies handler there).
 unsafe fn delete_sign_in_providers(mgr: &ICoreWebView2CookieManager, list: &ICoreWebView2CookieList) -> windows::core::Result<()> {
@@ -391,9 +330,6 @@ unsafe fn delete_sign_in_providers(mgr: &ICoreWebView2CookieManager, list: &ICor
     }
 }
 
-/// Deletes the Google / Apple cookies of a page's profile, and `.ROBLOSECURITY` too when `auth`
-/// (not while Browse opens: harden just put the account's in). Blocking, ≤ 5 s; true only when
-/// every delete worked — a profile is marked clean on nothing less.
 pub(crate) fn clear_cookies(window: &Webview, auth: bool) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let label = window.label().to_owned();
@@ -436,14 +372,12 @@ pub(crate) fn clear_cookies(window: &Webview, auth: bool) -> bool {
     matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(true))
 }
 
-/// `clear_cookies` off the async thread it would block.
 async fn clear_cookies_async(window: &Webview, auth: bool) -> bool {
     let window = window.clone();
     tauri::async_runtime::spawn_blocking(move || clear_cookies(&window, auth)).await.unwrap_or(false)
 }
 
-/// Lets WebView2 trim `wv`'s memory while it is out of sight (`low`), or back to usual. Best effort:
-/// runtimes before 1.0.2210 can't.
+// WebView2 runtimes before 1.0.2210 cannot set a memory target.
 pub fn memory_target(wv: &Webview, low: bool) {
     let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
     let r = wv.with_webview(move |pv| {
@@ -458,8 +392,6 @@ pub fn memory_target(wv: &Webview, low: bool) {
     }
 }
 
-/// Logs WebView2 renderer/GPU/browser process failures of `window` (a white screen otherwise
-/// leaves no trace).
 pub fn log_process_failures(window: &WebviewWindow) {
     let label = window.label().to_string();
     let r = window.with_webview(move |pv| {
@@ -486,7 +418,6 @@ pub fn log_process_failures(window: &WebviewWindow) {
     }
 }
 
-/// NUL-terminated UTF-16 for a `PCWSTR`, zeroed on drop.
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
     Zeroizing::new(s.encode_utf16().chain([0]).collect())
 }
@@ -499,17 +430,14 @@ async fn wait_for_cookie(app: AppHandle, label: String) -> Result<Secret> {
     tauri::async_runtime::spawn_blocking(move || poll_cookie(&app, &label)).await?
 }
 
-/// Blocking: `cookies()` deadlocks on the main thread and in event handlers.
+// Blocking: `cookies()` deadlocks on the main thread and in event handlers.
 fn poll_cookie(app: &AppHandle, label: &str) -> Result<Secret> {
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     let mut failures = 0;
     while Instant::now() < deadline {
-        // Also how we notice the user closing the window.
         let Some(window) = app.get_webview_window(label) else {
             return Err(AppError::Cancelled);
         };
-        // Signing in (2-step codes, captchas) is activity: don't auto-lock under it, or the
-        // captured cookie could not be encrypted.
         app.state::<crate::App>().vault.touch();
         // Not `cookies_for_url`: it panics if the window goes away mid-call.
         match window.cookies() {
@@ -532,7 +460,7 @@ fn poll_cookie(app: &AppHandle, label: &str) -> Result<Secret> {
     Err(AppError::Invalid(tr!("The Roblox sign-in window timed out after 15 minutes. Try again.")))
 }
 
-/// The first non-empty `.ROBLOSECURITY` from roblox.com (Tauri strips the leading dot).
+// Tauri strips the leading dot of the cookie's domain.
 pub(crate) fn pick_roblosecurity(cookies: Vec<Cookie<'static>>) -> Option<Secret> {
     cookies
         .into_iter()
@@ -540,18 +468,12 @@ pub(crate) fn pick_roblosecurity(cookies: Vec<Cookie<'static>>) -> Option<Secret
         .map(|c| Secret::new(c.value()))
 }
 
-/// The pages Roblox's sign-in hands a Google or Apple sign-in to: only these, not the rest of
-/// google.com and apple.com.
 const SIGN_IN_HOSTS: [&str; 2] = ["accounts.google.com", "appleid.apple.com"];
 
-/// Where a Roblox page (Browse) may go: Roblox over https. A Tauri window's page can crash the app
-/// through its IPC with a crafted host name, so it stays off anything else. Never Create
-/// (`creating`): building games is not what RoALT is for.
 pub(crate) fn allowed(url: &Url) -> bool {
     allowed_on(url, false)
 }
 
-/// The sign-in window: as `allowed`, and the Google and Apple sign-in pages (`SIGN_IN_HOSTS`).
 fn allowed_sign_in(url: &Url) -> bool {
     allowed_on(url, true)
 }
@@ -569,7 +491,6 @@ fn allowed_on(url: &Url, sign_in: bool) -> bool {
     ok
 }
 
-/// Roblox's Create pages: the Creator Hub and Studio's web pages.
 pub(crate) fn creating(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
@@ -586,7 +507,7 @@ fn is_roblox(domain: &str) -> bool {
     d == "roblox.com" || d.ends_with(".roblox.com")
 }
 
-/// A profile folder stays locked until its browser process has exited (≤ 5 s here).
+// A profile folder stays locked until its browser process has exited.
 pub(crate) fn wait_for_exit(pid: u32) {
     // SAFETY: the handle is used only here and closed before returning.
     unsafe {
@@ -599,9 +520,7 @@ pub(crate) fn wait_for_exit(pid: u32) {
     }
 }
 
-/// Child processes can hold files a moment longer, so retry; a final failure is logged and
-/// returns false (gone or never there: true). What is left is marked open, so the next sweep
-/// tries again (the mark may have been among the files already deleted).
+// Child processes can hold files a moment longer, so this retries.
 pub(crate) fn remove_profile(dir: &Path) -> bool {
     for attempt in 1..=5 {
         match std::fs::remove_dir_all(dir) {
@@ -704,7 +623,6 @@ mod tests {
         for u in ["about:blank", "https://www.roblox.com/home", "https://roblox.com/"] {
             assert!(go(u), "{u}");
         }
-        // Google's and Apple's sign-in pages: the sign-in window only, and none of their other sites.
         for u in ["https://appleid.apple.com/x", "https://accounts.google.com/", "https://Accounts.Google.com/o"] {
             assert!(!go(u) && allowed_uri(u, true), "{u}");
         }
@@ -746,6 +664,8 @@ mod tests {
         assert!(s.contains(r#"const user = "bob", pass = "p\"a\\s</script>\n'x";"#), "{}", *s);
         assert!(s.contains(r#"location.hostname !== "www.roblox.com""#) && s.contains("window.top !== window"));
         assert!(!s.contains("login-button"), "never presses Log In");
+        let only_name = fill_script("bob", "");
+        assert!(only_name.contains(r#"pass = "";"#) && only_name.contains("if (pass && !p.value)"), "{}", *only_name);
     }
 
     #[test]
@@ -765,8 +685,7 @@ mod tests {
     #[test]
     fn clears_webview2_overrides() {
         for name in WEBVIEW2_VARS {
-            // SAFETY: nothing else in the test binary reads these variables, and std serialises
-            // its own environment access on Windows.
+            // SAFETY: nothing else in the test binary reads these variables.
             unsafe { std::env::set_var(name, "x") };
         }
         clear_webview2_env();

@@ -1,4 +1,3 @@
--- New remote devices default to View only.
 CREATE TABLE remote_devices_new (
     id           TEXT PRIMARY KEY,
     label        TEXT NOT NULL,

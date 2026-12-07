@@ -29,7 +29,6 @@ import { Sortable } from "./Sortable";
 const ADD = "home-tabs-add";
 const tabId = (id: HomeActive) => `home-tab-${id ?? "overview"}`;
 
-/** Arrows, Home and End move between the tabs and open them. */
 function tabKeys(e: KeyboardEvent<HTMLElement>) {
   const all = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=tab]")];
   const at = all.indexOf(document.activeElement as HTMLElement);
@@ -42,14 +41,12 @@ function tabKeys(e: KeyboardEvent<HTMLElement>) {
   to.click();
 }
 
-/** A tab's or rail row's state: its launch while one is under way or failed, else its client's. */
 export function LaunchMark({ inst, status }: { inst: Pick<Instance, "state"> | undefined; status: HomeTab["status"] }) {
   if (status === "queued" || status === "launching") return <StatusDot tone="neutral" label={status === "queued" ? t("dashboard.tabs.queued") : t("launch.launching")} pulse />;
   if (inst) return <StatusDot tone={STATE_TONE[inst.state]} label={STATES[inst.state][0]} pulse={inst.state === "starting" || inst.state === "joining"} />;
   return status === "failed" ? <StatusDot tone="attention" label={t("dashboard.tabs.failed")} /> : null;
 }
 
-/** "Play with N" will start this tab: a ring pops in. `still`: one of a long list, which doesn't move. */
 export function ReadyRing({ on, still }: { on: boolean; still?: boolean }) {
   const label = t("dashboard.tabs.ready");
   if (still) return on ? <span className="home-ready" data-tip={label}><span className="sr-only">{label}</span></span> : null;
@@ -71,14 +68,12 @@ export function ReadyRing({ on, still }: { on: boolean; still?: boolean }) {
   );
 }
 
-/** One account's tab: where it plays, and its launch or its window; its own options fold away. */
 function TabBody({ tab, account: a, accounts, instances, status, block, why, onDraft }: {
   tab: HomeTab;
   account: AccountSummary;
   accounts: AccountSummary[];
   instances: Instance[];
   status: HomeTab["status"];
-  /** Why no launch can start now, or null; `why`: the same unless a notice above already says it. */
   block: string | null;
   why: string | null;
   onDraft: Dispatch<SetStateAction<Draft>>;
@@ -92,11 +87,8 @@ function TabBody({ tab, account: a, accounts, instances, status, block, why, onD
   const name = accountName(a);
   const valid = a.status === "valid";
   const can = usable || pending;
-  // On screen only, because it can't be read back after a restart.
   const unsaved = usable && !pending && !storedText(draft);
-  // Only as it opens: Disclosure's `open` follows its prop, and clearing the last option would fold it
-  // away under the focus.
-  const [own] = useState(() => !!a.fpsCap || !!a.launchArgs || a.fullQuality || a.allowDisconnect || a.discordMuted || Object.keys(a.customFlags).length > 0);
+  const [own] = useState(() => !!a.fpsCap || !!a.launchArgs || a.fullQuality || a.allowDisconnect || a.rejoinSameServer || a.discordMuted || Object.keys(a.customFlags).length > 0);
   return (
     <div className="home-tab-cols">
       <section aria-labelledby="home-tab-where" className="panel home-tab-body">
@@ -139,10 +131,6 @@ function TabBody({ tab, account: a, accounts, instances, status, block, why, onD
   );
 }
 
-/** Home's tabs (in the side layout the rail stands in for the strip): News, Overview, one tab per
- * added account, each with its own game and options, "+", and a launch of every ready tab one after
- * another. `children` is Overview (what Home shows without a tab open); beside the rail it gets
- * "Play with N" for its header. */
 export function AccountTabs({ accounts, home, onAdd, children }: { accounts: AccountSummary[]; home: HomeTabs; onAdd: () => void; children: (extra: ReactNode) => ReactNode }) {
   const instances = useInstances().data ?? [];
   const multi = useMultiStatus().data;
@@ -152,18 +140,14 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
   const activity = useLaunchActivity();
   const side = settings?.tabLayout === "side";
   const strip = useRef<HTMLDivElement>(null);
-  // The selected tab's light: one drop that flows along the strip.
   const tabDrop = useRef<HTMLSpanElement>(null);
   useLiquid(strip, tabDrop, ".tab:has(> [role=tab][aria-selected=true])", undefined, side);
-  // Sortable's own row holds the tabs: that is what glides.
   const row = useMemo(() => ({ get current() { return strip.current?.querySelector<HTMLElement>(":scope > .sort-row") ?? null; } }), []);
   const anchor = useAnchor();
-  // Each opening of "+" starts from an empty search.
   const [opened, setOpened] = useState(0);
   const [shown, setShown] = useState(false);
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const { active } = home;
-  // In the order they were dragged to, which "Play with N" goes by too.
   const tabs = homeSorted(home.tabs, home.order).filter((tab) => byId.has(tab.accountId));
   const ids = tabs.map((tab) => tab.accountId);
   const hold = useFlip(row, { key: ids.join() });
@@ -172,24 +156,19 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
   const ready = readyTabs(tabs, byId, instances);
   const liveOf = (id: number) => instances.find((i) => i.accountId === id && isLive(i));
   const statusOf = (id: number) => tabLaunch(activity, id, !!liveOf(id));
-  // With multi-instance off, one more client ends the one that runs.
   const replaces = (tab: HomeTab) => instances.some((i) => isRunning(i) && i.accountId !== tab.accountId);
   const allReplace = ready.some(replaces);
   const blockFor = (several: boolean, replacing: boolean) => publicBlock(network, settings) ?? launchBlocked(several || (replacing && !!multi?.enabled), multi, batch);
   const allBlock = blockFor(ready.length > 1, allReplace);
-  // The multi-instance notice under the strip says that one, with its ways out: not again.
   const multiWhy = launchBlocked(true, multi, null);
   const said = (why: string | null) => (why === multiWhy ? null : why);
   const free = accounts.filter((a) => !ids.includes(a.id));
   const news = useNewsFeed().unread;
-  // News is always there, so the strip is too.
   const showStrip = !side;
-  /** After a tab was added or closed, once that is on screen: what had the focus is gone. */
   const focusSelected = () => requestAnimationFrame(() => strip.current?.querySelector<HTMLElement>("[role=tab][aria-selected=true]")?.focus());
   const hideAdd = () => document.getElementById(ADD)?.hidePopover();
 
-  // The wheel runs along the tabs; at either end it scrolls the page as usual. Not onWheel: React's
-  // is passive, and the page would scroll too.
+  // Not onWheel: React's is passive, and the page would scroll too.
   useEffect(() => {
     const el = strip.current;
     if (!el) return;
@@ -206,25 +185,22 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
     return () => el.removeEventListener("wheel", wheel);
   }, [showStrip]);
 
-  // Coming back to Home, the strip starts at its left end.
   useEffect(() => {
     strip.current?.querySelector("[role=tab][aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [active]);
 
-  // A new tab rises into the strip; its neighbours glide (useFlip).
   useLayoutEffect(() => {
     fresh.forEach((id, n) => {
       const el = row.current?.querySelector(`:scope > [data-id="${id}"]`);
       if (el) riseIn(el, n);
     });
-  }, [fresh.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fresh.join()]);
 
   const plus = (
     <IconButton
       icon="plus"
       data-home-add
       label={free.length ? t("dashboard.tabs.add") : t("accounts.add.title")}
-      // Every account has its tab, or there are none: the only way on is another account.
       popoverTarget={free.length ? ADD : undefined}
       onClick={free.length ? undefined : onAdd}
       style={anchor.style}
@@ -242,7 +218,6 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
 
   return (
     <>
-      {/* Only in the top layout: a layout switch swaps the strip at once, it doesn't fold it away. */}
       {showStrip && (
         <div className="home-strip">
           <div ref={strip} role="tablist" aria-label={t("dashboard.tabs.label")} className="tab-strip" onKeyDown={tabKeys}>
@@ -273,7 +248,6 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
                 const status = statusOf(id);
                 const selected = active === id;
                 const name = accountName(a);
-                // Not while it launches: a press says why.
                 const busy = status === "queued" ? t("dashboard.tabs.queued") : status === "launching" ? t("launch.launching") : null;
                 const close = () => {
                   if (busy) return announce(busy);
@@ -303,7 +277,6 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
                       <span className="truncate">{name}</span>
                       <ReadyRing on={ready.includes(tab)} />
                     </button>
-                    {/* Out of the Tab order, as the tabs are one stop: Delete closes from the keyboard. */}
                     <IconButton
                       icon="x"
                       size="sm"
@@ -357,7 +330,6 @@ export function AccountTabs({ accounts, home, onAdd, children }: { accounts: Acc
           requestAnimationFrame(() => document.getElementById(ADD)?.querySelector<HTMLElement>("input")?.focus());
         }}
       >
-        {/* Only while open: a closed one would still render every account on each poll. */}
         {shown && <AccountPicker
           key={opened}
           variant="menu"

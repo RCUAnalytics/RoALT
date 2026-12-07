@@ -1,31 +1,31 @@
-// Settings' Performance area: its rows that draw their own controls, and its three panels (the
-// preset cards, For this PC, the share row) with the review they all open.
 import "./performance.css";
 import { createContext, useContext, useRef, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
 import { api, type Profile } from "../../api";
 import type { Limits } from "../../bindings/Limits";
-import { useAccounts, useSetSettings, useSettings } from "../../data";
+import { qk, useAccounts, useSetSettings, useSettings } from "../../data";
 import { fmtNum, t, type Key } from "../../i18n";
-import { Button } from "../../ui/Button";
+import { Button, IconButton } from "../../ui/Button";
 import { NumberField, Segmented, Switch } from "../../ui/controls";
 import { Icon } from "../../ui/Icon";
 import { Collapse, Morph, SPRING, Swap, TWEEN } from "../../ui/motion";
 import { StatusPill } from "../../ui/Status";
+import { toastError } from "../../ui/Toast";
 import { fpsLabel, PREVIEW_FPS, usePreviewFps } from "../dashboard/previewFps";
 import { useJumpTarget } from "../settings/jump";
 import { useRow } from "../settings/kit/rowError";
+import { SettingSection } from "../settings/kit/SettingSection";
 import { SettingRow, type RowRenderers } from "../settings/kit/SettingRow";
 import { BandwidthRow } from "./BandwidthRow";
 import { benchApplied, ForThisPc } from "./ForThisPc";
 import { FpsRow } from "./FpsControl";
+import { Insights, INSIGHTS_KEY } from "./Insights";
 import { FlagsDialog } from "./FlagsDialog";
-import { FACTS_SHOWN, isApplied, named, ownCaps, PRESETS, recommend, type Preset } from "./presets";
+import { FACTS_SHOWN, isApplied, named, ownCaps, presetOf, PRESETS, recommend, type Preset } from "./presets";
 import { ReviewDialog } from "./ReviewDialog";
 import { ShareRow } from "./ShareRow";
 
-/** "[320] × [240] px": the size clients go tiny at. */
 function TinyFields() {
   const { ctx, write, setError, describedBy } = useRow();
   return (
@@ -36,7 +36,6 @@ function TinyFields() {
   );
 }
 
-/** The tiny size, under "Start clients tiny" while that is on. */
 function TinyBelow() {
   const { ctx } = useRow();
   return (
@@ -48,7 +47,6 @@ function TinyBelow() {
   );
 }
 
-/** What clients not in front get: a CPU limit, efficiency mode, a trim schedule; each named on screen. */
 function BackgroundLimits() {
   const { ctx, write } = useRow();
   const a = ctx.s.adaptive;
@@ -83,7 +81,6 @@ function BackgroundLimits() {
   );
 }
 
-/** Custom FFlags: for every account or each its own; the global ones are edited here. */
 function CustomFlagsRow() {
   return (
     <SettingRow id="customFlags">
@@ -116,7 +113,6 @@ function CustomFlagsControl() {
         onClose={() => setEditing(false)}
         title={t("flags.title")}
         flags={ctx.s.customFlags}
-        // Through the API, not `write`: a refusal belongs in the dialog, not the row.
         onSave={(customFlags) => setSettings.mutateAsync({ customFlags })}
       />
     </span>
@@ -132,11 +128,8 @@ function PreviewFpsRow() {
   );
 }
 
-/** Performance's rows that draw their own controls: Settings adds them to its own. The
- * strip-visuals flags get a heading inside Lighter rendering's panel. */
 export const PERFORMANCE_RENDERERS: RowRenderers = {
   fpsCap: FpsRow,
-  // The switch, and the size it makes clients while it's on (the manual Tiny keeps using it too).
   tinyOnLaunch: () => <SettingRow id="tinyOnLaunch" below={<TinyBelow />} />,
   graySky: () => (
     <>
@@ -150,22 +143,17 @@ export const PERFORMANCE_RENDERERS: RowRenderers = {
   customFlags: CustomFlagsRow,
 };
 
-/** The review a profile goes through before it applies. `pick`: For this PC's own, which is "in
- * use" once applied. */
-type Review = { open: (profile: Profile, facts?: string[]) => void; pick: (profile: Profile, facts: string[]) => void; picked: Profile | null };
+type Review = { open: (profile: Profile, facts?: string[], accounts?: number[]) => void; pick: (profile: Profile, facts: string[]) => void; picked: Profile | null };
 const ReviewContext = createContext<Review | null>(null);
 const useReview = () => useContext(ReviewContext)!;
 
-/** Holds the one review dialog the three panels open: they sit apart on Settings' page. */
 export function ReviewProvider({ children }: { children: ReactNode }) {
-  // From the query, not a prop: a prop can lag a render behind the accounts the panels read.
   const settings = useSettings().data!;
-  const [review, setReview] = useState<{ profile: Profile; facts?: string[] } | null>(null);
-  // What "For this PC" last sent to the review: it is "in use" once that is applied.
+  const qc = useQueryClient();
+  const [review, setReview] = useState<{ profile: Profile; facts?: string[]; accounts?: number[] } | null>(null);
   const [picked, setPicked] = useState<Profile | null>(null);
-  // Enter held on Apply lands on what opened the review: it must not open it again.
   const closedAt = useRef(0);
-  const open = (profile: Profile, facts?: string[]) => void (Date.now() - closedAt.current > 400 && setReview({ profile, facts }));
+  const open = (profile: Profile, facts?: string[], accounts?: number[]) => void (Date.now() - closedAt.current > 400 && setReview({ profile, facts, accounts }));
   const pick = (profile: Profile, facts: string[]) => {
     setPicked(profile);
     open(profile, facts);
@@ -177,17 +165,18 @@ export function ReviewProvider({ children }: { children: ReactNode }) {
         profile={review?.profile ?? null}
         settings={settings}
         facts={review?.facts}
+        accounts={review?.accounts}
         onApplied={review?.facts ? benchApplied : undefined}
         onClose={() => {
           closedAt.current = Date.now();
           setReview(null);
+          void qc.invalidateQueries({ queryKey: INSIGHTS_KEY });
         }}
       />
     </ReviewContext>
   );
 }
 
-/** `fit`: about how many clients this preset fits by specs, in words; `recommended`: the specs' pick. */
 function PresetCard({ preset: p, active, fit, recommended, onPick }: { preset: Preset; active: boolean; fit?: string; recommended?: boolean; onPick: () => void }) {
   const ref = useRef<HTMLButtonElement>(null);
   useJumpTarget(p.id, ref);
@@ -202,7 +191,6 @@ function PresetCard({ preset: p, active, fit, recommended, onPick }: { preset: P
           {recommended && <> <span className="tag ms-1 align-middle">{t("performance.specs.recommended")}</span></>}
         </span>
         <span aria-hidden="true" className="tick tick-round">
-          {/* Applied, the check pops into its tile; it leaves faster. */}
           <motion.span className="grid" initial={false} animate={active ? { scale: 1, opacity: 1 } : { scale: 0.4, opacity: 0 }} transition={active ? SPRING.snappy : TWEEN.exit}>
             <Icon name="check" size={14} />
           </motion.span>
@@ -216,7 +204,6 @@ function PresetCard({ preset: p, active, fit, recommended, onPick }: { preset: P
         ))}
         {rest > 0 && (
           <>
-            {/* The rest are in the review. */}
             <span aria-hidden="true" className="text-fg-3">+{fmtNum(rest)}</span>
             <span className="sr-only">{facts.slice(FACTS_SHOWN).join(". ")}</span>
           </>
@@ -226,28 +213,24 @@ function PresetCard({ preset: p, active, fit, recommended, onPick }: { preset: P
   );
 }
 
-/** How hard RoALT works this PC: what is in use now, and a preset to pick, reviewed before it
- * applies. `block`: its name on Settings' page (as the other panels'). */
 export function PresetsPanel({ block }: { block?: string }) {
   const settings = useSettings().data!;
   const { open, picked } = useReview();
   const presets = useRef<HTMLDivElement>(null);
   useJumpTarget("presets", presets);
 
-  // An account's own cap beats a preset's, so it isn't what those clients get.
-  // A pick naming no setting would match any settings (isApplied skips what it leaves out).
   const candidates = [...PRESETS, ...(picked && named(picked) ? [{ label: "performance.bench.title" as Key, profile: picked }] : [])];
   const accounts = useAccounts().data ?? [];
   const active = ownCaps(accounts) ? undefined : candidates.find((p) => isApplied(p.profile, settings));
   const using = active ? t("performance.using", { name: t(active.label) }) : t("performance.custom");
-  // By specs alone: rough, but there before any client runs. Until it answers, the cards are as they were.
   const specs = useQuery({ queryKey: ["specs"], queryFn: api.performanceSpecs, staleTime: 5 * 60_000 }).data;
   const want = Math.max(1, accounts.filter((a) => a.status === "valid").length);
   const pick = specs && recommend(specs.rooms, want, specs.integrated);
   const fitOf = (id: string) => {
     if (!specs || !(id in specs.rooms)) return undefined;
     const n = specs.rooms[id as keyof typeof specs.rooms];
-    return id === pick && n < want ? t("performance.specs.notAll", { n: fmtNum(n), m: fmtNum(want) }) : t("performance.bench.room", { n: fmtNum(n) });
+    if (id === pick && n < want) return t("performance.specs.notAll", { n: fmtNum(n), m: fmtNum(want) });
+    return t(specs.measured.includes(id) ? "performance.specs.roomMeasured" : "performance.bench.room", { n: fmtNum(n) });
   };
   const gb = (mb: number) => fmtNum(mb / 1024, { maximumFractionDigits: 1 });
 
@@ -277,19 +260,48 @@ export function PresetsPanel({ block }: { block?: string }) {
   );
 }
 
-/** For this PC: measures the clients in a game and offers what to turn on, through the review. */
 export function BenchPanel({ block }: { block?: string }) {
   const settings = useSettings().data!;
   const [previewFps] = usePreviewFps();
-  const { pick } = useReview();
+  const { pick, open } = useReview();
   return (
     <section className="set-section" data-block={block}>
+      <Insights onReview={open} />
       <ForThisPc settings={settings} previewFps={previewFps} onReview={pick} />
     </section>
   );
 }
 
-/** Share your setup: a share code or a file, each read back through the review. */
 export function SharePanel({ block }: { block?: string }) {
   return <ShareRow block={block} onProfile={useReview().open} />;
+}
+
+export function GameRulesPanel({ block }: { block?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useJumpTarget("gameRules", ref);
+  const qc = useQueryClient();
+  const rules = useQuery({ queryKey: qk.gameRules, queryFn: api.gameRules }).data ?? [];
+  const remove = (universeId: number) => api.gameRuleRemove(universeId).then(() => qc.invalidateQueries({ queryKey: qk.gameRules }), toastError);
+  return (
+    <SettingSection sub label="performance.gameRules" block={block}>
+      <div ref={ref} className="set-row">
+        <p className="set-text set-hint">{t("performance.gameRulesHint")}</p>
+        {rules.length ? (
+          <ul className="flex flex-col gap-1">
+            {rules.map((r) => (
+              <li key={r.universeId} className="set-line">
+                <span className="set-text min-w-0 truncate">{r.name}</span>
+                <span className="set-control">
+                  <span className="text-fg-2">{t(presetOf(r.profile)?.label ?? "performance.custom")}</span>
+                  <IconButton icon="trash" size="sm" label={t("performance.gameRuleRemove", { name: r.name })} onClick={() => void remove(r.universeId)} />
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-fg-2">{t("performance.gameRulesEmpty")}</p>
+        )}
+      </div>
+    </SettingSection>
+  );
 }

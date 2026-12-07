@@ -1,22 +1,9 @@
-//! Per-client limits, set through Windows rather than in the client: a job object with a hard
-//! CPU cap, efficiency mode (EcoQoS with below-normal priority and very low memory priority), CPU
-//! affinity and a periodic working-set trim, sooner if its memory grows (`K32EmptyWorkingSet`: Windows
-//! pages the client's memory out, it pages back in as used; nothing is read or written). `plan` adds the settings:
-//! the adaptive manager's background limits, the fair CPU cap, the default trim and auto-spread
-//! affinity; the client being played, loading or hung, and Full quality accounts, get none of those.
-//! Roblox has no per-client frame cap RoALT could set without touching the client; a CPU cap is
-//! what lowers its load (its frame rate drops with it). Trim and memory priority lower the working
-//! set and RAM pressure, not commit. Process handles stay short-lived and are checked against the
-//! start time as in `process`; only the job handle is kept, so its cap can change later.
-//! A job outlives RoALT while its client runs, but a restarted RoALT can't find it again (nor
-//! knows what was set), so RoALT takes its limits back when it exits (`release_all`), resets what
-//! it can on the clients it follows again (`reset_followed`) and sets them anew.
+// Roblox has no per-client frame cap that can be set without touching the client: a CPU cap is what lowers its load.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The app is exiting and took its limits off: the tracker loop must not put them back.
 static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 use windows::Win32::Foundation::HANDLE;
@@ -26,6 +13,7 @@ use windows::Win32::System::JobObjects::{
     JobObjectCpuRateControlInformation, SetInformationJobObject,
 };
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::SystemInformation::{CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetProcessAffinityMask, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW, SetProcessAffinityMask, NORMAL_PRIORITY_CLASS,
     PROCESS_ACCESS_RIGHTS, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
@@ -38,78 +26,58 @@ use super::process::{open, started};
 use crate::error::{AppError, Result};
 use crate::model::{Limits, Settings};
 
-/// A client settles this long before its first trim, so it isn't paged out only to fault back in.
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: HANDLE, priority: i32) -> i32;
+    #[cfg(test)]
+    fn D3DKMTGetProcessSchedulingPriorityClass(process: HANDLE, priority: *mut i32) -> i32;
+}
+const GPU_BELOW_NORMAL: i32 = 1;
+const GPU_NORMAL: i32 = 2;
+
 const FIRST_TRIM: Duration = Duration::from_secs(120);
-// ponytail: a guess, as all down to `GROWTH_MB`; tune from real clients at scale.
-/// What a client gets back after a trim before its memory says anything.
 const REBOUND: Duration = Duration::from_secs(60);
-/// How often a client's memory is read, to see whether it grew.
 const LOOK: Duration = Duration::from_secs(10);
-/// Its memory has settled when it stayed within `STEADY_MB` (or a twentieth) for this long. A capped
-/// client can take minutes to fault back in, and that must not read as growth.
 const SETTLE: Duration = Duration::from_secs(60);
 const STEADY_MB: u64 = 25;
-/// The shortest time between trims for growth; it doubles each time (`grown_trim`).
 const TRIM_GAP: Duration = Duration::from_secs(120);
-/// Growth under this isn't worth a trim, however small the client.
 const GROWTH_MB: u64 = 150;
-// ponytail: guesses, unmeasured; tune both from real clients at scale.
-/// The share of all CPU (percent) the fair cap divides among the clients.
 const BUDGET: u32 = 75;
-/// What no client goes under: a quarter of one core, in percent of one core.
 const FLOOR: u32 = 25;
-/// A trim that failed is tried again this soon, not a whole interval later.
 const TRIM_RETRY: Duration = Duration::from_secs(60);
-/// How long after a trim its client's memory is logged: what shows whether trims help.
 const TRIM_FOLLOW_SECS: [u64; 3] = [10, 60, 300];
-/// How long a gone client's summary waits for `at_end`: past the tracker's 120 s `REBIND_MS`.
 const GONE_FOR: Duration = Duration::from_secs(300);
 
-/// A trim whose effect is still being logged.
 struct TrimFollow {
     why: &'static str,
     pid: u32,
     t0: u64,
     at: Instant,
-    /// How many of `TRIM_FOLLOW_SECS` are done.
     done: usize,
 }
 
-/// A reading as the trim log shows it (pure).
 fn memory_line(r: &super::metrics::Reading) -> String {
     format!("working set {} MB, private working set {} MB, commit {} MB", r.working_set >> 20, r.memory >> 20, r.private >> 20)
 }
 
-/// Our own job object; never a handle to the client.
 pub(crate) struct Job(Owned<HANDLE>);
 // SAFETY: a job handle may be used from any thread; it is only used under the Limiter's lock.
 unsafe impl Send for Job {}
 
-/// What has been applied to one instance's current process.
 struct Applied {
     pid: u32,
     t0: u64,
     job: Option<Job>,
     limits: Limits,
-    /// When its next trim is due (`next_trim`).
     next_trim: Instant,
     last_trim: Option<Instant>,
-    /// Where its memory settled (bytes), which growth is measured from.
     baseline: Option<u64>,
-    /// Since when, and from what reading, its memory has held still.
     steady: Option<(Instant, u64)>,
-    /// When its memory is next read.
     look_at: Instant,
-    /// How long after its last trim its memory growing may trim it again.
     gap: Duration,
-    /// Its memory grew again before `gap` was over.
     regrew: bool,
-    /// Limits that failed to apply to this pid: not retried every poll.
     failed: Option<Limits>,
-    /// Its last CPU cap wasn't set (`plan` keeps it pinned then).
     cap_failed: bool,
-    /// When a CPU cap, efficiency mode or cores were last set on it, and when it was last trimmed
-    /// (on schedule or by hand), for `summary`: each opens a handle on the client.
     changed: Option<Instant>,
     trimmed_at: Option<Instant>,
 }
@@ -136,7 +104,6 @@ impl Applied {
         }
     }
 
-    /// It is being trimmed at `now`, on a schedule of `every` minutes.
     fn trimmed(&mut self, now: Instant, every: u32) {
         self.next_trim = now + Duration::from_secs(u64::from(every) * 60);
         self.last_trim = Some(now);
@@ -145,13 +112,11 @@ impl Applied {
         self.regrew = false;
     }
 
-    /// Its memory has to settle again before growth means anything.
     fn forget_memory(&mut self) {
         self.baseline = None;
         self.steady = None;
     }
 
-    /// Sets the cap on its job, made the first time.
     fn set_job_cap(&mut self, cap: Option<u8>) -> Result<()> {
         if let Some(job) = &self.job {
             return set_cap(job, cap);
@@ -171,10 +136,7 @@ pub struct Limiter {
     applied: Mutex<HashMap<String, Applied>>,
     free: Mutex<(Vec<String>, Option<u32>)>,
     follows: Mutex<Vec<TrimFollow>>,
-    /// Clients followed again after a restart that were already in a job (`reset_followed`).
     old_jobs: Mutex<Vec<u32>>,
-    /// `summary` of the instances `sync` forgot, by id, and when: the tracker may give a gone client
-    /// up only `REBIND_MS` later. Taken by `at_end`, else dropped after `GONE_FOR`.
     gone: Mutex<HashMap<String, (Instant, String)>>,
 }
 
@@ -189,12 +151,10 @@ impl Limiter {
         }
     }
 
-    /// Client `pid` was already in a job when followed again after a restart.
     pub fn mark_old_job(&self, pid: u32) {
         self.old_jobs.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
     }
 
-    /// What RoALT was doing to instance `id` (process `pid`) as it ended, for the autopsy.
     pub fn at_end(&self, id: &str, pid: u32) -> String {
         if let Some((_, s)) = self.gone.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
             return s;
@@ -203,8 +163,6 @@ impl Limiter {
         self.summary_of(id, pid, map.get(id), Instant::now())
     }
 
-    /// `summary` with what the limiter knows of the client besides `a`. Takes `free` and
-    /// `old_jobs`: call it with `applied` locked or not, never the other way round.
     fn summary_of(&self, id: &str, pid: u32, a: Option<&Applied>, now: Instant) -> String {
         let old_job = self.old_jobs.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid);
         let free = {
@@ -214,8 +172,6 @@ impl Limiter {
         summary(a, old_job, free, now)
     }
 
-    /// Trims the client and logs its memory now and at `TRIM_FOLLOW_SECS` after. The Memory column
-    /// before and after, in MB (0 where it can't be read).
     pub fn logged_trim(&self, why: &'static str, pid: u32, t0: u64) -> Result<(u64, u64)> {
         let read = || super::metrics::read(pid, t0);
         let before = read();
@@ -231,8 +187,6 @@ impl Limiter {
         Ok((mb(before), mb(after)))
     }
 
-    /// Logs the memory of the clients a trim's next measurement is due for (`read`, as
-    /// `metrics::read`); done with those finished or gone.
     fn follow_trims(&self, now: Instant, read: impl Fn(u32, u64) -> Option<super::metrics::Reading>) {
         self.follows.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|f| {
             let secs = TRIM_FOLLOW_SECS[f.done];
@@ -246,7 +200,6 @@ impl Limiter {
         });
     }
 
-    /// Its trim failed: sooner than the schedule again.
     fn trim_failed(&self, pid: u32, t0: u64, now: Instant) {
         let mut map = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = map.values_mut().find(|a| (a.pid, a.t0) == (pid, t0)) {
@@ -254,14 +207,10 @@ impl Limiter {
         }
     }
 
-    /// What each client really has now, for the UI: what `apply` managed to set.
     pub fn in_force(&self) -> Vec<(String, Limits)> {
         self.applied.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(id, a)| (id.clone(), a.limits)).collect()
     }
 
-    /// Brings the client `pid` (started at `t0`) of instance `id` to `limits`, changing only
-    /// what differs from what was applied to it before. Each limit on its own: one Windows refuses
-    /// (a cap under RDS, say) doesn't cost the others; the first error is returned.
     pub fn apply(&self, id: &str, pid: u32, t0: u64, limits: Limits) -> Result<()> {
         let mut map = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         let a = map.entry(id.to_owned()).or_insert_with(|| Applied::new(pid, t0));
@@ -269,7 +218,6 @@ impl Limiter {
             *a = Applied::new(pid, t0);
         }
         let mut r = Ok(());
-        // No cap wanted: none to have failed, whether or not one is being taken off now.
         if limits.cpu_cap.is_none() {
             a.cap_failed = false;
         }
@@ -306,18 +254,14 @@ impl Limiter {
         r
     }
 
-    /// The ids whose CPU cap failed, for `plan`.
     pub fn uncapped(&self) -> Vec<String> {
         self.applied.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, a)| a.cap_failed).map(|(id, _)| id.clone()).collect()
     }
 
-    /// One client whose trim is due at `now`, its next one set. One a call: trimming 50 clients at
-    /// once would stall the poll and have them all fault back in together.
     fn due_trim(&self, now: Instant) -> Option<(u32, u64)> {
         let mut map = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         map.values_mut().find_map(|a| {
             let m = a.limits.trim_every_min.filter(|&m| m > 0 && now >= a.next_trim)?;
-            // Quiet for a whole interval: growth may act quickly again.
             if !a.regrew {
                 a.gap = TRIM_GAP;
             }
@@ -326,16 +270,11 @@ impl Limiter {
         })
     }
 
-    /// One client whose memory (`read`, bytes) grew well past where it settled, between the
-    /// scheduled trims. Never one running `free`: the schedule is all a client in use asked for. The
-    /// gap doubles up to the interval each time: a client whose memory keeps coming back only pays
-    /// for faulting it in again, so it soon gets no more than the schedule.
     fn grown_trim(&self, now: Instant, free: impl Fn(&str, u32) -> bool, read: impl Fn(u32, u64) -> Option<u64>) -> Option<(u32, u64)> {
         let mut map = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         for (id, a) in map.iter_mut() {
             let (Some(m), Some(last)) = (a.limits.trim_every_min.filter(|&m| m > 0), a.last_trim) else { continue };
             if free(id, a.pid) {
-                // What it takes meanwhile isn't growth to trim as soon as it leaves the front.
                 a.forget_memory();
                 a.look_at = now + FIRST_TRIM;
                 continue;
@@ -355,7 +294,6 @@ impl Limiter {
                     }
                     a.regrew = true;
                 }
-                // Lower by far: the user's trim or Windows' own, and it is on its way back up.
                 Some(base) if memory < base && !steady(base) => a.forget_memory(),
                 Some(_) => {}
                 None => match a.steady {
@@ -371,14 +309,10 @@ impl Limiter {
         None
     }
 
-    /// Who `plan` last let run free: the ids and the pid in front.
     fn note_free(&self, ids: &[String], front: Option<u32>) {
         *self.free.lock().unwrap_or_else(|e| e.into_inner()) = (ids.to_vec(), front);
     }
 
-    /// At exit: takes back what was set (CPU cap off, efficiency mode off, every core), so a
-    /// restarted RoALT, which assumes nothing is set, starts from the client's own state.
-    // ponytail: a RoALT killed outright or aborted by a panic can't: see `reset_followed`.
     pub fn release_all(&self) {
         RELEASED.store(true, std::sync::atomic::Ordering::Relaxed);
         let applied = std::mem::take(&mut *self.applied.lock().unwrap_or_else(|e| e.into_inner()));
@@ -399,9 +333,6 @@ impl Limiter {
         }
     }
 
-    /// After each tracker poll, with `plan`'s limits: brings every running client to them
-    /// (only what changed, plus one trim that is due) and forgets instances no longer running.
-    /// Limits that failed are not tried again on the same process until they change.
     pub fn sync(&self, clients: &[(String, u32, u64, Limits)]) {
         if RELEASED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -446,13 +377,8 @@ impl Limiter {
     }
 }
 
-/// A client followed again after RoALT restarted, which may never have got to `release_all`: its
-/// efficiency mode and cores go back to the client's own (`sync` then sets what it should have).
-// ponytail: a cap can't be reset: its job's name went with RoALT's handle, and Windows has no way to
-// reach a process's job without one. So after RoALT is killed the old cap stays until the client
-// closes (a new job nests inside it), even on the client played. A helper process holding the job
-// handles would lift it. Being in a job doesn't prove a cap (one taken off leaves its job behind),
-// so this is only logged. Returns whether it is in a job.
+// A cap can't be reset: Windows can't reach a process's job without the handle that went with the old
+// RoALT, and being in a job doesn't prove a cap (one taken off leaves its job behind).
 pub fn reset_followed(pid: u32, t0: u64) -> bool {
     if let Err(e) = set_eco(pid, t0, false).and_then(|()| set_affinity(pid, t0, None)) {
         log::warn!("could not reset the limits of client {pid}: {e}");
@@ -467,10 +393,6 @@ pub fn reset_followed(pid: u32, t0: u64) -> bool {
     inside
 }
 
-/// What RoALT was doing to a client (pure, `a` as applied to it, `now` when asked): its limits,
-/// how long since they were last set and since it was last trimmed, whether it carried a job from
-/// before a RoALT restart, and whether it ran free (in front or played). For the autopsy, to see
-/// whether disconnects follow any of these.
 fn summary(a: Option<&Applied>, old_job: bool, free: bool, now: Instant) -> String {
     let ago = |t: Option<Instant>| t.map_or_else(|| "never".to_owned(), |t| format!("{} s before", now.saturating_duration_since(t).as_secs()));
     let l = a.map(|a| a.limits).unwrap_or_default();
@@ -485,8 +407,6 @@ fn summary(a: Option<&Applied>, old_job: bool, free: bool, now: Instant) -> Stri
     )
 }
 
-/// The accounts the user plays: the Full quality ones. Their clients keep their window, sound,
-/// graphics and frame rate: no layout, tiny, cap or mute.
 pub fn played(s: &crate::App) -> Vec<i64> {
     s.db.full_quality_accounts().unwrap_or_else(|e| {
         log::debug!("could not read the Full quality accounts: {e}");
@@ -494,7 +414,6 @@ pub fn played(s: &crate::App) -> Vec<i64> {
     })
 }
 
-/// `plan` for the clients running now, from what the tracker and the limiter know.
 pub fn plan_now(s: &crate::App, v: &Settings, clients: &[(String, u32, u64, Limits)], throttled: &[String]) -> Vec<(String, u32, u64, Limits)> {
     let full_quality = played(s);
     let free = s.tracker.free(&full_quality, crate::commands::now_ms());
@@ -504,22 +423,22 @@ pub fn plan_now(s: &crate::App, v: &Settings, clients: &[(String, u32, u64, Limi
         log::debug!("could not read the accounts' profiles: {e}");
         HashMap::new()
     });
+    let rules = s.db.game_rules().unwrap_or_else(|e| {
+        log::debug!("could not read the game rules: {e}");
+        HashMap::new()
+    });
     let own = clients
         .iter()
         .filter_map(|c| {
-            let p = profiles.get(&s.tracker.get(&c.0)?.account_id)?;
-            Some((c.0.clone(), crate::performance::overlay(v, Some(p)).into_owned()))
+            let i = s.tracker.get(&c.0)?;
+            let (rule, p) = (i.universe_id.and_then(|u| rules.get(&u)).map(|r| &r.profile), profiles.get(&i.account_id));
+            (rule.is_some() || p.is_some()).then(|| (c.0.clone(), crate::performance::layered(v, rule, p).into_owned()))
         })
         .collect();
-    plan(clients, v, front, crate::commands::cores(), throttled, &free, &s.limiter.uncapped(), &own)
+    let shield = v.load_shield && s.tracker.first_loading(crate::commands::now_ms());
+    plan(clients, v, front, crate::commands::cores(), throttled, &free, &s.limiter.uncapped(), &own, shield)
 }
 
-/// The limits each running client gets (`clients` as `Tracker::clients`, with the limits the
-/// user set): `effective`, free when its pid is `foreground` (the one owning the window in front)
-/// or its id in `free`, with its auto-spread share of `cores` (`uncapped` ids: `pin`) and the fair
-/// cap; then the memory throttle's cap on the `throttled` ids. `own`: the settings of the clients
-/// whose account has its own profile (`performance::overlay`), by id; what every client shares
-/// (spread, fair cap, throttle) is always `v`'s.
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     clients: &[(String, u32, u64, Limits)],
@@ -530,6 +449,7 @@ pub fn plan(
     free: &[String],
     uncapped: &[String],
     own: &HashMap<String, Settings>,
+    shield: bool,
 ) -> Vec<(String, u32, u64, Limits)> {
     let n = clients.len() as u32;
     let fair = v.fair_cap.then(|| fair_cap(n, cores));
@@ -540,21 +460,22 @@ pub fn plan(
             let i = i as u32;
             let share = match v.auto_spread && n > 1 {
                 true if uncapped.contains(id) => Some(pin(i, n, cores)),
-                true => spread(i, n, cores),
+                true => share(i, n, cores),
                 false => None,
             };
-            let mut l = effective(*manual, foreground == Some(*pid) || free.contains(id), own.get(id).unwrap_or(v), share, fair);
+            let is_free = foreground == Some(*pid) || free.contains(id);
+            let mut l = effective(*manual, is_free, own.get(id).unwrap_or(v), share, fair);
             if v.mem_throttle.mb > 0 && throttled.contains(id) {
                 l.cpu_cap = Some(throttle_cap(l.cpu_cap, v.mem_throttle.cpu_cap));
+            }
+            if shield && !is_free && manual.cpu_cap.is_none() {
+                l.cpu_cap = Some(throttle_cap(l.cpu_cap, shield_cap(n, cores)));
             }
             (id.clone(), *pid, *t0, l)
         })
         .collect()
 }
 
-/// One client's limits (pure): its own, and nothing more when it runs `free`. Otherwise each limit
-/// it says nothing about comes from the adaptive manager's background limits, then the default
-/// trim, the auto-spread `share` and the `fair` cap (which also tightens the adaptive manager's).
 pub fn effective(manual: Limits, free: bool, v: &Settings, share: Option<u64>, fair: Option<u8>) -> Limits {
     if free {
         return manual;
@@ -578,20 +499,18 @@ pub fn effective(manual: Limits, free: bool, v: &Settings, share: Option<u64>, f
     l
 }
 
-/// The CPU cap of a throttled client (pure): the throttle's, or its own if that is tighter.
 pub fn throttle_cap(own: Option<u8>, throttle: u8) -> u8 {
     own.map_or(throttle, |c| c.min(throttle))
 }
 
-/// Each of `n` clients' CPU cap (percent of all `cores`, pure): its share of `BUDGET`, at least
-/// `FLOOR` of one core.
 pub fn fair_cap(n: u32, cores: u32) -> u8 {
     (BUDGET / n.max(1)).max(FLOOR.div_ceil(cores.max(1))).clamp(1, 100) as u8
 }
 
-/// When a client is next trimmed after its trim interval became `every` (pure): `FIRST_TRIM` from
-/// `now`, and not before an interval has passed since its `last` trim, so one going in and out of
-/// the front isn't trimmed each time it leaves.
+pub fn shield_cap(n: u32, cores: u32) -> u8 {
+    fair_cap(n.saturating_mul(2), cores)
+}
+
 fn next_trim(now: Instant, last: Option<Instant>, every: Option<u32>) -> Instant {
     let settled = now + FIRST_TRIM;
     match (last, every) {
@@ -600,20 +519,14 @@ fn next_trim(now: Instant, last: Option<Instant>, every: Option<u32>) -> Instant
     }
 }
 
-/// Whether memory went far enough past `base` (bytes, pure) to be worth a trim: a quarter, and `GROWTH_MB`.
 fn grew(memory: u64, base: u64) -> bool {
     memory > base + (base / 4).max(GROWTH_MB * 1024 * 1024)
 }
 
-/// Client `i` of `n`'s cores out of `cores` (at most 64), round-robin (pure): every n-th core. None
-/// when that can't give each client two: sharing one core only stacks its threads.
 pub fn spread(i: u32, n: u32, cores: u32) -> Option<u64> {
     (n.saturating_mul(2) <= cores.clamp(1, 64)).then(|| pin(i, n, cores))
 }
 
-/// As `spread`, however few cores there are: with at least as many cores as clients each gets
-/// every n-th core; with more clients, one core each. Only for a client whose CPU cap failed, the
-/// one limit it has left.
 fn pin(i: u32, n: u32, cores: u32) -> u64 {
     let cores = cores.clamp(1, 64);
     if n >= cores {
@@ -622,12 +535,82 @@ fn pin(i: u32, n: u32, cores: u32) -> u64 {
     (0..cores).filter(|c| c % n == i % n).fold(0, |m, c| m | 1 << c)
 }
 
-/// The mask actually set: the cores asked for that exist (`system`); None when none do (pure).
+struct Lp {
+    index: u32,
+    core: u8,
+    class: u8,
+}
+
+fn topology() -> &'static Option<Vec<Lp>> {
+    static TOPOLOGY: OnceLock<Option<Vec<Lp>>> = OnceLock::new();
+    TOPOLOGY.get_or_init(|| {
+        let mut len = 0u32;
+        let _ = unsafe { GetSystemCpuSetInformation(None, 0, &mut len, None, None) };
+        let mut buf = vec![0u8; len as usize];
+        if !unsafe { GetSystemCpuSetInformation(Some(buf.as_mut_ptr().cast()), len, &mut len, None, None) }.as_bool() {
+            return None;
+        }
+        let mut lps = Vec::new();
+        let mut off = 0;
+        while off + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= (len as usize).min(buf.len()) {
+            let e = unsafe { buf.as_ptr().add(off).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+            if e.Size == 0 {
+                break;
+            }
+            off += e.Size as usize;
+            let c = unsafe { e.Anonymous.CpuSet };
+            if e.Type == CpuSetInformation && c.Group == 0 && c.LogicalProcessorIndex < 64 {
+                lps.push(Lp { index: c.LogicalProcessorIndex.into(), core: c.CoreIndex, class: c.EfficiencyClass });
+            }
+        }
+        lps.iter().any(|l| l.class != lps[0].class).then_some(lps)
+    })
+}
+
+pub fn efficiency_classes() -> Vec<u8> {
+    let Some(t) = topology() else { return Vec::new() };
+    let mut classes = vec![0; t.iter().map(|l| l.index as usize + 1).max().unwrap_or(0)];
+    for l in t {
+        classes[l.index as usize] = l.class;
+    }
+    classes
+}
+
+fn hybrid_order(lps: &[Lp]) -> (Vec<u32>, usize) {
+    let e = lps.iter().map(|l| l.class).min().unwrap_or(0);
+    let mut by_index: Vec<&Lp> = lps.iter().collect();
+    by_index.sort_by_key(|l| l.index);
+    let mut seen = std::collections::HashSet::new();
+    let mut ranked: Vec<(u8, u32)> = by_index
+        .iter()
+        .map(|l| (if l.class == e { 0 } else if seen.insert(l.core) { 1 } else { 2 }, l.index))
+        .collect();
+    ranked.sort();
+    let e_count = ranked.iter().filter(|r| r.0 == 0).count();
+    (ranked.into_iter().map(|(_, i)| i).collect(), e_count)
+}
+
+fn spread_on(i: u32, n: u32, order: &[u32], e_count: usize) -> Option<u64> {
+    let two = n.saturating_mul(2) as usize;
+    (two <= order.len()).then(|| {
+        order.iter().take(two.max(e_count)).enumerate().filter(|(j, _)| *j as u32 % n == i % n).fold(0, |m, (_, &c)| m | 1 << c)
+    })
+}
+
+fn share(i: u32, n: u32, cores: u32) -> Option<u64> {
+    match topology().as_deref().filter(|t| t.len() == cores as usize) {
+        Some(t) => {
+            let (order, e_count) = hybrid_order(t);
+            spread_on(i, n, &order, e_count)
+        }
+        None => spread(i, n, cores),
+    }
+}
+
 pub fn clamp_affinity(mask: u64, system: u64) -> Option<u64> {
     Some(mask & system).filter(|&m| m != 0)
 }
 
-/// Pages the client's working set out now (`K32EmptyWorkingSet`, needs PROCESS_SET_QUOTA plus PROCESS_QUERY_LIMITED_INFORMATION, which `client` adds).
 pub fn trim(pid: u32, t0: u64) -> Result<()> {
     let h = client(pid, t0, PROCESS_SET_QUOTA)?;
     // SAFETY: `h` is live with PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION.
@@ -636,13 +619,10 @@ pub fn trim(pid: u32, t0: u64) -> Result<()> {
         .map_err(|e| AppError::Internal(tr!("Could not trim Roblox (process {pid}): {why}", pid = pid, why = e.message())))
 }
 
-/// Sets the cores the client may use; None: all of them (the system's mask). A mask naming no
-/// existing core is refused.
 fn set_affinity(pid: u32, t0: u64, mask: Option<u64>) -> Result<()> {
     let h = client(pid, t0, PROCESS_SET_INFORMATION)?;
     let (mut own, mut system) = (0usize, 0usize);
-    // SAFETY: `h` is live with PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION; the
-    // out pointers are locals.
+    // SAFETY: `h` is live with PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION; the out pointers are locals.
     unsafe { GetProcessAffinityMask(*h, &mut own, &mut system) }.map_err(|e| failed(pid, e))?;
     let mask = match mask {
         Some(m) => clamp_affinity(m, system as u64).ok_or_else(|| AppError::Invalid(tr!("None of those CPU cores exist here.")))?,
@@ -657,7 +637,6 @@ pub(crate) fn new_job() -> Result<Job> {
     unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map(|h| Job(unsafe { Owned::new(h) })).map_err(|e| AppError::Internal(e.message()))
 }
 
-/// None turns the cap off (the job stays, with no limit).
 fn set_cap(job: &Job, cap: Option<u8>) -> Result<()> {
     let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
         ControlFlags: match cap {
@@ -679,9 +658,7 @@ fn set_cap(job: &Job, cap: Option<u8>) -> Result<()> {
     .map_err(|e| AppError::Internal(tr!("Could not set the CPU limit: {why}", why = e.message())))
 }
 
-/// On: EcoQoS, below-normal priority, and what may fail without harm on older Windows: ignoring
-/// timer resolution requests and very low memory priority. Off: a control mask of 0, the documented
-/// way back to what the system manages.
+// A control mask of 0 is the documented way back to what the system manages.
 fn set_eco(pid: u32, t0: u64, on: bool) -> Result<()> {
     let h = client(pid, t0, PROCESS_SET_INFORMATION)?;
     let throttling = |mask: u32| {
@@ -692,7 +669,6 @@ fn set_eco(pid: u32, t0: u64, on: bool) -> Result<()> {
     let memory = MEMORY_PRIORITY_INFORMATION { MemoryPriority: if on { MEMORY_PRIORITY_VERY_LOW } else { MEMORY_PRIORITY_NORMAL } };
     // SAFETY: as above, for `memory`.
     let memory = unsafe { SetProcessInformation(*h, ProcessMemoryPriority, (&raw const memory).cast(), size_of::<MEMORY_PRIORITY_INFORMATION>() as u32) };
-    // First, so that a refusal leaves nothing half on while efficiency mode counts as off.
     match memory {
         Err(e) if on => return Err(failed(pid, e)),
         Err(e) => log::warn!("process {pid}: memory priority not put back: {e}"),
@@ -708,10 +684,14 @@ fn set_eco(pid: u32, t0: u64, on: bool) -> Result<()> {
     };
     done.map_err(|e| failed(pid, e))?;
     // SAFETY: as above.
-    unsafe { SetPriorityClass(*h, if on { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) }.map_err(|e| failed(pid, e))
+    unsafe { SetPriorityClass(*h, if on { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) }.map_err(|e| failed(pid, e))?;
+    let st = unsafe { D3DKMTSetProcessSchedulingPriorityClass(*h, if on { GPU_BELOW_NORMAL } else { GPU_NORMAL }) };
+    if st < 0 {
+        log::debug!("process {pid}: GPU priority not set: {st:#x}");
+    }
+    Ok(())
 }
 
-/// A short-lived handle to the client, only if `pid` is still the process started at `t0`.
 fn client(pid: u32, t0: u64, rights: PROCESS_ACCESS_RIGHTS) -> Result<Owned<HANDLE>> {
     let h = open(pid, rights | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
         .ok_or_else(|| AppError::Internal(tr!("Could not reach Roblox (process {pid}).", pid = pid)))?;
@@ -736,7 +716,6 @@ mod tests {
     use super::*;
     use crate::instances::process::start_time;
 
-    /// A harmless process to limit, with its pid and start time.
     fn ping() -> (Child, u32, u64) {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let child = Command::new(std::path::Path::new(&root).join(r"System32\PING.EXE"))
@@ -755,8 +734,7 @@ mod tests {
         let l = Limiter::new();
         let capped = Limits { cpu_cap: Some(15), eco: true, ..Limits::default() };
         l.apply("i", pid, t0, capped).unwrap();
-        l.apply("i", pid, t0, Limits { cpu_cap: Some(50), ..Limits::default() }).unwrap(); // same job, new rate
-        // One core, then every core again; trimmed now, and on a schedule from then on.
+        l.apply("i", pid, t0, Limits { cpu_cap: Some(50), ..Limits::default() }).unwrap();
         l.apply("i", pid, t0, Limits { affinity: Some(1), trim_every_min: Some(5), ..Limits::default() }).unwrap();
         assert_eq!(affinity(pid), 1);
         trim(pid, t0).unwrap();
@@ -792,8 +770,7 @@ mod tests {
         own as u64
     }
 
-    /// The process's power throttling masks, as Windows has them: (control, state). None where
-    /// Windows can't read them back (before Windows 11), though it still sets them.
+    // Before Windows 11 these can't be read back, though they are still set.
     fn throttling(pid: u32) -> Option<(u32, u32)> {
         let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
         let mut s = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
@@ -807,6 +784,13 @@ mod tests {
         }
     }
 
+    fn gpu_class(pid: u32) -> Option<i32> {
+        let h = open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
+        let mut class = -1;
+        let st = unsafe { D3DKMTGetProcessSchedulingPriorityClass(*h, &mut class) };
+        (st >= 0).then_some(class)
+    }
+
     #[test]
     fn efficiency_mode_holds_and_goes_back_to_the_system() {
         let (mut child, pid, t0) = ping();
@@ -815,10 +799,12 @@ mod tests {
         if let Some(masks) = throttling(pid) {
             assert_eq!(masks, (both, both));
         }
+        assert!(matches!(gpu_class(pid), None | Some(GPU_BELOW_NORMAL)));
         set_eco(pid, t0, false).unwrap();
         if let Some(masks) = throttling(pid) {
             assert_eq!(masks, (0, 0));
         }
+        assert!(matches!(gpu_class(pid), None | Some(GPU_NORMAL)));
         child.kill().unwrap();
         child.wait().unwrap();
     }
@@ -826,7 +812,6 @@ mod tests {
     #[test]
     fn a_followed_client_gets_its_efficiency_mode_and_cores_back() {
         let (mut child, pid, t0) = ping();
-        // What a RoALT that was killed leaves behind: it never told this one.
         Limiter::new().apply("i", pid, t0, Limits { eco: true, affinity: Some(1), ..Limits::default() }).unwrap();
         reset_followed(pid, t0);
         if let Some(masks) = throttling(pid) {
@@ -864,7 +849,6 @@ mod tests {
         assert_eq!(l.due_trim(now), None, "not again until its interval has passed");
         assert!(l.due_trim(now + Duration::from_secs(15 * 60)).is_some());
 
-        // Its interval being set (a client settling) puts the first trim off.
         let (mut child, pid, t0) = ping();
         let l = Limiter::new();
         l.apply("i", pid, t0, every(1)).unwrap();
@@ -890,7 +874,6 @@ mod tests {
         let at = |s: u64| start + Duration::from_secs(s);
         let busy = |_: &str, _: u32| false;
         let grown = |s: u64, mb: u64| l.grown_trim(at(s), busy, |_, _| Some(mb * MB));
-        // Settles at `mb`: two readings a minute apart. The next look is 70 s after `s`.
         let settle = |s: u64, mb: u64| {
             assert_eq!(grown(s, mb), None);
             assert_eq!(grown(s + 60, mb), None);
@@ -901,7 +884,6 @@ mod tests {
         l.applied.lock().unwrap().get_mut("a").unwrap().trimmed(at(0), 15);
         assert_eq!(l.grown_trim(at(30), busy, |_, _| panic!("read while it gets its memory back")), None);
 
-        // Still faulting back in: never settles, so nothing reads as growth.
         for (s, mb) in [(60, 100), (70, 200), (80, 300), (90, 400), (100, 500), (110, 600), (120, 700)] {
             assert_eq!(grown(s, mb), None);
         }
@@ -911,7 +893,6 @@ mod tests {
         assert_eq!(l.grown_trim(at(195), busy, |_, _| panic!("read before the next look")), None);
         assert_eq!(grown(200, 850), None, "under a quarter");
         assert_eq!(grown(210, 850), None);
-        // Far lower without a trim of RoALT's: the user's, or Windows'. It must settle again.
         assert_eq!(grown(220, 50), None);
         assert_eq!(l.applied.lock().unwrap()["a"].baseline, None);
         assert_eq!(grown(230, 900), None, "not growth");
@@ -920,7 +901,6 @@ mod tests {
         assert_eq!(grown(310, 1000), Some((1, 1)), "grown, 2 min after the last");
         assert_eq!(l.applied.lock().unwrap()["a"].gap, Duration::from_secs(240));
 
-        // Coming back at once: each trim for growth waits twice as long, up to the interval.
         settle(370, 700);
         assert_eq!(grown(440, 1000), None, "4 min, not 2");
         assert!(l.applied.lock().unwrap()["a"].regrew);
@@ -929,22 +909,18 @@ mod tests {
         assert_eq!(l.applied.lock().unwrap()["a"].next_trim, at(550 + 15 * 60), "the schedule starts over");
         assert!(!l.applied.lock().unwrap()["a"].regrew);
 
-        // The schedule running out while it keeps growing: the wait holds.
         settle(610, 700);
         assert_eq!(grown(680, 1000), None);
         assert_eq!(l.due_trim(at(1450)), Some((1, 1)));
         assert_eq!(l.applied.lock().unwrap()["a"].gap, Duration::from_secs(480));
-        // Quiet for a whole interval: short again.
         assert_eq!(l.due_trim(at(2350)), Some((1, 1)));
         assert_eq!(l.applied.lock().unwrap()["a"].gap, TRIM_GAP);
 
-        // In use: not read, and what it took meanwhile doesn't count when it leaves.
         settle(2410, 700);
         assert_eq!(l.grown_trim(at(2480), |_, _| true, |_, _| panic!("free")), None);
         assert_eq!(l.applied.lock().unwrap()["a"].baseline, None);
         assert_eq!(l.grown_trim(at(2490), busy, |_, _| panic!("settling after the front")), None);
 
-        // No trim set: not read at all.
         l.applied.lock().unwrap().get_mut("a").unwrap().limits.trim_every_min = None;
         assert_eq!(l.grown_trim(at(9000), busy, |_, _| panic!("no trim set")), None);
     }
@@ -953,7 +929,6 @@ mod tests {
     fn a_refused_cap_keeps_the_other_limits_and_the_pin() {
         let (mut child, pid, t0) = ping();
         let l = Limiter::new();
-        // A rate Windows refuses, standing in for one refused under RDS.
         let bad = Limits { cpu_cap: Some(0), affinity: Some(1), trim_every_min: Some(5), eco: true };
         assert!(l.apply("i", pid, t0, bad).is_err());
         assert_eq!(l.uncapped(), ["i"]);
@@ -963,11 +938,9 @@ mod tests {
             let a = &map["i"];
             assert!(a.limits.eco && a.limits.cpu_cap.is_none() && a.limits.trim_every_min == Some(5));
         }
-        // No cap wanted any more clears it.
         l.apply("i", pid, t0, Limits { cpu_cap: None, ..bad }).unwrap();
         assert!(l.uncapped().is_empty());
         assert!(l.apply("i", pid, t0, bad).is_err());
-        // So does a cap that works.
         l.apply("i", pid, t0, Limits { cpu_cap: Some(50), ..bad }).unwrap();
         assert!(l.uncapped().is_empty());
         child.kill().unwrap();
@@ -983,19 +956,44 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_spread_fills_e_cores_first() {
+        let p = (0..12).map(|i| Lp { index: i, core: (i / 2 * 2) as u8, class: 1 });
+        let e = (12..20).map(|i| Lp { index: i, core: i as u8, class: 0 });
+        let lps: Vec<Lp> = p.chain(e).collect();
+        let (order, e_count) = hybrid_order(&lps);
+        assert_eq!(e_count, 8);
+        assert_eq!(order, [12, 13, 14, 15, 16, 17, 18, 19, 0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]);
+
+        let four: Vec<u64> = (0..4).map(|i| spread_on(i, 4, &order, e_count).unwrap()).collect();
+        assert!(four.iter().all(|m| m.count_ones() == 2 && m & 0xFFF == 0), "E-cores only, two each");
+        assert_eq!(four.iter().fold(0, |m, s| m | s), 0xFF << 12);
+        assert_eq!(spread_on(0, 2, &order, e_count), Some(0b0101_0101 << 12), "two clients share all E-cores");
+
+        let ten: Vec<u64> = (0..10).map(|i| spread_on(i, 10, &order, e_count).unwrap()).collect();
+        assert_eq!(ten.iter().fold(0, |m, s| m | s), 0xF_FFFF);
+        assert_eq!(ten.iter().map(|s| s.count_ones()).sum::<u32>(), 20, "no core twice");
+        assert_eq!(ten[0], 1 << 12 | 1 << 4, "an E-core, then a P-core's first thread");
+        assert_eq!(spread_on(0, 11, &order, e_count), None);
+    }
+
+    #[test]
+    fn the_cpu_topology_reads() {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert!(topology().as_ref().is_none_or(|t| t.len() <= n));
+        assert!(efficiency_classes().len() <= 64);
+    }
+
+    #[test]
     fn auto_spread_shares_cores_round_robin() {
         assert_eq!(spread(0, 2, 8), Some(0b0101_0101));
         assert_eq!(spread(1, 2, 8), Some(0b1010_1010));
         assert_eq!(spread(0, 3, 6), Some(0b00_1001));
-        // Too few cores for two each: not pinned.
         assert_eq!((spread(2, 3, 4), spread(0, 3, 5), spread(4, 6, 4), spread(0, u32::MAX, 8)), (None, None, None, None));
         assert_eq!(spread(1, 32, 200), Some(0b10 | 1 << 33), "at most 64 cores");
         assert_eq!(spread(1, 33, 200), None);
-        // Every core is used, none twice.
         let all: Vec<u64> = (0..3).map(|i| spread(i, 3, 12).unwrap()).collect();
         assert_eq!(all.iter().fold(0, |m, s| m | s), 0xFFF);
         assert_eq!(all.iter().map(|s| s.count_ones()).sum::<u32>(), 12);
-        // The pin of a client whose cap failed: one core each, wrapping, with more clients than cores.
         assert_eq!(pin(2, 3, 4), 0b0100);
         assert_eq!(pin(0, 3, 4), 0b1001);
         assert_eq!((pin(0, 6, 4), pin(4, 6, 4), pin(5, 6, 4)), (1, 1, 2));
@@ -1026,7 +1024,6 @@ mod tests {
         l.applied.lock().unwrap().insert("i".into(), a);
         l.mark_old_job(7);
         assert!(l.at_end("i", 7).starts_with("CPU cap 40 %") && l.at_end("i", 7).contains("restart: true"), "still running");
-        // Gone, then many polls before the tracker gives it up.
         for _ in 0..3 {
             l.sync(&[]);
         }
@@ -1034,7 +1031,6 @@ mod tests {
         let end = l.at_end("i", 7);
         assert!(end.starts_with("CPU cap 40 %") && end.contains("restart: true"), "{end}");
         assert!(l.at_end("i", 7).starts_with("CPU cap none"), "taken once");
-        // One nobody asks after goes in time.
         l.gone.lock().unwrap().insert("j".into(), (Instant::now() - GONE_FOR, "old".into()));
         l.sync(&[]);
         assert!(l.gone.lock().unwrap().is_empty());
@@ -1068,7 +1064,6 @@ mod tests {
             limiter.follow_trims(at + Duration::from_secs(secs), |_, _| Some(r));
             assert_eq!(left(), done, "at {secs} s");
         }
-        // A client gone ends it.
         limiter.follows.lock().unwrap().push(TrimFollow { why: "test", pid: 1, t0: 2, at, done: 0 });
         limiter.follow_trims(at + Duration::from_secs(10), |_, _| None);
         assert_eq!(left(), None);
@@ -1093,7 +1088,6 @@ mod tests {
         let mine = Limits { cpu_cap: Some(50), ..Limits::default() };
         assert_eq!(effective(none, false, &v, None, None), bg, "in the background");
         assert_eq!(effective(none, true, &v, None, None), none, "in front: lifted");
-        // A limit set on the client wins for that limit only: the rest stay the background's.
         assert_eq!(effective(mine, false, &v, None, None), Limits { cpu_cap: Some(50), eco: true, ..Limits::default() });
         let cores = Limits { affinity: Some(0b11), ..Limits::default() };
         assert_eq!(effective(cores, false, &v, None, None), Limits { cpu_cap: Some(25), eco: true, affinity: Some(0b11), ..Limits::default() });
@@ -1101,58 +1095,76 @@ mod tests {
         assert_eq!(effective(mine, false, &v, None, None), mine, "adaptive off");
         assert_eq!(effective(none, false, &v, None, None), none, "off");
 
-        // Defaults fill what the client's own limits leave open.
         v.trim_every_min = 15;
         let filled = effective(none, false, &v, Some(0b11), None);
         assert_eq!((filled.trim_every_min, filled.affinity), (Some(15), Some(0b11)));
         let own = Limits { trim_every_min: Some(0), affinity: Some(0b100), ..Limits::default() };
         assert_eq!(effective(own, false, &v, Some(0b11), None), own, "its own trim (off) and cores");
 
-        // A free client gets none of the defaults, and keeps what the user set for it.
         assert_eq!(effective(none, true, &v, Some(0b11), Some(5)), none);
         assert_eq!(effective(mine, true, &v, Some(0b11), Some(5)), mine);
 
-        // The fair cap: alone, tightening the adaptive manager's, never a client's own.
         assert_eq!(effective(none, false, &v, None, Some(5)).cpu_cap, Some(5));
         assert_eq!(effective(mine, false, &v, None, Some(5)).cpu_cap, Some(50));
         v.adaptive.enabled = true;
         assert_eq!(effective(none, false, &v, None, Some(5)).cpu_cap, Some(5));
         assert_eq!(effective(none, false, &v, None, Some(60)).cpu_cap, Some(25));
 
-        // plan: the foreground pid is lifted; auto-spread only with several clients.
         v.auto_spread = true;
         let c = |id: &str, pid| (id.to_owned(), pid, 1, none);
         let no_own = HashMap::new();
-        // A client whose account has its own profile gets that profile's background limits.
         let lighter = Settings { adaptive: crate::model::Adaptive { enabled: true, background: Limits { cpu_cap: Some(10), ..none } }, ..v.clone() };
-        let p = plan(&[c("a", 10), c("b", 20)], &v, None, 4, &[], &[], &[], &HashMap::from([("b".to_owned(), lighter)]));
+        let p = plan(&[c("a", 10), c("b", 20)], &v, None, 4, &[], &[], &[], &HashMap::from([("b".to_owned(), lighter)]), false);
         assert_eq!((p[0].3.cpu_cap, p[1].3.cpu_cap), (Some(25), Some(10)));
-        let p = plan(&[c("a", 10), c("b", 20)], &v, Some(20), 4, &[], &[], &[], &no_own);
+        let rule = crate::performance::Profile { adaptive: Some(crate::model::Adaptive { enabled: true, background: Limits { cpu_cap: Some(15), ..none } }), ..Default::default() };
+        let ruled = crate::performance::layered(&v, Some(&rule), None).into_owned();
+        let p = plan(&[c("a", 10), c("b", 20)], &v, None, 4, &[], &[], &[], &HashMap::from([("a".to_owned(), ruled)]), false);
+        assert_eq!((p[0].3.cpu_cap, p[1].3.cpu_cap), (Some(15), Some(25)), "a game rule's background limits");
+        let p = plan(&[c("a", 10), c("b", 20)], &v, Some(20), 4, &[], &[], &[], &no_own, false);
         assert_eq!(p[0].3, Limits { trim_every_min: Some(15), affinity: Some(0b0101), ..bg });
         assert_eq!(p[1].3, none);
-        assert_eq!(plan(&[c("a", 10)], &v, None, 4, &[], &[], &[], &no_own)[0].3.affinity, None);
+        assert_eq!(plan(&[c("a", 10)], &v, None, 4, &[], &[], &[], &no_own, false)[0].3.affinity, None);
 
-        // Loading, hung and Full quality clients are lifted the same way, the fair cap too.
         v.fair_cap = true;
-        let p = plan(&[c("a", 10), c("b", 20), c("c", 30)], &v, None, 6, &[], &["b".to_owned()], &[], &no_own);
+        let p = plan(&[c("a", 10), c("b", 20), c("c", 30)], &v, None, 6, &[], &["b".to_owned()], &[], &no_own, false);
         assert_eq!(p[0].3.cpu_cap, Some(25));
         assert_eq!(p[1].3, none);
         v.fair_cap = false;
 
-        // Too few cores for two each: no pin, unless the CPU cap failed and it is all that's left.
         let three = [c("a", 10), c("b", 20), c("c", 30)];
-        assert_eq!(plan(&three, &v, None, 4, &[], &[], &[], &no_own)[0].3.affinity, None);
-        assert_eq!(plan(&three, &v, None, 4, &[], &[], &["a".to_owned()], &no_own)[0].3.affinity, Some(0b1001));
+        assert_eq!(plan(&three, &v, None, 4, &[], &[], &[], &no_own, false)[0].3.affinity, None);
+        assert_eq!(plan(&three, &v, None, 4, &[], &[], &["a".to_owned()], &no_own, false)[0].3.affinity, Some(0b1001));
 
-        // The memory throttle tightens the cap of the clients it holds, the one in front too.
         v.mem_throttle = crate::model::MemThrottle { mb: 4_096, cpu_cap: 10 };
         let held = ["b".to_owned()];
-        let p = plan(&[c("a", 10), c("b", 20)], &v, Some(20), 4, &held, &[], &[], &no_own);
+        let p = plan(&[c("a", 10), c("b", 20)], &v, Some(20), 4, &held, &[], &[], &no_own, false);
         assert_eq!((p[0].3.cpu_cap, p[1].3.cpu_cap), (Some(25), Some(10)));
         let tight = Limits { cpu_cap: Some(5), ..none };
-        assert_eq!(plan(&[("b".to_owned(), 20, 1, tight)], &v, None, 4, &held, &[], &[], &no_own)[0].3.cpu_cap, Some(5), "its own tighter cap");
+        assert_eq!(plan(&[("b".to_owned(), 20, 1, tight)], &v, None, 4, &held, &[], &[], &no_own, false)[0].3.cpu_cap, Some(5), "its own tighter cap");
         v.mem_throttle.mb = 0;
-        assert_eq!(plan(&[c("b", 20)], &v, Some(20), 4, &held, &[], &[], &no_own)[0].3.cpu_cap, None, "off");
+        assert_eq!(plan(&[c("b", 20)], &v, Some(20), 4, &held, &[], &[], &no_own, false)[0].3.cpu_cap, None, "off");
+    }
+
+    #[test]
+    fn the_load_shield_tightens_only_the_clients_that_are_not_free() {
+        for (n, cores) in [(1, 1), (1, 4), (2, 4), (7, 4), (7, 16), (40, 64), (u32::MAX, 2)] {
+            let s = shield_cap(n, cores);
+            assert!(s <= fair_cap(n, cores) && s >= 1 && s <= 100);
+            assert!(u32::from(s) >= FLOOR.div_ceil(cores).min(100));
+        }
+        let v = Settings::default();
+        let none = Limits::default();
+        let own = Limits { cpu_cap: Some(80), ..none };
+        let clients = [("a".to_owned(), 10, 1, none), ("front".to_owned(), 20, 1, none), ("free".to_owned(), 30, 1, none), ("own".to_owned(), 40, 1, own)];
+        let free = ["free".to_owned()];
+        let off = plan(&clients, &v, Some(20), 4, &[], &free, &[], &HashMap::new(), false);
+        let on = plan(&clients, &v, Some(20), 4, &[], &free, &[], &HashMap::new(), true);
+        assert_eq!(off[0].3.cpu_cap, None);
+        assert_eq!(on[0].3.cpu_cap, Some(shield_cap(4, 4)));
+        assert_eq!(on[1..], off[1..], "front, free and own caps as they were");
+        let mut fair = v.clone();
+        fair.fair_cap = true;
+        assert_eq!(plan(&clients, &fair, None, 4, &[], &free, &[], &HashMap::new(), true)[0].3.cpu_cap, Some(shield_cap(4, 4)), "tighter than the fair cap");
     }
 
     #[test]

@@ -1,12 +1,3 @@
-//! The default Roblox launcher: the program Windows opens Roblox's links with (`roblox-player:`
-//! from the website's Play button, `roblox:` from the app and share links). Roblox, a
-//! bootstrapper (RoALT then launches through it, `client::find`) or RoALT itself, which starts
-//! the client at once for a `roblox-player:` link (`open`) and fills in Play for a `roblox:` one.
-//!
-//! The registry (HKCU, no admin) is the truth. `HOLD` only says RoALT should keep the links:
-//! Roblox's installer takes them back on every update (`reclaim`). The command RoALT replaced
-//! stays on each link's key as `RoALTBefore`, which the uninstaller puts back.
-
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -23,7 +14,6 @@ use crate::vault::Secret;
 
 const SCHEMES: [&str; 2] = ["roblox-player", "roblox"];
 const BEFORE: &str = "RoALTBefore";
-/// Kept beside the settings (`setting_value`): "1" while RoALT should hold the links.
 const HOLD: &str = "roblox_links";
 
 fn kind_of(exe: &Path) -> LauncherKind {
@@ -36,8 +26,6 @@ fn kind_of(exe: &Path) -> LauncherKind {
     }
 }
 
-/// Roblox's own client (if installed), each bootstrapper installed, the program holding the
-/// links if it is none of those, then RoALT.
 pub fn list() -> Vec<RobloxLauncher> {
     let handler = client::handler();
     let mut found: Vec<(LauncherKind, std::path::PathBuf)> = Vec::new();
@@ -56,21 +44,18 @@ pub fn list() -> Vec<RobloxLauncher> {
                 LauncherKind::Roalt => "RoALT".into(),
                 LauncherKind::Bootstrapper => path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
             },
-            // Roblox's own may be registered from another version folder; another RoALT install isn't this one.
+            // Roblox's own may be registered from another version folder.
             current: handler.as_ref().is_some_and(|h| kind_of(h) == kind && (kind == LauncherKind::Roblox || client::same_path(h, &path))),
             path: path.display().to_string(),
         })
         .collect()
 }
 
-/// Makes the launcher at `path`, one `list` offers (nothing else is ever registered), open
-/// Roblox's links; RoALT then holds them or lets go. Returns its kind.
 pub fn set(s: &App, path: &str) -> Result<LauncherKind> {
     let pick = list()
         .into_iter()
         .find(|l| client::same_path(Path::new(&l.path), Path::new(path)))
         .ok_or_else(|| AppError::Invalid(tr!("That launcher isn't installed anymore. Pick another one.")))?;
-    // Already so: an unknown bootstrapper keeps its own command.
     if !pick.current {
         write(pick.kind, Path::new(&pick.path))?;
     }
@@ -79,7 +64,6 @@ pub fn set(s: &App, path: &str) -> Result<LauncherKind> {
     Ok(pick.kind)
 }
 
-/// The `shell\open\command` for a launcher (pure): Roblox's and the Bloxstrap family's own forms.
 fn command(kind: LauncherKind, exe: &Path) -> String {
     let exe = exe.display();
     match kind {
@@ -89,8 +73,6 @@ fn command(kind: LauncherKind, exe: &Path) -> String {
     }
 }
 
-/// Registers `exe` for both link schemes in HKCU. Taking them for RoALT keeps the command it
-/// replaces, unless that was RoALT's.
 fn write(kind: LauncherKind, exe: &Path) -> Result<()> {
     let command = command(kind, exe);
     for scheme in SCHEMES {
@@ -109,7 +91,6 @@ fn write(kind: LauncherKind, exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A `REG_SZ` in HKCU, the key made if missing; `None` names the key's default value.
 fn reg_set(key: &str, name: Option<&str>, value: &str) -> Result<()> {
     let (key, name) = (HSTRING::from(key), name.map(HSTRING::from));
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
@@ -128,9 +109,6 @@ enum Reclaim {
     LetGo,
 }
 
-/// What RoALT does about the links (pure): while it should hold them and doesn't, it takes them
-/// back from Roblox (its installer rewrites them) or nobody; a bootstrapper taking them means
-/// the user moved on.
 fn reclaim_choice(hold: bool, holder: Option<LauncherKind>) -> Reclaim {
     match (hold, holder) {
         (false, _) | (true, Some(LauncherKind::Roalt)) => Reclaim::Nothing,
@@ -139,7 +117,7 @@ fn reclaim_choice(hold: bool, holder: Option<LauncherKind>) -> Reclaim {
     }
 }
 
-/// At start, every 30 minutes and after an install (`update::publish`).
+// Roblox's installer takes the links back on every update.
 pub fn reclaim(s: &App) {
     let hold = s.db.setting_value(HOLD).ok().flatten().is_some();
     let holder = client::handler();
@@ -160,9 +138,6 @@ pub fn reclaim(s: &App) {
 
 const LAUNCH_PREFIX: &str = "roblox-player:1+launchmode:";
 
-/// The website's launch link as Roblox gets it (pure): `roblox-player:1+launchmode:…`, at most
-/// 8 KB of printable ASCII with no spaces, quotes or shell characters, as it goes on the
-/// client's command line raw.
 fn launch_link(arg: &str) -> Option<&str> {
     let ok = arg.len() <= 8192
         && arg.get(..LAUNCH_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(LAUNCH_PREFIX))
@@ -170,12 +145,8 @@ fn launch_link(arg: &str) -> Option<&str> {
     ok.then_some(arg)
 }
 
-/// Set from a launch link's arrival until its client has started up (`start` is done).
 static STARTING: AtomicBool = AtomicBool::new(false);
 
-/// A `roblox-player:` link (the website's Play button, while RoALT opens Roblox's links): starts
-/// the client at once, as Roblox would, as the browser's account, which shows in Overview once
-/// its client names it (`follow`). Modpacks apply. The link is never logged.
 pub fn open(app: &AppHandle, arg: &str) {
     let Some(link) = launch_link(arg).map(Secret::new) else {
         log::warn!("ignored a roblox-player: link that isn't a game launch");
@@ -191,8 +162,7 @@ pub fn open(app: &AppHandle, arg: &str) {
     });
 }
 
-/// Waits until no link's client is starting up (at most 30 s). RoALT started by a link opens its
-/// window after this: WebView2 starting alongside nearly doubled the client's own start-up.
+// WebView2 starting alongside nearly doubles the client's start-up (measured).
 pub async fn started() {
     let until = Instant::now() + Duration::from_secs(30);
     while STARTING.load(Ordering::Acquire) && Instant::now() < until {
@@ -205,8 +175,6 @@ async fn start(app: &AppHandle, link: &Secret) -> Result<()> {
     if s.update.installing() {
         return Err(AppError::Invalid(tr!("Roblox is being installed. Launch again once it is done.")));
     }
-    // Not while a RoALT launch has its own values in Roblox's settings file, and none until this
-    // client has read the file: a RoALT launch right after would hand it that account's FPS cap.
     let _held = client_settings::LOCK.lock().await;
     let (exe, _, self_updates) = update::launch_client(&s).await?;
     let (exe, skipped) = tokio::task::block_in_place(|| crate::mods::runtime::prepare(&s, exe, self_updates));
@@ -217,7 +185,6 @@ async fn start(app: &AppHandle, link: &Secret) -> Result<()> {
     let (pid, pid_start) = client::start(&exe, link, &[])?;
     log::info!("started a roblox-player: link from the browser (pid {pid}, bootstrapper: {})", exe.bootstrapper);
     if let Some(id) = tracker_id(link.expose()) {
-        // The account isn't known until the client's log names it.
         let info = LaunchInfo {
             account_id: 0,
             pid,
@@ -228,24 +195,18 @@ async fn start(app: &AppHandle, link: &Secret) -> Result<()> {
             warning: None,
             fps_cap: None,
             pid_start: Some(pid_start),
+            universe_id: None,
         };
         let (app, target) = (app.clone(), super::uri::target_of_player_uri(link.expose()));
         std::thread::spawn(move || follow(&app, info, target, since));
-        // A bootstrapper's own process exits by design: only the log tells then.
+        // A bootstrapper exits by design; only the log tells.
         client_settings::wait_until_read(id, since, (!exe.bootstrapper).then_some((pid, pid_start))).await;
     }
     Ok(())
 }
 
-/// How long a client from the browser may take to join a game before it is no longer watched.
 const FOLLOW_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// Shows a client started from the browser in Overview. The link doesn't say which account the
-/// browser is signed in as; the client's log does once it joins a game. When RoALT has that
-/// account, the client is followed as its, window left alone (the user plays it). Not when it's
-/// another user, or the client ends or hasn't joined within `FOLLOW_FOR`. Blocking.
-// shortcut: two browser clients started within 5 s share the browser's tracker id, so the first
-// may be tied to the second's log (`find_log`); give each launch its own id if that shows up.
 fn follow(app: &AppHandle, mut info: LaunchInfo, target: Option<LaunchTarget>, since: std::time::SystemTime) {
     use crate::instances::{logwatch, process};
     let Some(dir) = logwatch::logs_dir() else { return };
@@ -253,8 +214,8 @@ fn follow(app: &AppHandle, mut info: LaunchInfo, target: Option<LaunchTarget>, s
     let (mut file, mut offset, mut facts) = (None, 0, logwatch::LogFacts::default());
     let user = loop {
         std::thread::sleep(Duration::from_secs(1));
-        // A bootstrapper's own process ends by design: only the time limit ends the wait then.
-        let gone = !info.via_bootstrapper && info.pid_start.is_some_and(|t| t != 0 && process::start_time(info.pid) != Some(t));
+        // A bootstrapper exits by design.
+        let gone = !info.via_bootstrapper && info.pid_start.is_some_and(|t| t != process::UNREAD_START && process::start_time(info.pid) != Some(t));
         if gone || Instant::now() > until {
             let why = if gone { "ended before joining a game" } else { "didn't join a game in time" };
             return log::info!("the client started from the browser (pid {}) {why}: not shown in Overview", info.pid);
@@ -282,7 +243,6 @@ fn follow(app: &AppHandle, mut info: LaunchInfo, target: Option<LaunchTarget>, s
     log::info!("the client started from the browser (pid {}) is account {}'s: followed as instance {}", info.pid, account.id, inst.id);
 }
 
-/// The `browsertrackerid:` of a launch link (pure): the client's log names it.
 fn tracker_id(link: &str) -> Option<i64> {
     link.split('+').find_map(|p| p.strip_prefix("browsertrackerid:"))?.parse().ok()
 }
@@ -333,7 +293,6 @@ mod tests {
         assert_eq!(launch_link(&format!("{LAUNCH_PREFIX}{}", "a".repeat(8192))), None, "too long");
     }
 
-    /// The registry write on a throwaway key: made when missing, read back, removed.
     #[test]
     fn writes_a_value_in_a_new_key() {
         use windows::Win32::System::Registry::{RegDeleteKeyW, RegDeleteTreeW};

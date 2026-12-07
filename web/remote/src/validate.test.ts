@@ -26,6 +26,7 @@ const snapshot: RemoteSnapshot = {
       antiAfk: false,
       fpsCap: null,
       relaunching: false,
+      next: [{ kind: "antiAfk", at: 60_000 }],
     },
   ],
   metrics: [{ instanceId: "i1", pid: 9, cpuPct: null, memoryMb: 1, privateMb: 1, readBps: null, writeBps: null, gpuPct: null, gpuMemMb: null }],
@@ -38,6 +39,8 @@ const snapshot: RemoteSnapshot = {
 describe("parseEvent", () => {
   it("accepts well-formed events", () => {
     expect(parseEvent({ t: "snapshot", batch: 1, data: snapshot })).not.toBeNull();
+    const { next: _, ...olderDesktop } = snapshot.instances[0];
+    expect(parseEvent({ t: "snapshot", batch: 1, data: { ...snapshot, instances: [olderDesktop] } })).not.toBeNull();
     expect(parseEvent({ t: "accountsPage", batch: 1, offset: 1, accounts: snapshot.accounts })).not.toBeNull();
     expect(parseEvent({ t: "page", batch: 1, offset: 1, page: { list: "instances", items: snapshot.instances } })).not.toBeNull();
     expect(parseEvent({ t: "page", batch: 1, offset: 1, page: { list: "bulkItems", items: snapshot.bulkProgress!.items } })).not.toBeNull();
@@ -55,6 +58,7 @@ describe("parseEvent", () => {
       { t: "snapshot", batch: 1, data: { ...snapshot, role: "admin" } },
       { t: "snapshot", batch: 1, data: { ...snapshot, accounts: [{ ...snapshot.accounts[0], username: { a: 1 } }] } },
       { t: "snapshot", batch: 1, data: { ...snapshot, instances: [{ ...snapshot.instances[0], state: "weird" }] } },
+      { t: "snapshot", batch: 1, data: { ...snapshot, instances: [{ ...snapshot.instances[0], next: [{ kind: "nap", at: 1 }] }] } },
       { t: "snapshot", batch: 1, data: { ...snapshot, bulkProgress: { ...snapshot.bulkProgress, items: [{ accountId: 1, userId: 1, stage: { kind: "failed" } }] } } },
       { t: "instancesUpdated", batch: 1, instances: "x" },
       { t: "metricsUpdated", batch: 1, metrics: [], systemUsage: null, windowsLocked: "no", vaultLocked: false, shutdownAt: null },

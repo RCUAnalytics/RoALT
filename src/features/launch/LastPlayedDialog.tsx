@@ -10,8 +10,6 @@ import { friendly } from "../../ui/Toast";
 import { accountName, ago } from "../accounts/shared";
 import "./launch.css";
 
-/** The servers the accounts' clients were last in (what RoALT followed on this PC), newest first:
- * one of them, or just its game, becomes Play's target. Asked each time it opens. */
 export function LastPlayedDialog({ open, onClose, accounts, onPick }: {
   open: boolean;
   onClose: () => void;

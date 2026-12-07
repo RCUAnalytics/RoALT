@@ -11,7 +11,6 @@ import { toastError } from "../ui/Toast";
 import { KillAllButton } from "./KillAll";
 import { requestNavigation } from "./navigation";
 
-/** One Donate button with the two ways to give: Robux (the amounts dialog) or Buy Me a Coffee. */
 function DonateMenu({ onDonate }: { onDonate: () => void }) {
   const anchor = useAnchor();
   const [open, setOpen] = useState(false);
@@ -35,9 +34,6 @@ function DonateMenu({ onDonate }: { onDonate: () => void }) {
   );
 }
 
-/** The logo and name, as the app's own menu: the vault's state, the community, Donate, and the keys
- * that used to sit in the sidebar's foot. While locked, only what needs no vault. Beside it, how
- * many use RoALT now while that's on, then Discord and Donate (Robux or coffee), each one click away. */
 export function AppMenu({ unlocked, vaultMode, onRefresh, onDonate, onHallOfFame }: {
   unlocked: boolean;
   vaultMode?: VaultMode;
@@ -50,7 +46,6 @@ export function AppMenu({ unlocked, vaultMode, onRefresh, onDonate, onHallOfFame
   const counting = useSettings().data?.onlineCount ?? false;
   const seasonal = useSeasonal();
   const online = useOnline(counting).data;
-  // The cache outlives a switch turned off; the setting decides.
   const n = counting ? online?.online ?? null : null;
   const playing = n === null ? null : online?.playing ?? null;
   const compact = (v: number) => fmtNum(v, { notation: "compact", maximumFractionDigits: 1 });
@@ -63,7 +58,6 @@ export function AppMenu({ unlocked, vaultMode, onRefresh, onDonate, onHallOfFame
         <span className="wordmark">RoALT</span>
         <Icon name="chevron" size={12} className="app-menu-chevron" />
       </button>
-      {/* RoALT's own counts, beside its logo and apart from Discord, so they don't read as Discord's. */}
       {n !== null && (
         <>
           <span className="online-count" role="img" aria-label={counts} data-tip={counts}>

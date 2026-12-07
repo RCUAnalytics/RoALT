@@ -1,5 +1,3 @@
-//! Windows Hello confirmation (DPAPI-mode re-authentication).
-
 use windows::Security::Credentials::UI::{
     UserConsentVerificationResult as Outcome, UserConsentVerifier, UserConsentVerifierAvailability,
 };
@@ -10,9 +8,6 @@ use windows_future::IAsyncOperation;
 
 use crate::error::{AppError, Result};
 
-/// Shows the Windows Hello prompt over `window`. `Ok(())` only when the user is verified.
-/// Cancelled → `AppError::Cancelled`; not set up / failed → `AppError::Invalid` with a message
-/// saying what to do (e.g. "Windows Hello isn't set up. Set a master password to reveal cookies.").
 pub async fn windows_hello(window: &tauri::WebviewWindow, message: &str) -> Result<()> {
     // HWND is not Send; its address is.
     let hwnd = window.hwnd()?.0 as isize;
@@ -22,7 +17,6 @@ pub async fn windows_hello(window: &tauri::WebviewWindow, message: &str) -> Resu
         .map_err(|e| AppError::Internal(e.to_string()))?
 }
 
-/// Whether Windows Hello is set up on this PC.
 pub async fn hello_available() -> bool {
     tauri::async_runtime::spawn_blocking(|| {
         UserConsentVerifier::CheckAvailabilityAsync()

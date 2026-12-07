@@ -18,16 +18,14 @@ import { LoadFailed, toast, toastError } from "../../ui/Toast";
 import { reordered } from "../dashboard/homeLayout";
 import { useGridDrag } from "../dashboard/useGridDrag";
 import { useJumpTarget } from "../settings/jump";
+import { RiskTag } from "../settings/kit/RiskTag";
 
 const zipFilter = () => [{ name: t("mods.zipFilter"), extensions: ["zip"] }];
 
-/** Mods: packs of textures, sounds and fonts laid over RoALT's own copy of Roblox (never Roblox's
- * folder), for the clients it starts next. Top of the list wins a file two mods change. */
 export function ModsView() {
   const qc = useQueryClient();
   const settings = useSettings().data;
   const setSettings = useSetSettings();
-  // Asked again each time the view opens: a launch since may have applied or skipped them.
   const list = useQuery({ queryKey: qk.mods, queryFn: api.modsList, staleTime: 0 });
   const [ack, setAck] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -78,6 +76,7 @@ export function ModsView() {
             <div className="set-text">
               <div className="set-title">
                 <span className="set-label">{t("mods.useMods")}</span>
+                <RiskTag k="mods" />
               </div>
               <div className="set-detail">
                 <State on={on} list={list.data} />
@@ -131,7 +130,6 @@ export function ModsView() {
   );
 }
 
-/** Off, nothing on, or how the last launch with mods on went. */
 function State({ on, list }: { on: boolean; list: ModsList | undefined }) {
   const anyOn = !!list?.mods.some((m) => m.on);
   const last = list?.last;
@@ -149,7 +147,6 @@ function State({ on, list }: { on: boolean; list: ModsList | undefined }) {
   return pill;
 }
 
-/** The mods, top first; the grip drags one (or the arrows move it). */
 function ModList({ mods, dimmed }: { mods: ModItem[]; dimmed: boolean }) {
   const qc = useQueryClient();
   const ids = mods.map((m) => m.id);
