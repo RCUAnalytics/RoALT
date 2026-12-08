@@ -2211,5 +2211,8 @@
   "settings.rejoinGame": "Gabung ulang ke game",
   "settings.rejoinGameShort": "Gabung ulang dan mulai ulang masuk ke server publik game ini.",
   "settings.rejoinGameHint": "Tempel tautan game atau ID place. Gabung ulang otomatis, dan mulai ulang setelah crash atau macet, lalu mengirim akun ke server publik game itu, bukan ke server atau tautan saat diluncurkan. Biarkan kosong untuk kembali ke tempat semula.",
-  "settings.rejoinGamePlaceholder": "sama seperti saat diluncurkan"
+  "settings.rejoinGamePlaceholder": "sama seperti saat diluncurkan",
+  "accounts.detail.rejoinGame": "Gabung ulang ke",
+  "accounts.detail.rejoinGameAll": "Game dari Pengaturan ({id})",
+  "accounts.detail.rejoinGameHint": "Tempel tautan game atau ID place. Saat akun ini gabung ulang setelah terputus, crash, atau macet, akun masuk ke server publik game ini. Biarkan kosong untuk memakai game dari Pengaturan, atau tempat akun diluncurkan."
 }

@@ -1,5 +1,6 @@
 mod cipher;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -282,7 +283,12 @@ impl Db {
     pub fn accounts(&self) -> Result<Vec<AccountSummary>> {
         let c = self.conn();
         let mut st = c.prepare(&format!("{ACCOUNT_SELECT} ORDER BY a.is_main DESC, a.sort_order, a.id"))?;
-        Ok(st.query_map([], account_row)?.collect::<rusqlite::Result<_>>()?)
+        let mut accounts: Vec<AccountSummary> = st.query_map([], account_row)?.collect::<rusqlite::Result<_>>()?;
+        let games = rejoin_games(&c)?;
+        for a in &mut accounts {
+            a.rejoin_game = games.get(&a.user_id).copied();
+        }
+        Ok(accounts)
     }
 
     pub fn account_count(&self) -> Result<u32> {
@@ -296,7 +302,10 @@ impl Db {
     }
 
     pub fn account(&self, id: i64) -> Result<AccountSummary> {
-        Ok(self.conn().query_row(&format!("{ACCOUNT_SELECT} WHERE a.id = ?1"), [id], account_row)?)
+        let c = self.conn();
+        let mut a = c.query_row(&format!("{ACCOUNT_SELECT} WHERE a.id = ?1"), [id], account_row)?;
+        a.rejoin_game = rejoin_games(&c)?.get(&a.user_id).copied();
+        Ok(a)
     }
 
     pub fn full_quality_accounts(&self) -> Result<Vec<i64>> {
@@ -412,6 +421,20 @@ impl Db {
         }
         if let Some(v) = patch.rejoin_same_server {
             tx.execute("UPDATE accounts SET rejoin_same_server = ?2 WHERE id = ?1", params![id, v])?;
+        }
+        if let Some(v) = &patch.rejoin_game {
+            let user_id: i64 = tx.query_row("SELECT user_id FROM accounts WHERE id = ?1", [id], |r| r.get(0))?;
+            let mut games = rejoin_games(&tx)?;
+            match v.trim().parse::<i64>().ok().filter(|p| *p > 0) {
+                Some(place) => games.insert(user_id, place),
+                None => games.remove(&user_id),
+            };
+            if games.is_empty() {
+                tx.execute("DELETE FROM settings WHERE key = ?1", [REJOIN_GAMES_KEY])?;
+            } else {
+                let json = serde_json::to_string(&games).map_err(|e| AppError::Internal(e.to_string()))?;
+                tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![REJOIN_GAMES_KEY, json])?;
+            }
         }
         if let Some(v) = &patch.launch_args {
             let v = Some(v.trim()).filter(|v| !v.is_empty());
@@ -1372,7 +1395,21 @@ fn account_row(r: &Row) -> rusqlite::Result<AccountSummary> {
         standing: Standing::parse(&r.get::<_, String>(23)?),
         standing_until: r.get(24)?,
         rejoin_same_server: r.get(25)?,
+        rejoin_game: None,
     })
+}
+
+/// The settings key holding each account's own rejoin game: a JSON object of Roblox user id to
+/// place id. Kept by user id, not account id, so a new account given a removed one's id never
+/// inherits its game; kept outside the accounts table so no migration can clash with upstream's.
+const REJOIN_GAMES_KEY: &str = "rejoin_games";
+
+/// Each account's own rejoin game (`REJOIN_GAMES_KEY`), by Roblox user id; unreadable reads as none.
+fn rejoin_games(c: &Connection) -> Result<BTreeMap<i64, i64>> {
+    let json: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?1", [REJOIN_GAMES_KEY], |r| r.get(0)).optional()?;
+    Ok(json
+        .and_then(|j| serde_json::from_str(&j).inspect_err(|e| log::warn!("rejoin games unreadable, none used: {e}")).ok())
+        .unwrap_or_default())
 }
 
 fn group_row(r: &Row) -> rusqlite::Result<Group> {
@@ -1886,6 +1923,29 @@ mod tests {
     }
 
     #[test]
+    fn each_account_keeps_its_own_rejoin_game_by_user_id() {
+        let db = Db::open_in_memory().unwrap();
+        let (a, b) = (add(&db, 1), add(&db, 2));
+        let game = |v: &str| AccountPatch { rejoin_game: Some(v.into()), ..Default::default() };
+        db.update_account(a, &game("606849621")).unwrap();
+        db.update_account(b, &game("1818")).unwrap();
+        assert_eq!(db.account(a).unwrap().rejoin_game, Some(606_849_621));
+        assert_eq!(db.account(b).unwrap().rejoin_game, Some(1818));
+        let all = db.accounts().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|x| x.id == a && x.rejoin_game == Some(606_849_621)));
+        // An empty value clears just that account; the last one gone drops the key.
+        db.update_account(a, &game("")).unwrap();
+        assert_eq!(db.account(a).unwrap().rejoin_game, None);
+        assert_eq!(db.account(b).unwrap().rejoin_game, Some(1818));
+        db.update_account(b, &game(" ")).unwrap();
+        assert_eq!(db.setting_value(REJOIN_GAMES_KEY).unwrap(), None);
+        // Unreadable data reads as none rather than failing.
+        db.set_setting_value(REJOIN_GAMES_KEY, Some("not json")).unwrap();
+        assert_eq!(db.account(a).unwrap().rejoin_game, None);
+    }
+
+    #[test]
     fn upsert_updates_and_keeps_user_details() {
         let db = Db::open_in_memory().unwrap();
         let other = add(&db, 1);
@@ -1899,6 +1959,7 @@ mod tests {
             group_ids: Some(vec![g2, g1]),
             allow_disconnect: Some(true),
             rejoin_same_server: Some(true),
+            rejoin_game: None,
             launch_args: Some(" --fast ".into()),
             discord_muted: Some(true),
             fps_cap: None,

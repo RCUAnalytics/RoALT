@@ -2211,5 +2211,8 @@
   "settings.rejoinGame": "重新加入指定游戏",
   "settings.rejoinGameShort": "重新加入和重启会进入该游戏的公共服务器。",
   "settings.rejoinGameHint": "粘贴游戏链接或地点 ID。自动重新加入，以及崩溃或卡死后的自动重启，会把账号送到该游戏的公共服务器，而不是启动时的服务器或链接。留空则回到原来的位置。",
-  "settings.rejoinGamePlaceholder": "与启动时相同"
+  "settings.rejoinGamePlaceholder": "与启动时相同",
+  "accounts.detail.rejoinGame": "重新加入到",
+  "accounts.detail.rejoinGameAll": "设置中的游戏（{id}）",
+  "accounts.detail.rejoinGameHint": "粘贴游戏链接或地点 ID。此账号在断线、崩溃或卡死后重新加入时，会进入该游戏的公共服务器。留空则使用设置中的游戏，或回到启动时的位置。"
 }

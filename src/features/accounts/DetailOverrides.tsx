@@ -75,6 +75,18 @@ export function DetailOverrides({ account: a }: { account: AccountSummary }) {
           </div>
         )}
       </Section>
+      {!a.allowDisconnect && (
+        <Section>
+          <span aria-hidden="true" className="font-medium -mb-1.5">{t("accounts.detail.rejoinGame")}</span>
+          <TextField
+            label={t("accounts.detail.rejoinGame")}
+            placeholder={settings?.rejoinGame ? t("accounts.detail.rejoinGameAll", { id: settings.rejoinGame }) : t("settings.rejoinGamePlaceholder")}
+            value={a.rejoinGame === null ? "" : String(a.rejoinGame)}
+            onCommit={(rejoinGame) => update.mutateAsync({ id: a.id, patch: { rejoinGame } })}
+          />
+          <p className="text-[13px] text-fg-2">{t("accounts.detail.rejoinGameHint")}</p>
+        </Section>
+      )}
       <Section>
         <Row label={t("accounts.detail.fpsCap")} hint={t("accounts.detail.fpsCapShort")}>
           <OffOrNumberField

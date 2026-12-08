@@ -88,7 +88,7 @@ function TabBody({ tab, account: a, accounts, instances, status, block, why, onD
   const valid = a.status === "valid";
   const can = usable || pending;
   const unsaved = usable && !pending && !storedText(draft);
-  const [own] = useState(() => !!a.fpsCap || !!a.launchArgs || a.fullQuality || a.allowDisconnect || a.rejoinSameServer || a.discordMuted || Object.keys(a.customFlags).length > 0);
+  const [own] = useState(() => !!a.fpsCap || !!a.launchArgs || a.fullQuality || a.allowDisconnect || a.rejoinSameServer || a.rejoinGame !== null || a.discordMuted || Object.keys(a.customFlags).length > 0);
   return (
     <div className="home-tab-cols">
       <section aria-labelledby="home-tab-where" className="panel home-tab-body">

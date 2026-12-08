@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "In ein Spiel neu beitreten",
   "settings.rejoinGameShort": "Neubeitritte und Neustarts gehen auf einen öffentlichen Server dieses Spiels.",
   "settings.rejoinGameHint": "Füge einen Spiel-Link oder eine Place-ID ein. Auto-Rejoin und der Neustart nach Absturz oder Hänger schicken das Konto dann auf einen öffentlichen Server dieses Spiels statt auf den Server oder Link, mit dem es gestartet wurde. Leer lassen, um dorthin zurückzukehren, wo es war.",
-  "settings.rejoinGamePlaceholder": "wie beim Start"
+  "settings.rejoinGamePlaceholder": "wie beim Start",
+  "accounts.detail.rejoinGame": "Neu beitreten in",
+  "accounts.detail.rejoinGameAll": "Das Spiel aus den Einstellungen ({id})",
+  "accounts.detail.rejoinGameHint": "Füge einen Spiel-Link oder eine Place-ID ein. Tritt dieses Konto nach einer Trennung, einem Absturz oder Hänger neu bei, geht es auf einen öffentlichen Server dieses Spiels. Leer lassen, um das Spiel aus den Einstellungen zu nutzen oder dorthin zurückzukehren, wo es gestartet wurde."
 }

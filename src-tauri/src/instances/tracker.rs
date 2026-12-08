@@ -3499,6 +3499,7 @@ mod tests {
             standing: Default::default(),
             standing_until: None,
             rejoin_same_server: false,
+            rejoin_game: None,
         };
         assert_eq!(window_title(WindowTitles::Off, &a, Some("Blox Fruits"), false), None);
         assert_eq!(window_title(WindowTitles::Alias, &a, None, false).as_deref(), Some("Nova Alt - Roblox"), "no alias: the display name");

@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "Voltar a entrar em um jogo",
   "settings.rejoinGameShort": "Reconexões e reinícios vão para um servidor público deste jogo.",
   "settings.rejoinGameHint": "Cole um link de jogo ou um ID de place. A reconexão automática e o reinício após uma falha ou travamento enviarão a conta a um servidor público desse jogo em vez do servidor ou link com que foi iniciada. Deixe vazio para voltar aonde estava.",
-  "settings.rejoinGamePlaceholder": "igual ao início"
+  "settings.rejoinGamePlaceholder": "igual ao início",
+  "accounts.detail.rejoinGame": "Voltar a entrar em",
+  "accounts.detail.rejoinGameAll": "O jogo das Configurações ({id})",
+  "accounts.detail.rejoinGameHint": "Cole um link de jogo ou um ID de place. Quando esta conta voltar a entrar após uma desconexão, falha ou travamento, irá para um servidor público deste jogo. Deixe vazio para usar o jogo das Configurações, ou onde foi iniciada."
 }

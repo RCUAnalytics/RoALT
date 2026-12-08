@@ -313,7 +313,8 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
     if let Some(why) = crate::network::blocked(s) {
         return Some(why);
     }
-    let game = s.db.settings().ok().and_then(|v| rejoin_place(&v));
+    // This account's own game, else the one in settings for every account.
+    let game = account.as_ref().and_then(|a| a.rejoin_game).or_else(|| s.db.settings().ok().and_then(|v| rejoin_place(&v)));
     let target = effective_target(r, account.as_ref().is_some_and(|a| a.rejoin_same_server), game);
     if let LaunchTarget::Server { job_id, .. } = &target
         && r.last_server.as_ref() == Some(&target)

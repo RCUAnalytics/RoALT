@@ -1025,6 +1025,7 @@ mod tests {
             standing: Default::default(),
             standing_until: None,
             rejoin_same_server: false,
+            rejoin_game: None,
         };
         assert_eq!(name_of(Some(&a), 1), "\\*Nova\\* \\@everyone (\\@nova\\_builds)");
         assert_eq!(name_of(None, 7), "Account 7");

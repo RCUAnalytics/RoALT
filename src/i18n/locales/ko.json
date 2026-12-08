@@ -2211,5 +2211,8 @@
   "settings.rejoinGame": "게임에 다시 참여",
   "settings.rejoinGameShort": "재참여와 재시작은 이 게임의 공개 서버로 들어갑니다.",
   "settings.rejoinGameHint": "게임 링크나 플레이스 ID를 붙여넣으세요. 자동 재참여, 그리고 충돌이나 멈춤 후 자동 재시작이 실행된 서버나 링크 대신 그 게임의 공개 서버로 계정을 보냅니다. 비워 두면 원래 있던 곳으로 돌아갑니다.",
-  "settings.rejoinGamePlaceholder": "실행할 때와 같음"
+  "settings.rejoinGamePlaceholder": "실행할 때와 같음",
+  "accounts.detail.rejoinGame": "재참여할 게임",
+  "accounts.detail.rejoinGameAll": "설정의 게임({id})",
+  "accounts.detail.rejoinGameHint": "게임 링크나 플레이스 ID를 붙여넣으세요. 이 계정이 연결 끊김, 충돌, 멈춤 후 다시 참여할 때 이 게임의 공개 서버로 들어갑니다. 비워 두면 설정의 게임이나 실행했던 곳을 사용합니다."
 }

@@ -2347,5 +2347,8 @@
   "settings.rejoinGame": "Ponowne dołączanie do gry",
   "settings.rejoinGameShort": "Ponowne dołączenia i restarty trafiają na publiczny serwer tej gry.",
   "settings.rejoinGameHint": "Wklej link do gry lub ID miejsca. Automatyczne ponowne dołączanie i restart po awarii lub zawieszeniu wyślą wtedy konto na publiczny serwer tej gry zamiast na serwer lub link, z którym zostało uruchomione. Zostaw puste, aby wracać tam, gdzie było.",
-  "settings.rejoinGamePlaceholder": "jak przy uruchomieniu"
+  "settings.rejoinGamePlaceholder": "jak przy uruchomieniu",
+  "accounts.detail.rejoinGame": "Dołącz ponownie do",
+  "accounts.detail.rejoinGameAll": "Gra z Ustawień ({id})",
+  "accounts.detail.rejoinGameHint": "Wklej link do gry lub ID miejsca. Gdy to konto dołącza ponownie po rozłączeniu, awarii lub zawieszeniu, trafia na publiczny serwer tej gry. Zostaw puste, aby użyć gry z Ustawień lub wrócić tam, gdzie zostało uruchomione."
 }

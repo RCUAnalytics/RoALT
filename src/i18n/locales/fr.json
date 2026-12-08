@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "Rejoindre un jeu",
   "settings.rejoinGameShort": "Les reconnexions et redémarrages vont sur un serveur public de ce jeu.",
   "settings.rejoinGameHint": "Colle un lien de jeu ou un ID de place. La reconnexion automatique et le redémarrage après un plantage ou un blocage enverront alors le compte sur un serveur public de ce jeu au lieu du serveur ou du lien utilisé au lancement. Laisse vide pour revenir là où il était.",
-  "settings.rejoinGamePlaceholder": "comme au lancement"
+  "settings.rejoinGamePlaceholder": "comme au lancement",
+  "accounts.detail.rejoinGame": "Rejoindre",
+  "accounts.detail.rejoinGameAll": "Le jeu des Paramètres ({id})",
+  "accounts.detail.rejoinGameHint": "Colle un lien de jeu ou un ID de place. Quand ce compte se reconnecte après une déconnexion, un plantage ou un blocage, il va sur un serveur public de ce jeu. Laisse vide pour utiliser le jeu des Paramètres, ou l'endroit où il a été lancé."
 }

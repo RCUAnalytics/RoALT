@@ -43,7 +43,7 @@ const FILTERS: { key: Filter; label: Key }[] = [
 ];
 
 const hasOwn = (a: AccountSummary) =>
-  a.fpsCap !== null || a.launchArgs !== null || a.fullQuality || a.discordMuted || a.allowDisconnect || a.rejoinSameServer || Object.keys(a.customFlags).length > 0;
+  a.fpsCap !== null || a.launchArgs !== null || a.fullQuality || a.discordMuted || a.allowDisconnect || a.rejoinSameServer || a.rejoinGame !== null || Object.keys(a.customFlags).length > 0;
 
 const shownKey = (a: AccountSummary, p?: Presence): Filter | "valid" => {
   if (a.status !== "valid") return a.status;

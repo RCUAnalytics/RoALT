@@ -2347,5 +2347,8 @@
   "settings.rejoinGame": "Ponovno pridruživanje igri",
   "settings.rejoinGameShort": "Ponovna pridruživanja i ponovna pokretanja idu na javni server ove igre.",
   "settings.rejoinGameHint": "Zalijepi link igre ili ID mjesta. Automatsko ponovno pridruživanje i ponovno pokretanje nakon pada ili zamrzavanja tada šalju račun na javni server te igre umjesto na server ili link s kojim je pokrenut. Ostavi prazno da se vraća tamo gdje je bio.",
-  "settings.rejoinGamePlaceholder": "kao pri pokretanju"
+  "settings.rejoinGamePlaceholder": "kao pri pokretanju",
+  "accounts.detail.rejoinGame": "Ponovo se pridruži",
+  "accounts.detail.rejoinGameAll": "Igra iz Postavki ({id})",
+  "accounts.detail.rejoinGameHint": "Zalijepi link igre ili ID mjesta. Kad se ovaj račun ponovo pridruži nakon prekida veze, pada ili zamrzavanja, ide na javni server ove igre. Ostavi prazno da koristi igru iz Postavki ili mjesto gdje je pokrenut."
 }

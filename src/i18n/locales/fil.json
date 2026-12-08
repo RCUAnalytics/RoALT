@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "Muling sumali sa isang game",
   "settings.rejoinGameShort": "Ang muling pagsali at pag-restart ay pupunta sa isang pampublikong server ng game na ito.",
   "settings.rejoinGameHint": "Mag-paste ng game link o place ID. Ang auto-rejoin, at ang auto-restart pagkatapos ng crash o hang, ay magpapadala sa account sa isang pampublikong server ng game na iyon sa halip na sa server o link kung saan ito inilunsad. Iwanang blangko para bumalik kung saan ito dati.",
-  "settings.rejoinGamePlaceholder": "pareho sa paglunsad"
+  "settings.rejoinGamePlaceholder": "pareho sa paglunsad",
+  "accounts.detail.rejoinGame": "Muling sumali sa",
+  "accounts.detail.rejoinGameAll": "Ang game mula sa Settings ({id})",
+  "accounts.detail.rejoinGameHint": "Mag-paste ng game link o place ID. Kapag muling sumali ang account na ito pagkatapos ng disconnect, crash o hang, pupunta ito sa isang pampublikong server ng game na ito. Iwanang blangko para gamitin ang game mula sa Settings, o kung saan ito inilunsad."
 }

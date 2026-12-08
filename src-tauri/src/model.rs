@@ -121,6 +121,8 @@ pub struct AccountSummary {
     pub standing: Standing,
     pub standing_until: Option<i64>,
     pub rejoin_same_server: bool,
+    // This account's own `rejoin_game` place (`Db::rejoin_games`), ahead of the setting's.
+    pub rejoin_game: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +157,9 @@ pub struct AccountPatch {
     pub allow_disconnect: Option<bool>,
     #[ts(optional)]
     pub rejoin_same_server: Option<bool>,
+    // A game link or place ID (`account_update` keeps only the place ID); "" for none.
+    #[ts(optional)]
+    pub rejoin_game: Option<String>,
     #[ts(optional)]
     pub launch_args: Option<String>,
     #[ts(optional)]

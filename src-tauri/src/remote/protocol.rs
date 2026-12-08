@@ -558,6 +558,7 @@ mod tests {
             standing: Default::default(),
             standing_until: None,
             rejoin_same_server: false,
+            rejoin_game: None,
         }
     }
 

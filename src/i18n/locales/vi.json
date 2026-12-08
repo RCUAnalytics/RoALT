@@ -2211,5 +2211,8 @@
   "settings.rejoinGame": "Vào lại một trò chơi",
   "settings.rejoinGameShort": "Việc vào lại và khởi động lại sẽ vào một máy chủ công khai của trò chơi này.",
   "settings.rejoinGameHint": "Dán liên kết trò chơi hoặc ID place. Tự vào lại, và tự khởi động lại sau khi bị lỗi hoặc treo, sẽ đưa tài khoản vào một máy chủ công khai của trò chơi đó thay vì máy chủ hoặc liên kết đã dùng khi khởi chạy. Để trống để vào lại chỗ cũ.",
-  "settings.rejoinGamePlaceholder": "giống lúc khởi chạy"
+  "settings.rejoinGamePlaceholder": "giống lúc khởi chạy",
+  "accounts.detail.rejoinGame": "Vào lại",
+  "accounts.detail.rejoinGameAll": "Trò chơi trong Cài đặt ({id})",
+  "accounts.detail.rejoinGameHint": "Dán liên kết trò chơi hoặc ID place. Khi tài khoản này vào lại sau khi mất kết nối, bị lỗi hoặc treo, nó sẽ vào một máy chủ công khai của trò chơi này. Để trống để dùng trò chơi trong Cài đặt, hoặc nơi đã khởi chạy."
 }

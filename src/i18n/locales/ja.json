@@ -2211,5 +2211,8 @@
   "settings.rejoinGame": "ゲームに再参加",
   "settings.rejoinGameShort": "再参加と再起動はこのゲームの公開サーバーに入ります。",
   "settings.rejoinGameHint": "ゲームのリンクかプレイスIDを貼り付けてください。自動再参加と、クラッシュやフリーズ後の自動再起動で、起動時のサーバーやリンクではなく、そのゲームの公開サーバーにアカウントを送ります。空欄なら元の場所に戻ります。",
-  "settings.rejoinGamePlaceholder": "起動時と同じ"
+  "settings.rejoinGamePlaceholder": "起動時と同じ",
+  "accounts.detail.rejoinGame": "再参加先",
+  "accounts.detail.rejoinGameAll": "設定のゲーム（{id}）",
+  "accounts.detail.rejoinGameHint": "ゲームのリンクかプレイスIDを貼り付けてください。このアカウントが切断・クラッシュ・フリーズ後に再参加するとき、このゲームの公開サーバーに入ります。空欄なら設定のゲーム、または起動した場所を使います。"
 }

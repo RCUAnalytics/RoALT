@@ -476,6 +476,9 @@ pub fn account_update(app: AppHandle, s: State<'_, App>, id: i64, mut patch: Acc
     if let Some(a) = &patch.launch_args {
         crate::launcher::launch_args(a)?;
     }
+    if let Some(g) = patch.rejoin_game.take() {
+        patch.rejoin_game = Some(crate::instances::rejoin::parse_game(&g)?);
+    }
     if let Some(f) = patch.fps_cap {
         check_fps(f)?;
     }

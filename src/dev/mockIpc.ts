@@ -54,6 +54,7 @@ let accounts: AccountSummary[] = seed.map(([alias, displayName, username, userId
   createdAt: now - (40 - i * 3) * DAY,
   allowDisconnect: false,
   rejoinSameServer: i === 2,
+  rejoinGame: null,
   launchArgs: null,
   discordMuted: false,
   fpsCap: i === 1 ? 15 : null,
@@ -362,7 +363,7 @@ function addFake(username: string): AccountSummary {
   const a: AccountSummary = {
     id, userId: 6000000000 + id, username, displayName: username.replace(/_/g, " "), alias: "", notes: "", color: null,
     favourite: false, sortOrder: accounts.length, groupIds: [], status: "valid", statusCheckedAt: Date.now(), createdAt: Date.now(),
-    allowDisconnect: false, rejoinSameServer: false, launchArgs: null, discordMuted: false, fpsCap: null, fullQuality: false, main: false, customFlags: {}, clientLimits: null, profile: null, refreshedAt: null, standing: "good", standingUntil: null,
+    allowDisconnect: false, rejoinSameServer: false, rejoinGame: null, launchArgs: null, discordMuted: false, fpsCap: null, fullQuality: false, main: false, customFlags: {}, clientLimits: null, profile: null, refreshedAt: null, standing: "good", standingUntil: null,
   };
   accounts.push(a);
   changed();

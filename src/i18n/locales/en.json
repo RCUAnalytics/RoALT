@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "Rejoin into a game",
   "settings.rejoinGameShort": "Rejoins and restarts go to a public server of this game.",
   "settings.rejoinGameHint": "Paste a game link or place ID. Auto-rejoin, and auto-restart after a crash or hang, then send the account to a public server of that game instead of the server or link it was launched into. Leave empty to rejoin where it was.",
-  "settings.rejoinGamePlaceholder": "same as launched"
+  "settings.rejoinGamePlaceholder": "same as launched",
+  "accounts.detail.rejoinGame": "Rejoin into",
+  "accounts.detail.rejoinGameAll": "The game from Settings ({id})",
+  "accounts.detail.rejoinGameHint": "Paste a game link or place ID. When this account rejoins after a disconnect, crash or hang, it goes to a public server of this game. Leave empty to use Rejoin into a game from Settings, or where it was launched."
 }

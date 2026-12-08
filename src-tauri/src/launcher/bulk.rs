@@ -1261,6 +1261,7 @@ mod tests {
             standing: Default::default(),
             standing_until: None,
             rejoin_same_server: false,
+            rejoin_game: None,
         };
         assert_eq!(name_of(&a), "Alt 01");
         a.alias.clear();

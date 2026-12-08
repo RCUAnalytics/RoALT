@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "Bir oyuna yeniden katıl",
   "settings.rejoinGameShort": "Yeniden katılmalar ve yeniden başlatmalar bu oyunun herkese açık bir sunucusuna gider.",
   "settings.rejoinGameHint": "Bir oyun bağlantısı veya yer kimliği yapıştır. Otomatik yeniden katılma ve çökme ya da donmadan sonra yeniden başlatma, hesabı başlatıldığı sunucu veya bağlantı yerine o oyunun herkese açık bir sunucusuna gönderir. Olduğu yere dönmesi için boş bırak.",
-  "settings.rejoinGamePlaceholder": "başlatıldığı gibi"
+  "settings.rejoinGamePlaceholder": "başlatıldığı gibi",
+  "accounts.detail.rejoinGame": "Yeniden katıl",
+  "accounts.detail.rejoinGameAll": "Ayarlar'daki oyun ({id})",
+  "accounts.detail.rejoinGameHint": "Bir oyun bağlantısı veya yer kimliği yapıştır. Bu hesap bağlantı kopması, çökme ya da donmadan sonra yeniden katıldığında bu oyunun herkese açık bir sunucusuna gider. Ayarlar'daki oyunu ya da başlatıldığı yeri kullanmak için boş bırak."
 }

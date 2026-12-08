@@ -2279,5 +2279,8 @@
   "settings.rejoinGame": "Återanslut till ett spel",
   "settings.rejoinGameShort": "Återanslutningar och omstarter går till en offentlig server i det här spelet.",
   "settings.rejoinGameHint": "Klistra in en spellänk eller ett place-ID. Automatisk återanslutning och omstart efter krasch eller häng skickar då kontot till en offentlig server i det spelet i stället för servern eller länken det startades med. Lämna tomt för att återansluta dit det var.",
-  "settings.rejoinGamePlaceholder": "som vid start"
+  "settings.rejoinGamePlaceholder": "som vid start",
+  "accounts.detail.rejoinGame": "Återanslut till",
+  "accounts.detail.rejoinGameAll": "Spelet från Inställningar ({id})",
+  "accounts.detail.rejoinGameHint": "Klistra in en spellänk eller ett place-ID. När det här kontot återansluter efter frånkoppling, krasch eller häng går det till en offentlig server i det här spelet. Lämna tomt för att använda spelet från Inställningar, eller dit det startades."
 }
