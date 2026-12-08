@@ -320,11 +320,13 @@ export function useUpdateAccount(opts: { quiet?: boolean } = {}) {
   return useMutation({
     meta: opts.quiet ? { quiet: true } : undefined,
     mutationFn: ({ id, patch }: { id: number; patch: AccountPatch }) => api.accountUpdate(id, patch),
-    onMutate: ({ id, patch }) =>
+    // `rejoinGame` is typed text here but a place ID on the account: cleared shows at once, a new
+    // game once RoALT answers with the place it kept.
+    onMutate: ({ id, patch: { rejoinGame, ...patch } }) =>
       setAccounts(qc, (list) =>
         list.map((a) =>
           a.id === id
-            ? { ...a, ...patch, color: patch.color === undefined ? a.color : patch.color || null }
+            ? { ...a, ...patch, color: patch.color === undefined ? a.color : patch.color || null, rejoinGame: rejoinGame === "" ? null : a.rejoinGame }
             : patch.main && a.main
               ? { ...a, main: false }
               : a,
