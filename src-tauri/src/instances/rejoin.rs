@@ -43,6 +43,14 @@ static RETRY_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static WAITING_SAID: Mutex<Option<Instant>> = Mutex::new(None);
 const WAITING_SAY_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Roblox starts a hidden `--launch-to-tray` copy a moment after a client's window closes, and a
+/// launch made before then hands its game to that copy and quits. A relaunch waits this long after
+/// the old client ended, so the copy exists and the launch's own sweep closes it first.
+const TRAY_SETTLE: Duration = Duration::from_secs(4);
+/// A relaunched client that is gone this soon handed its game off (or died) before reading anything.
+const QUICK_EXIT: Duration = Duration::from_secs(6);
+/// How many times a relaunch whose client quit at once is cleared and tried again.
+const HANDOFF_RETRIES: u32 = 1;
 static CRASH_HINT_SAID: AtomicBool = AtomicBool::new(false);
 
 pub fn handle(app: &AppHandle, rejoins: Vec<Rejoin>) {
@@ -450,7 +458,41 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
         return None;
     }
     let fps_cap = s.tracker.get(&r.from).and_then(|i| i.fps_cap);
-    match commands::launch_tracked(app, s, r.account_id, target, None, fps_cap, !*closed).await {
+    let since_end = s.tracker.get(&r.from).and_then(|i| i.ended_at).map(|t| (commands::now_ms() - t).max(0) as u64);
+    let settle = settle_wait(since_end);
+    if !settle.is_zero() {
+        log::debug!("auto-{again} of instance {}: waiting {} ms for Roblox's tray copy before launching", r.from, settle.as_millis());
+        tokio::time::sleep(settle).await;
+        if over(*closed) {
+            return None;
+        }
+    }
+    let mut handoffs = 0;
+    let launched = loop {
+        let res = commands::launch_tracked(app, s, r.account_id, target.clone(), None, fps_cap, !*closed).await;
+        let quit = match &res {
+            Ok((info, inst)) if handoffs < HANDOFF_RETRIES && !info.via_bootstrapper && s.tracker.is_relaunching(&r.from) => {
+                quit_at_once(info.pid, info.pid_start).await.then(|| (inst.id.clone(), info.pid))
+            }
+            _ => None,
+        };
+        let Some((quit_id, quit_pid)) = quit else { break res };
+        handoffs += 1;
+        log::warn!(
+            "auto-{again} of instance {}: client {quit_id} (pid {quit_pid}) quit within {} s, likely handing its game to a hidden Roblox tray copy; clearing those and launching again",
+            r.from,
+            QUICK_EXIT.as_secs()
+        );
+        // Expected now: its exit must not start a relaunch of its own.
+        let _ = s.tracker.mark_closing(&quit_id);
+        commands::close_idle_tray_copies(s).await;
+        tokio::time::sleep(TRAY_SETTLE).await;
+        commands::close_idle_tray_copies(s).await;
+        if over(*closed) {
+            return None;
+        }
+    };
+    match launched {
         Ok((_, inst)) if !s.tracker.is_relaunching(&r.from) => {
             log::debug!("auto-{again} of instance {} dropped during the launch: closing {}", r.from, inst.id);
             if let Some((pid, started)) = s.tracker.mark_closing(&inst.id) {
@@ -481,6 +523,27 @@ async fn attempt(app: &AppHandle, s: &App, r: &Rejoin, user_id: Option<i64>, kil
             failed(app, account.as_ref(), r.account_id, &name, rejoin, &e)
         }
     }
+}
+
+/// How long a relaunch still waits for Roblox's tray copy, given how long ago the old client ended
+/// (None: not known, so the whole wait).
+fn settle_wait(since_end_ms: Option<u64>) -> Duration {
+    since_end_ms.map_or(TRAY_SETTLE, |ms| TRAY_SETTLE.saturating_sub(Duration::from_millis(ms)))
+}
+
+/// Whether a just-launched client (pid, start time) is gone within `QUICK_EXIT`. Unknown start
+/// time: not judged.
+async fn quit_at_once(pid: u32, started: Option<u64>) -> bool {
+    let Some(started) = started else { return false };
+    let deadline = Instant::now() + QUICK_EXIT;
+    while Instant::now() < deadline {
+        let alive = tauri::async_runtime::spawn_blocking(move || super::process::start_time(pid) == Some(started)).await.unwrap_or(true);
+        if !alive {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
 }
 
 fn fleet_or_hold(app: &AppHandle, s: &App, hold: String) -> String {
@@ -867,6 +930,15 @@ mod tests {
         assert_eq!(effective_target(&rescued, true, Some(606_849_621)), siblings);
         assert_eq!(effective_target(&Rejoin { cause: CrashKind::Mem, ..rescued.clone() }, false, Some(606_849_621)), siblings);
         assert_eq!(effective_target(&Rejoin { cause: CrashKind::Timed, rescue: None, ..rescued }, false, Some(606_849_621)), place);
+    }
+
+    #[test]
+    fn relaunch_waits_out_roblox_tray_copy() {
+        assert_eq!(settle_wait(None), TRAY_SETTLE);
+        assert_eq!(settle_wait(Some(0)), TRAY_SETTLE);
+        assert_eq!(settle_wait(Some(1_000)), TRAY_SETTLE - Duration::from_secs(1));
+        assert_eq!(settle_wait(Some(4_000)), Duration::ZERO);
+        assert_eq!(settle_wait(Some(60_000)), Duration::ZERO);
     }
 
     #[test]
