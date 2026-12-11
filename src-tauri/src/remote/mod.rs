@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod dispatch;
 pub mod preview;
 pub mod protocol;
+pub mod still;
 pub mod webpush;
 
 use std::collections::HashMap;
@@ -43,6 +44,11 @@ const BIN_VERSION: u8 = 0x01;
 const BIN_HEADER_LEN: usize = 17;
 const SEAL_OVERHEAD: usize = 25;
 const MAX_WIRE_FRAME: usize = 240 * 1024;
+/// An answer from spawned work: its viewer, the event, and a picture frame (plaintext) sent just
+/// before it (`captureStill`).
+type RpcOut = (Uuid, RemoteEvent, Option<Vec<u8>>);
+/// The most image bytes a `captureStill` frame can carry and still fit `MAX_WIRE_FRAME` sealed.
+const STILL_IMAGE_CAP: usize = MAX_WIRE_FRAME - BIN_HEADER_LEN - SEAL_OVERHEAD - protocol::STILL_HEADER_LEN;
 const PAIR_DURATION_MS: i64 = 120_000;
 const PAIR_CONFIRM_MS: i64 = 60_000;
 const PENDING_DEVICE_MS: i64 = 10 * 60_000;
@@ -1164,7 +1170,7 @@ struct Link<'a> {
     out: Outbound,
     sessions: HashMap<Uuid, ViewerSession>,
     budgets: HashMap<Uuid, DeviceBudget>,
-    rpc_out_tx: mpsc::UnboundedSender<(Uuid, RemoteEvent)>,
+    rpc_out_tx: mpsc::UnboundedSender<RpcOut>,
     broadcast_at: Option<Instant>,
     last_broadcast: Instant,
     pending: PendingClock,
@@ -1362,6 +1368,19 @@ impl Link<'_> {
                 let ev = dispatch::input(app, vid, sess.device_id, sess.role, req.req_id, cmd);
                 send_event_to(&self.out, vid, cipher, &ev).await;
             }
+            RemoteCommand::CaptureStill { instance_id, region, max_w, format, quality } => {
+                let request = still::Request { instance_id, region, max_w, format, quality };
+                let (app_c, device_id, out_tx, req_id) = (app.clone(), sess.device_id, self.rpc_out_tx.clone(), req.req_id);
+                let slot = InFlight::start(&budget.in_flight);
+                tauri::async_runtime::spawn(async move {
+                    let _slot = slot;
+                    let (ev, frame) = match current_role(&app_c, device_id) {
+                        Some(role) => still::answer(&app_c, role, req_id, request, STILL_IMAGE_CAP).await,
+                        None => (rpc_error(req_id, "forbidden", "This device is no longer allowed on this PC.".into()), None),
+                    };
+                    let _ = out_tx.send((vid, ev, frame));
+                });
+            }
             other => {
                 let app_c = app.clone();
                 let label = sess.device_label.clone();
@@ -1375,7 +1394,7 @@ impl Link<'_> {
                         Some(role) => dispatch::execute(&app_c, &label, role, req_id, other).await,
                         None => rpc_error(req_id, "forbidden", "This device is no longer allowed on this PC.".into()),
                     };
-                    let _ = out_tx.send((vid, ev));
+                    let _ = out_tx.send((vid, ev, None));
                 });
             }
         }
@@ -1617,7 +1636,7 @@ async fn run_connection(
         out.text(serde_json::json!({ "t": "pair_open", "pairId": pair_id, "manualCode": manual_code })).await;
     }
 
-    let (rpc_out_tx, mut rpc_out_rx) = mpsc::unbounded_channel::<(Uuid, RemoteEvent)>();
+    let (rpc_out_tx, mut rpc_out_rx) = mpsc::unbounded_channel::<RpcOut>();
     let mut link = Link {
         app,
         identity,
@@ -1673,10 +1692,15 @@ async fn run_connection(
                     _ => {}
                 }
             }
-            Some((vid, ev)) = rpc_out_rx.recv() => {
+            Some((vid, ev, frame)) = rpc_out_rx.recv() => {
                 if let Some(sess) = link.sessions.get_mut(&vid)
                     && let Some(cipher) = sess.cipher.as_mut()
                 {
+                    if let Some(pt) = frame.filter(|pt| fits_frame(pt.len()))
+                        && let Ok(ct) = cipher.seal(&pt)
+                    {
+                        link.out.send(wrap_binary(vid, &ct)).await;
+                    }
                     send_event_to(&link.out, vid, cipher, &ev).await;
                 }
             }
@@ -2346,6 +2370,12 @@ mod session_tests {
         while budget.inputs.take(t0) {}
         assert_eq!((0..1000).filter(|_| budget.releases.take(t0)).count(), RELEASE_BURST as usize, "moves never use up lifts, and lifts are capped");
         assert!(budget.releases.take(t0 + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn the_largest_still_still_fits_one_frame() {
+        assert!(fits_frame(protocol::STILL_HEADER_LEN + STILL_IMAGE_CAP));
+        assert!(!fits_frame(protocol::STILL_HEADER_LEN + STILL_IMAGE_CAP + 1));
     }
 
     #[test]

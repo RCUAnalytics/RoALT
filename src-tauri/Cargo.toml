@@ -46,6 +46,7 @@ sha2 = "0.10"
 base64 = "0.22"
 hex = "0.4"
 jpeg-encoder = { version = "0.6", features = ["simd"] }
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

@@ -34,6 +34,12 @@ const SOON: Duration = Duration::from_millis(15);
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(5);
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+/// The width a still asks for: level 0, the client area at its own size (`full`).
+pub const FULL: u32 = u32::MAX;
+/// How long a still's want of level 0 lasts: reading a whole window back every frame is costly.
+const FULL_WANTED: Duration = Duration::from_millis(400);
+/// Level 0 kept after a still only while previews could use it too (a window this narrow).
+const PREVIEW_MAX_W: u32 = 640;
 
 struct Request {
     hwnd: isize,
@@ -110,6 +116,23 @@ pub fn last(hwnd: HWND, max_w: Option<u32>, remote: bool) -> Option<Shot> {
         return None;
     }
     shots().get(&(hwnd.0 as isize)).and_then(|p| p.pick(max_w, remote)).cloned()
+}
+
+/// The newest picture of a window at its own size (level 0), never a smaller level.
+pub fn full(hwnd: HWND) -> Option<Shot> {
+    if barred(true) {
+        return None;
+    }
+    shots().get(&(hwnd.0 as isize)).and_then(|p| p.by_level.get(&0).filter(|s| s.thumb.width == p.width)).cloned()
+}
+
+/// Drops a window's full-size picture once a still has it, unless previews use that level too.
+pub fn forget_full(hwnd: HWND) {
+    if let Some(p) = shots().get_mut(&(hwnd.0 as isize))
+        && p.width > PREVIEW_MAX_W
+    {
+        p.by_level.remove(&0);
+    }
 }
 
 pub fn unsupported(hwnd: HWND, remote: bool) -> bool {
@@ -392,7 +415,7 @@ fn copy(gpu: &Gpu, hwnd: HWND, c: &mut Capture, frame: &Direct3D11CaptureFrame) 
     }
     let area = super::window::client_in_frame(hwnd).map_or_else(|| whole(content), |(client, visible)| client_box(visible, client, content));
     let (w, h) = (area.right - area.left, area.bottom - area.top);
-    c.wants.retain(|_, at| at.elapsed() < IDLE);
+    c.wants.retain(|&max_w, at| at.elapsed() < if max_w == FULL { FULL_WANTED } else { IDLE });
     let wanted: HashSet<u32> = c.wants.keys().map(|&max_w| level_for(w, max_w)).collect();
     let Some(&deepest) = wanted.iter().max() else { return Ok(false) };
     c.levels.retain(|level, _| wanted.contains(level));

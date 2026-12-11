@@ -70,6 +70,7 @@ pub fn build_snapshot(app: &AppHandle, pc_name: &str, role: RemoteRole) -> Vec<R
         bulk_progress,
         shutdown_at,
         crashes,
+        caps: super::protocol::CAPS.iter().map(|c| (*c).to_owned()).collect(),
     };
     more.after(|batch| RemoteEvent::Snapshot { batch, data })
 }
@@ -301,6 +302,8 @@ pub async fn execute(
         RemoteCommand::WebRtcSignal { .. } => {
             err_res(req_id, "not_implemented", "Live WebRTC interactive control is planned for Phase 2.")
         }
+        // Answered with its picture by the connection itself (`remote::still`), never here.
+        RemoteCommand::CaptureStill { .. } => err_res(req_id, "invalid", "Stills are answered by the connection."),
     }
 }
 
@@ -410,6 +413,7 @@ mod tests {
         );
         assert!(RemoteCommand::PreviewAck { instance_id: String::new(), seq: 0 }.is_readonly());
         assert!(RemoteCommand::TargetParse { input: "123".into() }.is_readonly());
+        assert!(RemoteCommand::CaptureStill { instance_id: "a".into(), region: None, max_w: None, format: None, quality: None }.is_readonly());
 
         assert!(!RemoteCommand::InstancesCloseAll.is_readonly());
         assert!(!RemoteCommand::PanicKill { confirmed: true }.is_readonly());

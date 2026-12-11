@@ -88,6 +88,24 @@ pub fn preview(pid: Option<u32>, max_w: Option<u32>, remote: bool) -> Preview {
     Preview { status: status_of(Some(iconic), shot.is_some(), super::capture::unsupported(hwnd, remote)), hidden: iconic, shot }
 }
 
+/// A client's window at its own size for a still: asks the capture worker for it and gives the
+/// newest picture taken at or after `since`. Never focuses, raises or clicks the window; a
+/// minimized one has nothing to show. Call again until a picture comes or the caller gives up.
+pub fn full_shot(pid: Option<u32>, since: Instant) -> (Status, Option<Shot>) {
+    let Some((hwnd, iconic)) = pid.and_then(process::main_window) else {
+        return (Status::NoWindow, None);
+    };
+    if iconic {
+        return (Status::Minimized, None);
+    }
+    super::capture::request(hwnd, super::capture::FULL, true);
+    let shot = super::capture::full(hwnd).filter(|s| s.at >= since);
+    if shot.is_some() {
+        super::capture::forget_full(hwnd);
+    }
+    (status_of(Some(false), shot.is_some(), super::capture::unsupported(hwnd, true)), shot)
+}
+
 const GHOST: u32 = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
 const OLD_PARK_LEFT: i32 = -15_000;
 const OLD_PARK_BACK: (i32, i32) = (100, 100);

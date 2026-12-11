@@ -16,6 +16,31 @@ fn clip(text: &str) -> String {
 
 pub const APP_KIND_JSON: u8 = 0x01;
 pub const APP_KIND_PREVIEW: u8 = 0x02;
+/// One `captureStill` picture: `[0x03][reqId u32][width u16][height u16][format u8][age_ms u32][image]`,
+/// numbers little-endian (`encode_still_frame`).
+pub const APP_KIND_STILL: u8 = 0x03;
+/// The still frame's bytes before the image.
+pub const STILL_HEADER_LEN: usize = 1 + 4 + 2 + 2 + 1 + 4;
+/// What this PC answers beyond the base protocol, listed in the snapshot's `caps`.
+pub const CAPS: &[&str] = &["captureStill"];
+
+/// A still's image format, as its frame's format byte says.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StillFormat {
+    #[default]
+    Png = 1,
+    Jpeg = 2,
+}
+
+/// Part of a client's window, as fractions of its client area.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct StillRegion {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +181,20 @@ pub enum RemoteCommand {
         #[allow(dead_code)]
         payload: serde_json::Value,
     },
+    CaptureStill {
+        #[serde(rename = "instanceId")]
+        instance_id: String,
+        #[serde(default)]
+        #[ts(type = "{ x: number, y: number, w: number, h: number } | null")]
+        region: Option<StillRegion>,
+        #[serde(rename = "maxW", default)]
+        max_w: Option<u32>,
+        #[serde(default)]
+        #[ts(type = "\"png\" | \"jpeg\" | null")]
+        format: Option<StillFormat>,
+        #[serde(default)]
+        quality: Option<u8>,
+    },
 }
 
 impl RemoteCommand {
@@ -169,6 +208,7 @@ impl RemoteCommand {
                 | Self::TargetParse { .. }
                 | Self::PushSubscribe { .. }
                 | Self::PushUnsubscribe
+                | Self::CaptureStill { .. }
         )
     }
 }
@@ -360,6 +400,7 @@ pub struct RemoteSnapshot {
     #[ts(type = "number | null")]
     pub shutdown_at: Option<i64>,
     pub crashes: Vec<RemoteCrash>,
+    pub caps: Vec<String>,
 }
 
 #[derive(Serialize, TS, Clone, Debug)]
@@ -525,10 +566,55 @@ pub fn encode_preview_frame(instance_id: &str, seq: u32, age_ms: u32, status: u8
     Some(out)
 }
 
+/// A `captureStill` frame (`APP_KIND_STILL`); None for a picture too big to describe.
+pub fn encode_still_frame(req_id: u32, width: u32, height: u32, format: StillFormat, age_ms: u32, image: &[u8]) -> Option<Vec<u8>> {
+    let (w, h) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
+    let mut out = Vec::with_capacity(STILL_HEADER_LEN + image.len());
+    out.push(APP_KIND_STILL);
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.push(format as u8);
+    out.extend_from_slice(&age_ms.to_le_bytes());
+    out.extend_from_slice(image);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{BulkStage, FavouriteOptions, SameServer};
+
+    #[test]
+    fn a_still_frame_is_laid_out_as_documented() {
+        let f = encode_still_frame(0x0102_0304, 1600, 900, StillFormat::Jpeg, 0x0A0B_0C0D, &[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        assert_eq!(f.len(), STILL_HEADER_LEN + 4);
+        assert_eq!(f[0], APP_KIND_STILL);
+        assert_eq!(&f[1..5], &[0x04, 0x03, 0x02, 0x01], "reqId, little-endian");
+        assert_eq!(&f[5..7], &1600u16.to_le_bytes());
+        assert_eq!(&f[7..9], &900u16.to_le_bytes());
+        assert_eq!(f[9], 2, "jpeg");
+        assert_eq!(&f[10..14], &[0x0D, 0x0C, 0x0B, 0x0A], "age_ms, little-endian");
+        assert_eq!(&f[14..], &[0xFF, 0xD8, 0xFF, 0xD9]);
+        let png = encode_still_frame(7, 1, 1, StillFormat::Png, 0, &[]).unwrap();
+        assert_eq!((png.len(), png[9]), (STILL_HEADER_LEN, 1));
+        assert_eq!(encode_still_frame(1, 70_000, 10, StillFormat::Png, 0, &[]), None, "wider than u16");
+    }
+
+    #[test]
+    fn capture_still_requests_parse_with_and_without_options() {
+        let full: RemoteRpcRequest = serde_json::from_str(
+            r#"{"reqId":5,"op":"captureStill","instanceId":"abc","region":{"x":0.2,"y":0.15,"w":0.6,"h":0.7},"maxW":1600,"format":"jpeg","quality":90}"#,
+        )
+        .unwrap();
+        assert_eq!(full.req_id, 5);
+        let RemoteCommand::CaptureStill { instance_id, region, max_w, format, quality } = full.cmd else { panic!("not captureStill") };
+        assert_eq!((instance_id.as_str(), max_w, format, quality), ("abc", Some(1600), Some(StillFormat::Jpeg), Some(90)));
+        assert_eq!(region, Some(StillRegion { x: 0.2, y: 0.15, w: 0.6, h: 0.7 }));
+        let bare: RemoteRpcRequest = serde_json::from_str(r#"{"reqId":6,"op":"captureStill","instanceId":"abc"}"#).unwrap();
+        assert!(matches!(bare.cmd, RemoteCommand::CaptureStill { region: None, max_w: None, format: None, quality: None, .. }));
+        assert!(bare.cmd.is_readonly());
+    }
 
     fn account(id: i64, alias: &str) -> AccountSummary {
         AccountSummary {
@@ -609,6 +695,7 @@ mod tests {
             bulk_progress: Some((&bulk).into()),
             shutdown_at: None,
             crashes: Vec::new(),
+            caps: Vec::new(),
         };
         let json = serde_json::to_string(&RemoteEvent::Snapshot { batch: 0, data: snap }).unwrap();
         for secret in ["SECRET", "notes", "launchArgs", "customFlags", "profile", "linkCode", "accessCode", "launchData", "jobId", "defaults"] {
@@ -701,6 +788,7 @@ mod tests {
             }),
             shutdown_at: None,
             crashes: first_page(vec![(&crash).into(); n], &mut more, page_of(RemotePage::Crashes)),
+            caps: Vec::new(),
         };
         assert!(more.after(|batch| RemoteEvent::Snapshot { batch, data: snap }).iter().all(|ev| super::super::fits_frame(encode_json(ev).unwrap().len())));
     }
