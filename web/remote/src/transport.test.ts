@@ -38,6 +38,7 @@ const snapshot: RemoteSnapshot = {
   bulkProgress: null,
   shutdownAt: null,
   crashes: [],
+  caps: [],
 };
 
 class FakeWs {

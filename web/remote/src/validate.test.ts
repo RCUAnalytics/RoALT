@@ -34,6 +34,7 @@ const snapshot: RemoteSnapshot = {
   bulkProgress: { batchId: "b", done: false, items: [{ accountId: 1, userId: 7, stage: { kind: "failed", message: "x" }, instanceId: null }] },
   shutdownAt: null,
   crashes: [{ id: 1, accountId: 1, kind: "crash", at: 0, reason: null }],
+  caps: [],
 };
 
 describe("parseEvent", () => {
